@@ -1,0 +1,22 @@
+# The target program with the mid-price carried forward.
+#
+# In pipeline.hto a second with no update gives an empty bar, and an empty
+# bar is missing. On real data about half of all one-second bars are
+# empty, so most returns and most labels are missing too.
+#
+# Here `clock` has a row for every second, because a count is zero for an
+# empty bar instead of missing. `asof(clock, mid)` then reads, at each
+# second, the latest mid-price at or before it. A quiet second keeps the
+# last known price and its return is zero.
+input mid  : Stream[event, lag 0ms]
+input flow : Stream[event, lag 0ms]
+
+let clock   = bar(mid, 1s, count)
+let mid_1s  = asof(clock, mid)
+let ret_1s  = mid_1s / shift(mid_1s, 1s) - 1
+let vol_60  = rolling(ret_1s, 60s, trailing, std)
+let flow_1s = bar(flow, 1s, sum)
+
+feature momentum  = rolling(ret_1s, 30s, trailing, mean) / vol_60
+feature imbalance = rolling(flow_1s, 10s, trailing, sum)
+label   fwd_ret   = lead(mid_1s, 5s) / mid_1s - 1

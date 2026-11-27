@@ -1,0 +1,9 @@
+(library
+ (name hitherto_test)
+ (libraries hitherto)
+ (inline_tests
+  (deps
+   (glob_files %{project_root}/examples/*.hto)
+   (glob_files %{project_root}/examples/*.expected)))
+ (preprocess
+  (pps ppx_expect)))

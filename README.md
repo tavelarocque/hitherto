@@ -1,0 +1,372 @@
+# Hitherto
+
+Hitherto is a small typed language for time-series feature pipelines. Its compiler rejects any feature that reads the future, then emits ordinary Python with pandas. The name means "up to this point in time", which is all a feature is allowed to see.
+
+Look-ahead bias is the classic silent bug in a backtest. A feature at time t quietly uses data that only existed after t, the backtest looks excellent, and the live strategy fails. Hitherto puts the check in the type system, so the mistake is a compile error with a line number.
+
+`WRITEUP.md` is the whole project on one page.
+
+## What it looks like
+
+A program declares its inputs, builds streams from them, and marks each output as a `feature` or a `label`.
+
+```
+input mid  : Stream[event, lag 0ms]
+input flow : Stream[event, lag 0ms]
+
+let mid_1s  = bar(mid, 1s, last)
+let ret_1s  = mid_1s / shift(mid_1s, 1s) - 1
+
+feature smooth = rolling(ret_1s, 10s, centred, mean)
+```
+
+A window centred on the present takes half its values from the future. The compiler says so, says where, and says how to fix it. This is `examples/leak_window.hto` with a few lines left out, which is why the message points at line 11:
+
+```
+leak_window.hto:11:18: error: feature reads the future
+  feature `smooth` has lag +5s, and a feature needs a lag of zero or less
+  cause : rolling(..., 10s, centred, ...) at 11:18 adds +5s
+  hint  : use `trailing`, or shift the input back by 5s
+```
+
+No Python is produced for a rejected program. An accepted one compiles to a single function:
+
+```python
+def run(mid, flow):
+    mid = hto_rt.as_stream("mid", mid, bar=None)
+    flow = hto_rt.as_stream("flow", flow, bar=None)
+    clock = hto_rt.bar(mid, pd.Timedelta("1s"), "count")
+    mid_1s = hto_rt.asof(clock, mid)
+    ret_1s = mid_1s / mid_1s.shift(freq=pd.Timedelta("1s")) - 1
+    ...
+    return {
+        "features": {"momentum": momentum, "imbalance": imbalance},
+        "labels": {"fwd_ret": fwd_ret},
+    }
+```
+
+## What a leak is worth
+
+`python3 scripts/demo.py` takes three programs the compiler refuses and measures what each refused feature would have been. The compiler lets a `label` look ahead, so the same expression declared as a label does compile, and that gives the leaky series from the same generated code. Beside it goes the feature repaired the way the hint says.
+
+The table is from one day of Apple, 30 December 2019, from NASDAQ TotalView-ITCH. The second column is the correlation with the price move over the next five seconds. The third is at how many of twenty cut times a row that was already known changed when the data after the cut was changed.
+
+| Feature | Correlation with the next 5 seconds | Cuts at which a known row changed |
+| --- | --- | --- |
+| Window centred on the present, refused | +0.566 | 15 of 20 |
+| The same window, trailing | +0.042 | 0 of 20 |
+| Bars stamped with their start time, refused | +0.501 | 7 of 20 |
+| The same bars, stamped at their end | +0.074 | 0 of 20 |
+| Z-score over the whole sample, refused | +0.058 | 20 of 20 |
+| The same z-score, expanding | +0.060 | 0 of 20 |
+
+Two of the three leaks turn a feature with almost no relation to the future into one with a correlation of a half or more. The third predicts nothing extra. It is still a leak: its every value depends on data from later in the day, so it cannot be computed live, and the compiler refuses it for that reason and not for its score.
+
+These are correlations on one day of one stock. They say nothing about profit. On an invented random walk, where there is nothing to predict, the same script gives +0.711 and +0.441 for the first two refused features. The arithmetic of a random walk says a five-second and a one-second look ahead should give 0.707 and 0.447.
+
+## Many stocks
+
+A program can hold a `Panel`, which is one stream for each stock, and compare stocks with one another at each moment. Which stocks are compared is a `Universe`, and a universe has a lag of its own: a list of the stocks trading now is known now, and a list of the stocks that trade at some point today is known at the close.
+
+```
+let traded = ever(ret)
+feature relative = across(ret, traded, demean)
+```
+
+```
+leak_universe.hto:16:20: error: feature reads the future
+  feature `relative` has lag `future`, and a feature needs a lag of zero or less
+  cause : ever(...) at 14:16 uses the whole sample
+  hint  : use `present`, which lists the symbols that have a value at each bar
+```
+
+`python3 scripts/demo_universe.py` measures what such a list knows, on 200 NASDAQ stocks on 30 January 2020. A stock is called active when it has traded in at least 20 different seconds of the last ten minutes. A filter run over the whole day keeps every stock that is active at some point, 111 of the 200, and lists them from the open.
+
+| Group, once a minute | Stocks, on average | Share whose price moves in the next 5 minutes |
+| --- | --- | --- |
+| Active now | 29.2 | 96.3% |
+| Active earlier today, not now | 39.3 | 78.5% |
+| On the whole-day list, not active yet | 42.5 | 78.3% |
+| Never active that day | 83.2 | 26.8% |
+
+The third row is the leak: stocks that are on the list only because of something they have not done yet.
+
+That is worth less than it looks. Being on the whole-day list has a correlation of +0.084 with the size of the next five-minute move, against +0.058 for the stocks active so far, and both of those use the same test of 20 seconds. `python3 scripts/fair_baseline.py` repeats the measurement with the test at 5, 10, 15 and 20 seconds, so the whole-day list is held against the best honest list and not one chosen to suit it. An honest list that asks for 5 seconds has +0.092. Of the 42.5 stocks the whole-day list names early, 40.2 are already on that looser honest list.
+
+| Comparison | Gap in correlation | With the 200 stocks drawn again 2,000 times |
+| --- | --- | --- |
+| Whole-day list at 20, minus the best of eight honest lists. Fixed before the run | -0.008 | -0.056 to +0.026 |
+| Whole-day list minus active so far, both at 20 | +0.026 | -0.003 to +0.057 |
+| Both sides choose their own test. Added after the first numbers | +0.031 | +0.006 to +0.052 |
+
+So the comparison that was fixed in advance shows no advantage for hindsight. Held to the same test the whole-day list is ahead by 0.02 to 0.03 at each of the four tests, which is about what loosening the test gives an honest list for free.
+
+This is one day and 200 stocks, about the size of a move and not its direction, and not a profit. The reason to refuse a whole-day list is that it cannot be computed live, and that holds whatever it scores. And the checker only sees a list that is built in the program. The 200 stocks themselves were chosen by a script from those that traded that day, which is the same kind of list, made where the checker cannot see it.
+
+## Try it
+
+```
+dune build
+python3 scripts/demo.py
+```
+
+The demo needs Python 3 with pandas. With no market data present it runs on an invented hour, so it works on a fresh clone.
+
+## The idea
+
+Every stream carries an availability lag in its type: how long after a row's timestamp its value is really known. Each operation has a rule for what it does to the lag. Anything declared a `feature` must end with a lag of zero or less. A `label` may look ahead, because it is a prediction target and not an input. Lags exist only at compile time. The emitted Python carries plain pandas objects.
+
+| Operation | Resulting lag |
+| --- | --- |
+| Arithmetic on two streams (same grid) | The larger of the two lags |
+| A stream combined with a number | Unchanged |
+| `shift(s, d)` | Lag minus d |
+| `lead(s, d)` | Lag plus d |
+| `rolling(s, w, trailing, f)` | Unchanged |
+| `rolling(s, w, centred, f)` | Lag plus half of w; on a bar grid, plus the whole bars that fit in half of w |
+| `rolling(s, w, MODE, f, n)` | The same as without the minimum count n |
+| `bar(s, d, f)` | Unchanged, on the grid `bar d` |
+| `bar(s, d, f, at_start)` | Lag plus d, on the grid `bar d` |
+| `asof(a, b)` | The larger of the two lags, on the grid of a |
+| `asof(a, b, forward)` | `future`, which no shift can repair |
+| `zscore(s, expanding)` | Unchanged |
+| `zscore(s, full_sample)` | `future` |
+| `fill(s, x)`, x a number | Unchanged |
+| `fill(s, b)`, b a stream (same grid) | The larger of the two lags |
+| Any of the above on a `Panel` | The same rule, for each symbol |
+| A stream combined with a panel (same grid) | The larger of the two lags, and the result is a panel |
+| `shift(u, d)`, `lead(u, d)` on a `Universe` | Lag minus d, lag plus d |
+| `across(p, u, MODE)` (same bar grid) | The larger of the panel's lag and the universe's lag |
+| `present(p)`, `top(p, n)` | A universe with the lag of p |
+| `ever(p)` | A universe with lag `future` |
+| `feature x = e` | Must be zero or less |
+| `label y = e` | Any lag |
+
+On a bar grid, the amount in a `shift` or `lead` and the window in a `rolling` must be a whole number of bars.
+
+The typing idea follows Xavier Fonseca's "Look-Ahead-Freedom as Temporal Non-Interference" (arXiv 2607.04958). Three rules here are that paper's: combining takes the maximum, a trailing window keeps the lag, and a feature is checked the way the paper checks a decision. The rules for `shift`, `lead`, centred windows, bar labelling, full-sample statistics, `fill` and a minimum count are additions made here, and the paper's soundness proof does not cover them. `docs/06-lag-rules.md`, `docs/07-asof-and-grids.md`, `docs/08-zscore-and-causes.md`, `docs/14-fill.md`, `docs/16-enough-data.md` and `docs/17-many-stocks.md` give a written argument for each rule. Those arguments are on paper and are not machine-checked.
+
+## The language on one page
+
+A program is a list of declarations, one per line. `#` starts a comment.
+
+```
+input NAME : TYPE            a value supplied when the program runs
+let NAME = EXPR              a name for an expression
+let NAME : TYPE = EXPR       the same, with a type the checker verifies
+feature NAME = EXPR          an output that must not read the future
+label NAME = EXPR            an output that may
+```
+
+The types are `Num`, `Duration`, `Stream[GRID, lag D]`, `Panel[GRID, lag D]` and `Universe[GRID, lag D]`. A grid is `event`, for rows at any time, or `bar D`, for rows at whole multiples of D. A duration is a whole number and a unit with nothing between them: `ns`, `us`, `ms`, `s` or `min`. A lag may be negative.
+
+A panel is one stream for each symbol. Every function below takes a panel wherever it takes a stream and works on each symbol by itself. A universe says which symbols count at each bar, with a lag of its own. It is not a series: it can be declared, built from a panel, moved in time and handed to `across`, and nothing else.
+
+In generated code a panel is a dict from symbol to pandas Series, and a universe a dict from symbol to the DatetimeIndex of the bars at which it is a member. Four things hold for panels that a single stream never needed. A symbol with no rows and a symbol that is not there are the same thing. Two panels are matched over every symbol either has. A stream that gives rows beside a panel, as in arithmetic, is cut for each symbol to start at that symbol's first row, and a stream a panel only reads, as in `asof(panel, stream)`, is read whole. And the bars of a panel, or of a stream made from one, run from each symbol's first row to a moment worked out from the end of the whole sample, not to where that symbol's rows or that panel's rows stop. Each of these is there because the more obvious definition let the future show through which rows exist. `docs/19-panels-that-run.md` has the cases, and `docs/20-real-stocks.md` the one real data corrected.
+
+Expressions are numbers, names, `+ - * /`, a leading minus, brackets, and calls to eleven functions.
+
+| Function | Meaning |
+| --- | --- |
+| `shift(s, d)` | Every row of s moved later by d |
+| `lead(s, d)` | Every row of s moved earlier by d |
+| `rolling(s, w, MODE, AGG)` | At each row, AGG over a window of width w. MODE is `trailing` or `centred`. A fifth argument, a whole number n, makes the result missing unless the window holds at least n values |
+| `bar(s, d, AGG)` | One row per bar of width d, stamped at its end. A fourth argument `at_start` stamps the start |
+| `asof(a, b)` | At each row of a, the latest value of b at or before it. A third argument `forward` reads the next one |
+| `zscore(s, MODE)` | Each value less the mean, over the spread. MODE is `expanding` or `full_sample` |
+| `fill(s, x)` | s with x wherever its value is missing. x is a number, or a second stream on the same grid, read at the same timestamp |
+| `across(p, u, MODE)` | At each bar, the values of panel p compared over the members of universe u that have a value there. `demean` is the value less the group's mean, `zscore` that over the group's spread, and `rank` runs from 0 for the smallest to 1 for the largest: each gives a panel with the rows of p, missing for a symbol outside the group. `mean`, `sum` and `count` give one number for the group, so a stream |
+| `present(p)` | The universe of symbols for which p has a value at each bar |
+| `top(p, n)` | The universe of the n symbols with the largest values of p at each bar. Equal values go to the symbol whose name sorts first |
+| `ever(p)` | The universe of symbols for which p has a value at any time in the sample. No feature can use it |
+
+AGG is one of `sum`, `mean`, `std`, `min`, `max`, `first`, `last`, `count`. An aggregation ignores missing values. With none present it is missing, except `count`, which is zero. With a minimum count, every aggregation is missing below it, `count` included.
+
+A duration is not a number. `5s * 2` is an error, and a negative shift is written `lead`.
+
+## How it was checked
+
+The compiler was built in twenty steps, and each step had to pass the same four kinds of check before the next began.
+
+**Expect tests.** 189 of them, recording the exact output for small programs, including every error message.
+
+**Independent references.** The lexer, the parser and the type checker each have a second implementation in Python, written separately. The two are compared on thousands of random programs, valid and invalid, down to the position and text of every error.
+
+**The promise itself.** The generated Python is compared with a reference interpreter that uses no pandas. Then every program is run twice, on two data sets that agree on everything available by a cut time and differ after it, and every output row the type checker says was known by then must be identical. To show that test can fail, outputs that are late by design are also treated as features, and their leak must show. For programs with many stocks, the second data set also changes which stocks there are after the cut: a stock may stop, carry on, come back or appear for the first time, and a whole panel may stop.
+
+**Planted bugs.** 392 deliberate bugs, each applied to a copy of the repository: in the lexer, parser, checker, generator, runtime, the real-data scripts, the demo and the measurement of the whole-day list. Every one must be caught by at least one check. All 392 are.
+
+It has also been run on real data: three symbol-days from NASDAQ TotalView-ITCH, from Apple down to the median stock by trading activity. On each, the compiled output was compared with a hand-written pandas version and with the reference interpreter on every row. Real data found things invented data had not, and `docs/12-one-real-day.md` and `docs/13-thin-stocks.md` describe them.
+
+The program for many stocks has been run on one real day of 200 NASDAQ stocks, chosen by a fixed rule to run from the least traded to the most. A hand-written version on one table agrees on all 31,363,813 output rows, the reference interpreter agrees on short stretches, and with the day changed after each of ten cut times, stocks stopping and vanishing among the changes, every row known by the cut stayed identical. `docs/20-real-stocks.md` has it, with a measurement of what a list of stocks made with hindsight knows.
+
+All of this was measured on one Linux machine with OCaml 4.14.1 and pandas 3.0.5. The tests of the generated code, on invented and real data, were repeated on pandas 2.3.3.
+
+The project was built with an AI coding assistant, which wrote most of the code, the tests and the walkthroughs. The checks above are the reason to believe it works.
+
+## Limits
+
+The compiler checks declared lags, not reality. An input declared with the wrong lag still compiles.
+
+It sees one kind of leak. Survivorship bias, restated data, a model fitted on its own test period and a language model that memorised the answer all pass.
+
+The arguments for the lag rules are written proofs on paper. Nothing here is machine-checked, and "tested" is the right word for the generated code, not "proven".
+
+The changed-future test holds two things fixed: the moment the sample as a whole ends, and for each single stream the moment that stream ends. A leak that worked only through those would not be seen. Where a stock's rows stop, and where a panel's rows stop, is not held fixed.
+
+A feature free of look-ahead is not a good feature. On a thinly traded stock the example pipeline is mostly zeros, or with a minimum count mostly missing. A minimum count is a number of values and says nothing about how they are spread in time, and bars and z-scores have none.
+
+Programs with many stocks have run on one real day of 200 stocks and nothing larger. That run takes about eight seconds and its check about 3 GB of memory, and all 2,301 stocks of the day were not tried. The 200 are themselves chosen with hindsight, since a stock is a candidate only if it trades that day, and that choice is made in a script where the checker cannot see it. The argument that the rows of a panel do not leak is on paper, and the first drafts of those definitions were wrong six times before the tests and the real day agreed.
+
+A universe built from the whole sample is refused in a feature. That is the only kind of survivorship caught. Which symbols a panel holds comes from the data and is outside the checker: a file of survivors gives a panel of survivors, and a universe input with a false declared lag is believed.
+
+Three single-stock days and one day of 200 stocks is all the real data it has seen, and that data is a tape of executions, so the mid-quote is known only at the moments something traded.
+
+## Build and test
+
+```
+dune build
+dune test
+```
+
+Requirements: OCaml, dune 3.0 or later, Menhir and ppx_expect. The generated Python and its tests need Python 3 with pandas. The real-data scripts also need pyarrow.
+
+After `dune build`:
+
+```
+python3 scripts/demo.py             # the demo above
+python3 scripts/check_demo.py       # the demo's numbers, by a second route
+python3 scripts/diff_lexer.py       # the lexer against its reference
+python3 scripts/diff_parser.py      # the parser against its reference
+python3 scripts/diff_check.py       # the type checker against its reference
+python3 scripts/diff_emit.py        # the generated Python: its values, and that it cannot see the future
+python3 scripts/planted_bugs.py     # deliberate bugs the tests must catch; about half an hour
+python3 scripts/demo_synthetic.py   # the original target program on invented data
+```
+
+These need real days in `demo/data/`, which git ignores because exchange data does not belong in a repository. The days are exported from a tape, which is the file of executions that `itch-trades` in [itchbook](https://github.com/tavelarocque/itchbook) writes from a NASDAQ TotalView-ITCH file. Set `HITHERTO_ITCH_TAPES` to the folder that holds the tapes.
+
+```
+python3 scripts/export_itch.py      # write demo/data/ from an itchbook tape (needs the tape)
+python3 scripts/diff_itch.py        # the compiled pipelines on every exported day, checked four ways
+python3 scripts/demo_itch.py        # compile a pipeline and run it on a real day
+python3 scripts/export_panel.py     # write demo/data/panels/: 200 stocks of one day (needs the tape)
+python3 scripts/diff_panel.py       # the many-stocks program on those 200, checked five ways
+python3 scripts/demo_universe.py    # what a list of stocks made with hindsight knows
+python3 scripts/fair_baseline.py    # the same against looser honest lists, with a second route
+```
+
+## Command line
+
+```
+htoc --tokens file.hto    print the tokens with their source spans
+htoc --parse file.hto     parse and print the program back in canonical form
+htoc --ast file.hto       the same, as a tree with the source span of every node
+htoc --check file.hto     type check and print the type of every declaration
+htoc file.hto             compile to Python and print it
+htoc file.hto -o out.py   compile to Python and write it to a file
+```
+
+The generated file defines one function, `run`, which takes a pandas Series indexed by timestamp for each stream input and returns `{"features": {...}, "labels": {...}}`. It imports `hto_rt` from the `runtime` folder, so keep that file beside it or on the Python path.
+
+## Examples
+
+`examples/pipeline.hto` is the first target program: mid-prices and signed trade sizes go in, two features and one training label come out.
+
+`examples/pipeline_carry.hto` is the same program with one change that real data called for. A quiet second keeps the last known price, written with a clock of bar counts and an `asof` against it.
+
+`examples/pipeline_fill.hto` goes one step further, for stocks that trade a few hundred times a day. A second with no trade has zero flow, and a minute with no price change has zero momentum, each written with `fill`. It is the version the demo runs.
+
+`examples/pipeline_enough.hto` is the first program again, repaired a different way. Its spread needs ten returns, taken over a minute and, where a minute has too few, over ten minutes. On the thin stock where the first program gave infinite values, it gives none.
+
+`examples/many_stocks.hto` is the filled program with panels for inputs and one index stream beside them, followed by two universes built from the data and three features that compare stocks with `across`. It has been run on 200 real stocks.
+
+`examples/whole_day_universe.hto` makes three lists of active stocks from the same trades: active now, active so far today, and active at some point in the whole day. The third is refused in a feature. `scripts/demo_universe.py` measures what it knows that the other two do not, and `scripts/fair_baseline.py` repeats that with the honest lists given looser tests.
+
+Each `leak_*.hto` file is a small program with one look-ahead leak in it. The first three are the first program with a leak added. The matching `.expected` file holds the exact error the compiler prints for it when run from the `examples` folder, and the tests compare the two byte for byte.
+
+| File | Leak |
+| --- | --- |
+| `leak_window.hto` | A rolling window centred on t, which takes half its values from the future |
+| `leak_bar.hto` | A bar's closing value stamped with the bar's opening time |
+| `leak_zscore.hto` | A z-score computed with the mean and spread of the whole sample |
+| `leak_universe.hto` | Stocks compared over the list of those that trade at some point in the sample |
+
+## Layout
+
+```
+bin/htoc.ml           command-line entry point
+lib/loc.ml            source locations
+lib/token.ml          the token type
+lib/lexer.mll         the lexer (ocamllex)
+lib/ast.ml            the syntax tree
+lib/parser.mly        the grammar (Menhir)
+lib/parse.ml          lexer and parser together, with one shape of error
+lib/duration.ml       canonical spelling of durations
+lib/print.ml          syntax tree back to source text
+lib/types.ml          the checker's types and the arithmetic on lags
+lib/check.ml          the type checker
+lib/emit.ml           the code generator
+runtime/hto_rt.py     the small Python module the generated code imports
+test/                 expect tests
+examples/             four versions of the pipeline, two for many stocks and four leak programs
+docs/                 one prose walkthrough per build step
+scripts/lexer_ref.py, parser_ref.py, check_ref.py
+                      independent references for the lexer, parser and checker
+scripts/eval_ref.py   reference interpreter, with no pandas in it
+scripts/diff_lexer.py, diff_parser.py, diff_check.py
+                      the compiler against those references on random programs
+scripts/diff_emit.py  the generated Python against the reference interpreter,
+                      and the test that it cannot see the future
+scripts/planted_bugs.py  deliberate bugs, each on a temporary copy of the repo
+scripts/demo.py       the demo: three refused programs, what each leak is worth,
+                      and the accepted pipeline
+scripts/check_demo.py the demo's numbers by a second route
+scripts/demo_synthetic.py  the first target program on invented data
+scripts/export_itch.py  one symbol's day from an itchbook tape, as the two inputs
+scripts/itch_inputs.py  loading an exported day and compiling a program
+scripts/pipeline_by_hand.py  the pipelines written by hand in pandas
+scripts/diff_itch.py  the compiled pipelines on every exported day, checked four ways
+scripts/demo_itch.py  a pipeline, compiled and run on a real day
+scripts/export_panel.py  many stocks of one day from a tape, chosen by a fixed rule
+scripts/many_by_hand.py  the many-stocks program written by hand on one table
+scripts/diff_panel.py  the many-stocks program on real stocks, checked five ways
+scripts/demo_universe.py  what a list of stocks made with hindsight knows
+scripts/fair_baseline.py  the same at looser tests, with a second route and an interval
+scripts/exercise_diff.py, docs/exercise-diff.md
+                      an exercise: add a `diff` operator, with a script that checks the attempt
+WRITEUP.md            the project on one page
+LICENSE               MIT
+```
+
+## Walkthroughs
+
+`docs/` holds one document per build step, written to be read in order.
+
+| | |
+| --- | --- |
+| `02-lexer.md` | Tokens, durations as whole nanoseconds |
+| `03-parser-declarations.md` | The grammar for declarations and types |
+| `04-parser-expressions.md` | Expressions, precedence, printing back |
+| `05-types-and-checker.md` | Lag arithmetic and the checker's skeleton |
+| `06-lag-rules.md` | The rules, and the written argument for them |
+| `07-asof-and-grids.md` | `asof`, and why bars move in whole bars |
+| `08-zscore-and-causes.md` | `zscore`, and tracking what caused a lag |
+| `09-error-messages.md` | The final form of a rejection |
+| `10-code-generation.md` | Python from a checked program, and the changed-future test |
+| `11-bars-joins-and-zscores.md` | The rest of the generator, and four things the tests found |
+| `12-one-real-day.md` | One real day, and what it showed |
+| `13-thin-stocks.md` | The median stock, where the pipeline is nearly empty |
+| `14-fill.md` | `fill`, the one function real data asked for |
+| `15-demo.md` | The demo, and what a leak is worth |
+| `16-enough-data.md` | A minimum count for windows, and `fill` from a second stream |
+| `17-many-stocks.md` | Panels and universes: the types, and why the old rules carry over |
+| `18-across.md` | Comparing stocks with `across`, building a universe, and a universe from the whole sample as a type error |
+| `19-panels-that-run.md` | Generated pandas for many stocks, the rule about which rows exist, and five definitions that leaked |
+| `20-real-stocks.md` | Two hundred real stocks, a definition real data corrected, and what a whole-day list of stocks is worth |
+| `21-many-stocks-in-review.md` | Milestones 17 to 20 in one place: the idea, the arguments, what went wrong, and what can be claimed |
+| `22-a-fairer-baseline.md` | The hindsight number against looser honest lists: the plan written first, the gap that closed, and what was withdrawn |
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). The NASDAQ market data is not part of this repository and is not covered by this licence.

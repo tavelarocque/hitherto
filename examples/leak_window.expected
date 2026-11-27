@@ -1,0 +1,4 @@
+leak_window.hto:11:18: error: feature reads the future
+  feature `smooth` has lag +5s, and a feature needs a lag of zero or less
+  cause : rolling(..., 10s, centred, ...) at 11:18 adds +5s
+  hint  : use `trailing`, or shift the input back by 5s

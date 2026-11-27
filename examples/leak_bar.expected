@@ -1,0 +1,4 @@
+leak_bar.hto:12:16: error: feature reads the future
+  feature `jump` has lag +1s, and a feature needs a lag of zero or less
+  cause : bar(..., 1s, ..., at_start) at 11:15 adds +1s
+  hint  : stamp bars at their end time, which is the default here

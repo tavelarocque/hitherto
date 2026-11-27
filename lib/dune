@@ -1,0 +1,8 @@
+(ocamllex lexer)
+
+(menhir
+ (modules parser)
+ (flags --external-tokens Token))
+
+(library
+ (name hitherto))

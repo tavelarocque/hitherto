@@ -1,0 +1,19 @@
+# Hitherto in one page
+
+**What it is.** Hitherto is a small typed language for time-series feature pipelines, with a compiler written in OCaml. The compiler refuses any feature that reads the future, and turns everything else into ordinary Python with pandas.
+
+**The problem.** Look-ahead bias is the quiet bug of backtesting. A feature at time t uses data that only existed after t, the backtest looks excellent, and the live strategy fails.
+
+**The idea.** Every stream carries an availability lag in its type: how long after a row's timestamp its value is really known. Each operation has a rule for what it does to that lag, and anything declared a `feature` must end with a lag of zero or less. So a window centred on the present, a bar stamped with its opening time, a z-score over the whole sample and a list of "the stocks that traded today" used from the open are all compile errors, each with a line number, the cause and a fix. The typing idea is Xavier Fonseca's (arXiv 2607.04958). Three of the rules here are that paper's. The rules for shifts, centred windows, bar labelling, full-sample statistics, filling and a minimum count are additions made here, and the paper's proof does not cover them. Every rule has a written argument in `docs/`, on paper and not machine-checked.
+
+**How it was checked.** Four ways, at every step. There are 189 expect tests. The lexer, parser and type checker each have a second implementation in Python, compared on thousands of random programs down to the text of every error. The generated pandas is compared with a reference interpreter that uses no pandas, and then every program is run on two data sets that agree up to a cut time and differ after it, where every row the checker calls known must be identical. And 392 deliberate bugs were planted in a copy of the repository, every one of which has to be caught by some check. All are. On NASDAQ TotalView-ITCH data, three symbol-days and one day of 200 stocks, the compiled output matches a hand-written pandas version on every row, 31,363,813 of them on the day of 200 stocks.
+
+**What a leak is worth.** On one day of Apple, a window centred on the present has a correlation of +0.566 with the price move over the next five seconds, against +0.042 for the same window trailing. Bars stamped at their start give +0.501 against +0.074. On an invented random walk the same two leaks score +0.711 and +0.441, where the arithmetic says 0.707 and 0.447. These are correlations on one day of one stock and say nothing about profit.
+
+**What went wrong.** The definitions of which rows a panel of stocks has were wrong six times before the tests and real data agreed. Five of the six leaked the future through which rows exist, and not through any value. Real data found things invented data had missed. And one result was withdrawn. An early measurement said a whole-day list of stocks went with future movement more strongly than an honest list. Against a fairer baseline, written down before it was run, the gap was -0.008 (-0.056 to +0.026), because a looser honest list already held 40 of the 42 stocks the hindsight list seemed to know about. The list is refused because it cannot be computed live, whatever it scores.
+
+**Limits.** The compiler checks declared lags and not reality: an input declared with the wrong lag compiles. It sees one kind of leak. Survivorship in a data file, restated data and a model fitted on its own test period all pass. "Tested" is the right word for the generated code, not "proven". The real data is three symbol-days and one day of 200 stocks, all from one exchange.
+
+**How it was built.** With an AI coding assistant, which wrote most of the code, the tests and the walkthroughs. The checks above are the reason to believe it works.
+
+The README has the language, the commands and the full list of limits. `docs/` has one walkthrough for each step, mistakes included.

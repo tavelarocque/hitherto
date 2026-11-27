@@ -1,0 +1,11 @@
+input mid  : Stream[event, lag 0ms]
+input flow : Stream[event, lag 0ms]
+
+let mid_1s  = bar(mid, 1s, last)
+let ret_1s  = mid_1s / shift(mid_1s, 1s) - 1
+let vol_60  = rolling(ret_1s, 60s, trailing, std)
+let flow_1s = bar(flow, 1s, sum)
+
+feature momentum  = rolling(ret_1s, 30s, trailing, mean) / vol_60
+feature imbalance = rolling(flow_1s, 10s, trailing, sum)
+feature smooth = rolling(ret_1s, 10s, centred, mean)

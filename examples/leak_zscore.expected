@@ -1,0 +1,4 @@
+leak_zscore.hto:11:13: error: feature reads the future
+  feature `z` has lag `future`, and a feature needs a lag of zero or less
+  cause : zscore(..., full_sample) at 11:13 uses the whole sample
+  hint  : use `expanding`

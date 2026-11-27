@@ -1,0 +1,4 @@
+leak_universe.hto:16:20: error: feature reads the future
+  feature `relative` has lag `future`, and a feature needs a lag of zero or less
+  cause : ever(...) at 14:16 uses the whole sample
+  hint  : use `present`, which lists the symbols that have a value at each bar

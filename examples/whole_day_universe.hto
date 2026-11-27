@@ -1,0 +1,48 @@
+# Three lists of the stocks that count, made from the same trades. Two
+# are known at the time. The third is only known at the close.
+#
+# A stock is called active when it has traded in at least 20 different
+# seconds of the last ten minutes. `active_now` lists the stocks that are
+# active at each second. `active_so_far` lists those that have been
+# active at some point up to then. `active_ever` lists, at every second,
+# the stocks that are active at some point in the day, before or after.
+#
+# The third list is the one a liquidity filter gives when it is run
+# over a whole day of data and the result is used from the open: "keep
+# the stocks that traded enough today". The checker gives it the lag
+# `future`, so everything built on it here has to be a label. Written as
+# a feature, `n_ever` is refused, and the message names `ever`.
+#
+# scripts/demo_universe.py runs this on real data and measures what the
+# third list knows that the other two do not.
+
+input mid  : Panel[event, lag 0ms]
+input flow : Panel[event, lag 0ms]
+
+let clock  = bar(mid, 1s, count)
+let mid_1s = asof(clock, mid)
+
+# In how many of the last 600 seconds the stock traded, and missing
+# unless that is 20 or more. An empty second has no sum, so `count`
+# counts the seconds with a trade.
+let seconds_traded = rolling(bar(flow, 1s, sum), 10min, trailing, count, 20)
+
+let active_now  = present(seconds_traded)
+let active_ever = ever(seconds_traded)
+
+# Seven hours is longer than the session, so this window is the day so
+# far, and it has a value once the stock has been active at least once.
+let active_so_far = present(rolling(seconds_traded, 420min, trailing, count, 1))
+
+# How many stocks with a price are on each list.
+feature n_now  = across(mid_1s, active_now, count)
+label   n_ever = across(mid_1s, active_ever, count)
+
+# A marker for each stock: a value where it is on the list and has a
+# price, missing where it is not. The value itself is not used.
+feature on_now    = across(mid_1s, active_now, rank)
+feature on_so_far = across(mid_1s, active_so_far, rank)
+label   on_ever   = across(mid_1s, active_ever, rank)
+
+# What each stock does over the next five minutes.
+label fwd_5min = lead(mid_1s, 5min) / mid_1s - 1

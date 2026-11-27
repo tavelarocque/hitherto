@@ -1,0 +1,27 @@
+# The carried program, with an answer for the seconds in which nothing
+# happened.
+#
+# pipeline_carry.hto keeps the last known price through a quiet second.
+# On a stock that trades a few hundred times a day that still leaves two
+# of its three outputs missing on most rows, for two different reasons.
+#
+# A second with no trade has an empty bar of flow, and an empty bar is
+# missing even for a sum. The flow in such a second is zero, and `fill`
+# says so.
+#
+# A minute with no price change has sixty returns of zero. Their mean is
+# zero and so is their spread, and zero divided by zero is missing. Here
+# that is taken to mean no momentum, which is a choice and not a fact,
+# and `fill` is where the choice is written down.
+input mid  : Stream[event, lag 0ms]
+input flow : Stream[event, lag 0ms]
+
+let clock   = bar(mid, 1s, count)
+let mid_1s  = asof(clock, mid)
+let ret_1s  = mid_1s / shift(mid_1s, 1s) - 1
+let vol_60  = rolling(ret_1s, 60s, trailing, std)
+let flow_1s = fill(bar(flow, 1s, sum), 0)
+
+feature momentum  = fill(rolling(ret_1s, 30s, trailing, mean) / vol_60, 0)
+feature imbalance = rolling(flow_1s, 10s, trailing, sum)
+label   fwd_ret   = lead(mid_1s, 5s) / mid_1s - 1

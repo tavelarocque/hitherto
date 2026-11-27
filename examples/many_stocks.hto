@@ -1,0 +1,50 @@
+# The filled program for many stocks at once.
+#
+# It can be checked and not yet compiled:
+#
+#     htoc --check examples/many_stocks.hto
+#
+# `mid` and `flow` are panels: one stream for each symbol. Every line
+# that was in pipeline_fill.hto is here unchanged, and each works on
+# every symbol by itself, with the lag rule it always had.
+#
+# `index` is one stream for the whole market. Set beside a panel it is
+# paired with each symbol in turn, so `excess` is each stock's return
+# less the same index return.
+#
+# The last part compares stocks with one another, which is the one thing
+# a single stream cannot do. `across` takes a panel and a universe.
+input mid   : Panel[event, lag 0ms]
+input flow  : Panel[event, lag 0ms]
+input index : Stream[event, lag 0ms]
+
+let clock   = bar(mid, 1s, count)
+let mid_1s  = asof(clock, mid)
+let ret_1s  = mid_1s / shift(mid_1s, 1s) - 1
+let vol_60  = rolling(ret_1s, 60s, trailing, std)
+let flow_1s = fill(bar(flow, 1s, sum), 0)
+
+let index_1s  = asof(clock, index)
+let index_ret = index_1s / shift(index_1s, 1s) - 1
+
+feature momentum  = fill(rolling(ret_1s, 30s, trailing, mean) / vol_60, 0)
+feature imbalance = rolling(flow_1s, 10s, trailing, sum)
+feature excess    = ret_1s - index_ret
+label   fwd_ret   = lead(mid_1s, 5s) / mid_1s - 1
+
+# Which stocks count, and as of when. `listed` is every stock that has
+# had a price so far today. `busy` is the hundred with the most trades
+# in the last half hour. Both are decided by what has already happened,
+# so both have a lag of zero. `ever(mid_1s)` in their place would be
+# every stock that trades at some point today, and no feature below
+# would be accepted.
+let listed = present(mid_1s)
+let trades = rolling(bar(flow, 1s, count), 30min, trailing, sum)
+let busy   = top(trades, 100)
+
+# One stream: the average return of the listed stocks, second by second.
+let market = across(ret_1s, listed, mean)
+
+feature relative  = across(ret_1s, listed, demean)
+feature vs_market = ret_1s - market
+feature strength  = across(imbalance, busy, rank)

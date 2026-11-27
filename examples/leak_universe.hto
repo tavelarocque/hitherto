@@ -1,0 +1,16 @@
+# A leak that only shows with many stocks: the universe.
+#
+# `ever(ret)` is every stock that has a return at some point in the
+# sample. That is the set a file of survivors amounts to, and it is
+# known only once the sample is over. Each stock's return is measured
+# here against the average of that set, so every row of the feature
+# leans on which stocks turn out to trade later.
+#
+# Check it with: htoc --check examples/leak_universe.hto
+input mid : Panel[event, lag 0ms]
+
+let mid_1min = bar(mid, 1min, last)
+let ret      = mid_1min / shift(mid_1min, 1min) - 1
+let traded   = ever(ret)
+
+feature relative = across(ret, traded, demean)

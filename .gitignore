@@ -1,0 +1,6 @@
+_build/
+*.install
+.merlin
+__pycache__/
+demo/data/
+.DS_Store

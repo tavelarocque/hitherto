@@ -1,0 +1,2641 @@
+#!/usr/bin/env python3
+"""Planted bugs: prove the tests can fail.
+
+Each entry below is one deliberate bug in the lexer, the parser, the
+printer, the lag arithmetic, the type checker's rules, its cause
+tracking, its error messages, the code generator or the runtime module.
+The script applies it to a temporary copy of the repo, then runs the
+expect tests, the three differential tests and the tests of the
+generated code. A bug counts as caught when at least one of them fails.
+The real source tree is never modified.
+
+A third list holds bugs in the demo, run against scripts/check_demo.py.
+
+A second list holds bugs in the real-data scripts: the exporter and the
+hand-written pipeline. Those are run against scripts/diff_itch.py, and
+only when the exported day and its tape are on this machine. A bug that
+cannot be run here is listed as skipped, with the reason, and never
+counted as caught.
+
+Several copies are worked on at once, four by default or as many as the
+machine has cores if that is fewer.
+
+Usage, from the repo root after `dune build`:
+    python3 scripts/planted_bugs.py
+    python3 scripts/planted_bugs.py --jobs 8
+Exit code 0 means every planted bug was caught.
+"""
+
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+RESIDUE_BUG = "a constant window's spread is left to pandas"
+
+# (description, file, text to find exactly once, replacement)
+BUGS = [
+    (
+        "a minute is 6 seconds",
+        "lib/lexer.mll",
+        '| "min" -> Some 60_000_000_000L',
+        '| "min" -> Some 6_000_000_000L',
+    ),
+    (
+        "a microsecond is read as a millisecond",
+        "lib/lexer.mll",
+        '| "us" -> Some 1_000L',
+        '| "us" -> Some 1_000_000L',
+    ),
+    (
+        "a second is read as a millisecond",
+        "lib/lexer.mll",
+        '| "s" -> Some 1_000_000_000L',
+        '| "s" -> Some 1_000_000L',
+    ),
+    (
+        "line numbers never advance",
+        "lib/lexer.mll",
+        "{ Lexing.new_line lexbuf; token lexbuf }",
+        "{ token lexbuf }",
+    ),
+    (
+        "a comment swallows the newline after it",
+        "lib/lexer.mll",
+        "| '#' [^ '\\n']*           { token lexbuf }",
+        "| '#' [^ '\\n']* '\\n'?     { token lexbuf }",
+    ),
+    (
+        "columns start at 0",
+        "lib/loc.ml",
+        "p.pos_cnum - p.pos_bol + 1",
+        "p.pos_cnum - p.pos_bol",
+    ),
+    (
+        "a token's stop equals its start",
+        "lib/lexer.mll",
+        "Loc.of_lexing (Lexing.lexeme_start_p lexbuf) (Lexing.lexeme_end_p lexbuf)",
+        "Loc.of_lexing (Lexing.lexeme_start_p lexbuf) (Lexing.lexeme_start_p lexbuf)",
+    ),
+    (
+        "`label` lexes as FEATURE",
+        "lib/lexer.mll",
+        '| "label" -> Some LABEL',
+        '| "label" -> Some FEATURE',
+    ),
+    (
+        "`bar` is not a keyword",
+        "lib/lexer.mll",
+        '| "bar" -> Some BAR',
+        '| "bar" -> None',
+    ),
+    (
+        "plus lexes as minus",
+        "lib/lexer.mll",
+        "| '+'                     { PLUS }",
+        "| '+'                     { MINUS }",
+    ),
+    (
+        "names cannot start with an underscore",
+        "lib/lexer.mll",
+        "let ident = (letter | '_') (letter | digit | '_')*",
+        "let ident = letter (letter | digit | '_')*",
+    ),
+    (
+        "a fractional duration is silently accepted",
+        "lib/lexer.mll",
+        '      { fail lexbuf\n          "a duration must be a whole number of its unit; write 1500ms, not 1.5s" }',
+        '      { NUMBER "0" }',
+    ),
+    (
+        "an overflowing duration wraps around silently",
+        "lib/lexer.mll",
+        "if Int64.compare n (Int64.div Int64.max_int per) > 0 then",
+        "if false then",
+    ),
+    (
+        "an unknown unit is treated as nanoseconds",
+        "lib/lexer.mll",
+        "  | _ -> None\n\n(* A duration literal",
+        "  | _ -> Some 1L\n\n(* A duration literal",
+    ),
+    # --- parser, printer and duration spelling ---
+    (
+        "a bar grid is parsed as event",
+        "lib/parser.mly",
+        "      { Bar d }",
+        "      { ignore d; Event }",
+    ),
+    (
+        "a minus sign on a lag is dropped",
+        "lib/parser.mly",
+        "      { Int64.neg d }",
+        "      { d }",
+    ),
+    (
+        "a plus sign negates the lag",
+        "lib/parser.mly",
+        "  | PLUS d = DURATION\n      { d }",
+        "  | PLUS d = DURATION\n      { Int64.neg d }",
+    ),
+    (
+        "Num is parsed as Duration",
+        "lib/parser.mly",
+        "  | NUM\n      { TNum }",
+        "  | NUM\n      { TDuration }",
+    ),
+    (
+        'the comma before `lag` is optional',
+        'lib/parser.mly',
+        '  | STREAM LBRACKET g = grid COMMA LAG d',
+        '  | STREAM LBRACKET g = grid option(COMMA) LAG d',
+    ),
+    (
+        "an input name's span covers the whole declaration",
+        "lib/parser.mly",
+        "(Input (located name $loc(name),",
+        "(Input (located name $loc,",
+    ),
+    (
+        "an input type's span starts at the name",
+        "lib/parser.mly",
+        "(Input (located name $loc(name), located t $loc(t)))",
+        "(Input (located name $loc(name), located t ($startpos(name), $endpos(t))))",
+    ),
+    (
+        "a syntax error points at the end of the bad token",
+        "lib/parse.ml",
+        "let l = Loc.of_lexing (Lexing.lexeme_start_p lexbuf) (Lexing.lexeme_end_p lexbuf) in",
+        "let l = Loc.of_lexing (Lexing.lexeme_end_p lexbuf) (Lexing.lexeme_end_p lexbuf) in",
+    ),
+    (
+        "end of file is reported as an empty token",
+        "lib/parse.ml",
+        'if String.equal text "" then',
+        "if false then",
+    ),
+    (
+        "six seconds print as one minute",
+        "lib/duration.ml",
+        '("min", 60_000_000_000L);',
+        '("min", 6_000_000_000L);',
+    ),
+    (
+        "zero prints with no unit",
+        "lib/duration.ml",
+        'if Int64.equal ns 0L then "0s"',
+        'if Int64.equal ns 0L then "0"',
+    ),
+    (
+        "the printer forgets the word `lag`",
+        "lib/print.ml",
+        '"Stream[%s, lag %s]"',
+        '"Stream[%s, %s]"',
+    ),
+    (
+        "a bar grid prints as event",
+        "lib/print.ml",
+        '| Bar d -> "bar " ^ Duration.to_string d',
+        '| Bar d -> ignore d; "event"',
+    ),
+    (
+        "a span prints its start twice",
+        "lib/loc.ml",
+        "l.start.line l.start.col l.stop.line l.stop.col",
+        "l.start.line l.start.col l.start.line l.start.col",
+    ),
+    # --- expressions and the other declarations ---
+    (
+        "plus and minus bind tighter than times and divide",
+        "lib/parser.mly",
+        "%left PLUS MINUS\n%left STAR SLASH",
+        "%left STAR SLASH\n%left PLUS MINUS",
+    ),
+    (
+        "plus and minus group to the right",
+        "lib/parser.mly",
+        "%left PLUS MINUS",
+        "%right PLUS MINUS",
+    ),
+    (
+        "a leading minus binds as loosely as subtraction",
+        "lib/parser.mly",
+        "  | MINUS e = expr %prec UMINUS",
+        "  | MINUS e = expr",
+    ),
+    (
+        "subtraction builds an addition",
+        "lib/parser.mly",
+        "{ located (Binop (Sub, e1, e2)) $loc }",
+        "{ located (Binop (Add, e1, e2)) $loc }",
+    ),
+    (
+        "division builds a multiplication",
+        "lib/parser.mly",
+        "{ located (Binop (Div, e1, e2)) $loc }",
+        "{ located (Binop (Mul, e1, e2)) $loc }",
+    ),
+    (
+        "a leading minus is dropped",
+        "lib/parser.mly",
+        "      { located (Neg e) $loc }",
+        "      { e }",
+    ),
+    (
+        "call arguments are reversed",
+        "lib/parser.mly",
+        "{ located (Call (located f $loc(f), args)) $loc }",
+        "{ located (Call (located f $loc(f), List.rev args)) $loc }",
+    ),
+    (
+        "a feature is parsed as a label",
+        "lib/parser.mly",
+        "      { located (Feature (located name $loc(name), e)) $loc }",
+        "      { located (Label (located name $loc(name), e)) $loc }",
+    ),
+    (
+        "the type annotation on a let is dropped",
+        "lib/parser.mly",
+        "Some (located t $loc(t))",
+        "(ignore t; None)",
+    ),
+    (
+        "parentheses are left out of an expression's span",
+        "lib/parser.mly",
+        "      { { e with loc = span $loc } }",
+        "      { e }",
+    ),
+    (
+        "a function name's span covers the whole call",
+        "lib/parser.mly",
+        "located f $loc(f)",
+        "located f $loc",
+    ),
+    (
+        "an addition's span is only its right operand",
+        "lib/parser.mly",
+        "{ located (Binop (Add, e1, e2)) $loc }",
+        "{ located (Binop (Add, e1, e2)) $loc(e2) }",
+    ),
+    (
+        "`bar` cannot be called",
+        "lib/parser.mly",
+        '  | x = IDENT\n      { x }\n  | BAR\n      { "bar" }',
+        "  | x = IDENT\n      { x }",
+    ),
+    (
+        "a trailing comma is allowed in a call",
+        "lib/parser.mly",
+        "args = separated_list(COMMA, expr) RPAREN",
+        "args = separated_list(COMMA, expr) option(COMMA) RPAREN",
+    ),
+    (
+        "the printer drops parentheses on a right operand",
+        "lib/print.ml",
+        "(expr_at (s + 1) b)",
+        "(expr_at s b)",
+    ),
+    (
+        "the printer never adds parentheses",
+        "lib/print.ml",
+        'if s < need then "(" ^ text ^ ")" else text',
+        'if s < need && false then "(" ^ text ^ ")" else text',
+    ),
+    (
+        "the printer drops parentheses after a leading minus",
+        "lib/print.ml",
+        '| Neg a -> "-" ^ expr_at neg_strength a',
+        '| Neg a -> "-" ^ expr_at 0 a',
+    ),
+    (
+        "a feature prints as a label",
+        "lib/print.ml",
+        '"feature %s = %s"',
+        '"label %s = %s"',
+    ),
+    (
+        "the printer forgets a let's type annotation",
+        "lib/print.ml",
+        'Printf.sprintf "let %s : %s = %s" name.v (ty_to_string t.v) (expr_to_string e)',
+        '(ignore t; Printf.sprintf "let %s = %s" name.v (expr_to_string e))',
+    ),
+    (
+        "call arguments print without commas",
+        "lib/print.ml",
+        '(String.concat ", " (List.map (expr_at 0) args))',
+        '(String.concat " " (List.map (expr_at 0) args))',
+    ),
+    # --- lag arithmetic and the type checker ---
+    (
+        "combining takes the earlier lag",
+        "lib/types.ml",
+        "let lag_max a b = if lag_le a b then b else a",
+        "let lag_max a b = if lag_le a b then a else b",
+    ),
+    (
+        "Future sorts below every finite lag",
+        "lib/types.ml",
+        "  | Future, Finite _ -> 1\n  | Finite _, Future -> -1",
+        "  | Future, Finite _ -> -1\n  | Finite _, Future -> 1",
+    ),
+    (
+        "a feature may be one millisecond late",
+        "lib/types.ml",
+        "let lag_is_safe l = lag_le l zero",
+        "let lag_is_safe l = lag_le l (Finite 1_000_000L)",
+    ),
+    (
+        "adding past the largest lag wraps around",
+        "lib/types.ml",
+        "if Int64.compare d 0L >= 0 then if Int64.compare s x < 0 then Future else Finite s",
+        "if Int64.compare d 0L >= 0 then Finite s",
+    ),
+    (
+        "subtracting past the smallest lag wraps around",
+        "lib/types.ml",
+        "      if Int64.compare d 0L >= 0 then\n"
+        "        if Int64.compare s x > 0 then Finite Int64.min_int else Finite s",
+        "      if Int64.compare d 0L >= 0 then Finite s",
+    ),
+    (
+        "a positive lag prints without its plus sign",
+        "lib/types.ml",
+        '| Finite ns when Int64.compare ns 0L > 0 -> "+" ^ Duration.to_string ns',
+        "| Finite ns when Int64.compare ns 0L > 0 -> Duration.to_string ns",
+    ),
+    (
+        "all bar grids count as the same grid",
+        "lib/types.ml",
+        "| Bar x, Bar y -> Int64.equal x y",
+        "| Bar x, Bar y -> ignore (x, y); true",
+    ),
+    (
+        "a declared bar grid is read as event",
+        "lib/types.ml",
+        "function Event -> Event | Bar d -> Bar d",
+        "function Event -> Event | Bar d -> ignore d; Event",
+    ),
+    (
+        "shift raises the lag instead of lowering it",
+        "lib/check.ml",
+        '| "shift" -> moved env e f args Types.lag_sub ~raises:false',
+        '| "shift" -> moved env e f args Types.lag_add ~raises:false',
+    ),
+    (
+        'shift and lead ignore their amount',
+        'lib/check.ml',
+        '{ ty = shaped shape grid (apply lag amount); known = None; causes }',
+        '{ ty = shaped shape grid (ignore apply; lag); known = None; causes }',
+    ),
+    (
+        "an annotation can lower a lag",
+        "lib/check.ml",
+        "else if not (Types.lag_le lag declared_lag) then",
+        "else if false && not (Types.lag_le lag declared_lag) then",
+    ),
+    (
+        "an annotated let keeps its computed lag",
+        "lib/check.ml",
+        "        { ty = declared; known = None; causes }",
+        "        { value with causes }",
+    ),
+    (
+        "an annotation's grid is not compared",
+        "lib/check.ml",
+        "if not (Types.grid_equal declared_grid grid) then",
+        "if false && not (Types.grid_equal declared_grid grid) then",
+    ),
+    (
+        "a name can be defined twice",
+        "lib/check.ml",
+        "  | None -> ()\n  | Some entry ->",
+        "  | None -> ()\n  | Some _ when true -> ()\n  | Some entry ->",
+    ),
+    (
+        "an unknown name is treated as a number",
+        "lib/check.ml",
+        "| None -> fail e.loc \"unknown name `%s`\" x)",
+        "| None -> { ty = Num; known = None; causes = [] })",
+    ),
+    (
+        "a label is checked like a feature",
+        "lib/check.ml",
+        'output "label" ~must_be_safe:false name body value;',
+        'output "label" ~must_be_safe:true name body value;',
+    ),
+    (
+        "a feature's lag is never checked",
+        "lib/check.ml",
+        'output "feature" ~must_be_safe:true name body value;',
+        'output "feature" ~must_be_safe:false name body value;',
+    ),
+    (
+        'a feature may be a number',
+        'lib/check.ml',
+        '  | Num | Duration | Universe _ ->\n      fail body.loc "a %s must be a stream or a panel, but this is a %s" what\n        (Types.kind_name value.ty)',
+        '  | Num | Duration | Universe _ -> ignore what',
+    ),
+    (
+        "an amount unknown at compile time counts as zero",
+        "lib/check.ml",
+        "  | Duration, None ->\n"
+        '      fail a.loc "the %s in `%s` must be known when the program is compiled, '
+        'such as `5s`" what\n'
+        "        fname",
+        "  | Duration, None -> ignore (what, fname); 0L",
+    ),
+    (
+        "an annotated duration forgets its value",
+        "lib/check.ml",
+        "  | Num, Num | Duration, Duration -> value",
+        "  | Num, Num | Duration, Duration -> { value with known = None }",
+    ),
+    (
+        'arguments are checked right to left',
+        'lib/check.ml',
+        '      let s_info = expr env s in\n      let d_info = expr env d in\n      let shape, grid, lag = movable_arg ~fname ~position:"first" s s_info in\n      let amount',
+        '      let d_info = expr env d in\n      let s_info = expr env s in\n      let shape, grid, lag = movable_arg ~fname ~position:"first" s s_info in\n      let amount',
+    ),
+    (
+        "an unknown function is reported at the call, not at its name",
+        "lib/check.ml",
+        "      | name ->\n          fail f.loc\n",
+        "      | name ->\n          fail e.loc\n",
+    ),
+    # --- the lag rules: arithmetic, lead, rolling and bar ---
+    (
+        "lead lowers the lag instead of raising it",
+        "lib/check.ml",
+        '| "lead" -> moved env e f args Types.lag_add ~raises:true',
+        '| "lead" -> moved env e f args Types.lag_sub ~raises:true',
+    ),
+    (
+        "a centred window adds nothing",
+        "lib/check.ml",
+        "Types.lag_add lag reach else lag",
+        "Types.lag_add lag (ignore reach; 0L) else lag",
+    ),
+    (
+        "a centred window adds its whole length",
+        "lib/check.ml",
+        "Types.lag_add lag reach else lag",
+        "Types.lag_add lag (ignore reach; window) else lag",
+    ),
+    (
+        "half a window rounds down",
+        "lib/check.ml",
+        "Int64.add (Int64.div w 2L) (Int64.rem w 2L)",
+        "Int64.div w 2L",
+    ),
+    (
+        "trailing and centred are swapped",
+        "lib/check.ml",
+        'String.equal mode "centred"',
+        'String.equal mode "trailing"',
+    ),
+    (
+        "a window may have zero length",
+        "lib/check.ml",
+        '      positive ~fname ~what:"window" w window;\n',
+        "",
+    ),
+    (
+        'rolling moves its result to the event grid',
+        'lib/check.ml',
+        'Types.lag_add lag reach else lag in\n      { ty = shaped shape grid lag; known = None; causes }',
+        'Types.lag_add lag reach else lag in\n      { ty = shaped shape (ignore grid; Types.Event) lag; known = None; causes }',
+    ),
+    (
+        "a bar stamped at its start adds nothing",
+        "lib/check.ml",
+        "let lag = if at_start then Types.lag_add lag width else lag in",
+        "let lag = if false && at_start then Types.lag_add lag width else lag in",
+    ),
+    (
+        "a bar stamped at its start lowers the lag",
+        "lib/check.ml",
+        "let lag = if at_start then Types.lag_add lag width else lag in",
+        "let lag = if at_start then Types.lag_sub lag width else lag in",
+    ),
+    (
+        "bars are stamped at their start by default",
+        "lib/check.ml",
+        "        | [] -> false\n        | st :: _ ->",
+        "        | [] -> true\n        | st :: _ ->",
+    ),
+    (
+        "at_end is read as at_start",
+        "lib/check.ml",
+        'bar_stamps st)\n              "at_start"',
+        'bar_stamps st)\n              "at_end"',
+    ),
+    (
+        'bar keeps the grid it was given',
+        'lib/check.ml',
+        '{ ty = shaped shape (Bar width) lag; known = None; causes }',
+        '{ ty = shaped shape grid lag; known = None; causes }',
+    ),
+    (
+        "a bar may have zero width",
+        "lib/check.ml",
+        '      positive ~fname ~what:"width" d width;\n',
+        "",
+    ),
+    (
+        "bars can be regrouped into any width",
+        "lib/check.ml",
+        "if not (Int64.equal (Int64.rem width old) 0L) then",
+        "if false && not (Int64.equal (Int64.rem width old) 0L) then",
+    ),
+    (
+        "the regrouping rule divides the wrong way round",
+        "lib/check.ml",
+        "Int64.rem width old",
+        "Int64.rem old width",
+    ),
+    (
+        "bar accepts a fifth argument",
+        "lib/check.ml",
+        "List.compare_length_with stamp 1 <= 0",
+        "List.compare_length_with stamp 2 <= 0",
+    ),
+    (
+        'a declared bar grid may have zero width',
+        'lib/check.ml',
+        '    when Int64.compare width 0L <= 0 ->',
+        '    when Int64.compare width 0L < 0 ->',
+    ),
+    (
+        'two streams keep only the left lag',
+        'lib/check.ml',
+        '( shaped (wider l_shape r_shape) l_grid (Types.lag_max l_lag r_lag),',
+        '( shaped (wider l_shape r_shape) l_grid l_lag,',
+    ),
+    (
+        'two streams keep only the right lag',
+        'lib/check.ml',
+        '( shaped (wider l_shape r_shape) l_grid (Types.lag_max l_lag r_lag),',
+        '( shaped (wider l_shape r_shape) l_grid r_lag,',
+    ),
+    (
+        "streams on different grids can be combined",
+        "lib/check.ml",
+        "if not (Types.grid_equal l_grid r_grid) then",
+        "if false && not (Types.grid_equal l_grid r_grid) then",
+    ),
+    (
+        'a stream combined with a number becomes a number',
+        'lib/check.ml',
+        '| (Stream _ | Panel _), Num -> (l_info.ty, l_info.causes)',
+        '| (Stream _ | Panel _), Num -> (Types.Num, [])',
+    ),
+    (
+        "a duration on the left of an operator counts as a number",
+        "lib/check.ml",
+        '| Duration, _ -> fail l.loc "a Duration cannot be used in arithmetic"',
+        "| Duration, _ -> (Types.Num, [])",
+    ),
+    (
+        "a duration on the right is reported at the left operand",
+        "lib/check.ml",
+        '| _, Duration -> fail r.loc "a Duration cannot be used in arithmetic"',
+        '| _, Duration -> fail l.loc "a Duration cannot be used in arithmetic"',
+    ),
+    (
+        'a duration can be negated',
+        'lib/check.ml',
+        '      | Duration -> fail a.loc "a Duration cannot be used in arithmetic"\n      | Universe _ ->',
+        '      | Duration -> a_info\n      | Universe _ ->',
+    ),
+    (
+        "the two sides of an operator are checked right to left",
+        "lib/check.ml",
+        "  let l_info = expr env l in\n  let r_info = expr env r in",
+        "  let r_info = expr env r in\n  let l_info = expr env l in",
+    ),
+    (
+        "a grid error names the wrong operator",
+        "lib/check.ml",
+        'Sub -> "-" | Mul -> "*"',
+        'Sub -> "+" | Mul -> "/"',
+    ),
+    (
+        "any word is accepted as a mode",
+        "lib/check.ml",
+        "| Var w when List.mem w allowed -> w",
+        "| Var w when List.mem w allowed || true -> w",
+    ),
+    (
+        "std is missing from the aggregations",
+        "lib/check.ml",
+        '[ "sum"; "mean"; "std"; "min"',
+        '[ "sum"; "mean"; "min"',
+    ),
+    (
+        "the choices in a message are joined with `and`",
+        "lib/check.ml",
+        '(List.rev rest) ^ " or " ^ last',
+        '(List.rev rest) ^ " and " ^ last',
+    ),
+    # --- asof and whole bars ---
+    (
+        "asof keeps only the first stream's lag",
+        "lib/check.ml",
+        "let lag = if forward then Types.Future else Types.lag_max a_lag b_lag in",
+        "let lag = if forward then Types.Future else (ignore b_lag; a_lag) in",
+    ),
+    (
+        "asof keeps only the second stream's lag",
+        "lib/check.ml",
+        "let lag = if forward then Types.Future else Types.lag_max a_lag b_lag in",
+        "let lag = if forward then Types.Future else (ignore a_lag; b_lag) in",
+    ),
+    (
+        "a forward asof gets a finite lag",
+        "lib/check.ml",
+        "let lag = if forward then Types.Future else Types.lag_max a_lag b_lag in",
+        "let lag = if false && forward then Types.Future else Types.lag_max a_lag b_lag in",
+    ),
+    (
+        "asof looks forward by default",
+        "lib/check.ml",
+        "        | [] -> false\n        | word :: _ ->",
+        "        | [] -> true\n        | word :: _ ->",
+    ),
+    (
+        "backward is read as forward",
+        "lib/check.ml",
+        'asof_directions word)\n              "forward"',
+        'asof_directions word)\n              "backward"',
+    ),
+    (
+        'asof takes the grid of its second stream',
+        'lib/check.ml',
+        '      let a_shape, grid, a_lag = series_arg ~fname ~position:"first" a a_info in\n      let b_shape, _, b_lag = series_arg ~fname ~position:"second" b b_info in',
+        '      let a_shape, _, a_lag = series_arg ~fname ~position:"first" a a_info in\n      let b_shape, grid, b_lag = series_arg ~fname ~position:"second" b b_info in',
+    ),
+    (
+        "asof accepts a fourth argument",
+        "lib/check.ml",
+        "List.compare_length_with direction 1 <= 0",
+        "List.compare_length_with direction 2 <= 0",
+    ),
+    (
+        "asof checks its streams right to left",
+        "lib/check.ml",
+        "      let a_info = expr env a in\n      let b_info = expr env b in",
+        "      let b_info = expr env b in\n      let a_info = expr env a in",
+    ),
+    (
+        "a shift on a bar grid may move by part of a bar",
+        "lib/check.ml",
+        '      whole_bars ~fname ~what:"amount" d grid amount;\n',
+        "",
+    ),
+    (
+        "a window on a bar grid may be part of a bar",
+        "lib/check.ml",
+        '      whole_bars ~fname ~what:"window" w grid window;\n',
+        "",
+    ),
+    (
+        "the whole-bar rule divides the wrong way round",
+        "lib/check.ml",
+        "Int64.rem d width",
+        "Int64.rem width d",
+    ),
+    (
+        "a centred window on a bar grid uses the rule for events",
+        "lib/check.ml",
+        "| Bar width -> Int64.mul (Int64.div (Int64.div window width) 2L) width",
+        "| Bar width -> ignore width; half_up window",
+    ),
+    (
+        "a centred window on a bar grid reaches one bar too far",
+        "lib/check.ml",
+        "(Int64.div (Int64.div window width) 2L)",
+        "(Int64.div (Int64.add (Int64.div window width) 1L) 2L)",
+    ),
+    # --- zscore and causes ---
+    (
+        "a full-sample zscore keeps the lag",
+        "lib/check.ml",
+        'if String.equal mode "full_sample" then',
+        'if false && String.equal mode "full_sample" then',
+    ),
+    (
+        "expanding and full_sample are swapped",
+        "lib/check.ml",
+        'if String.equal mode "full_sample" then',
+        'if String.equal mode "expanding" then',
+    ),
+    (
+        'an expanding zscore moves its result to the event grid',
+        'lib/check.ml',
+        'else { ty = shaped shape grid lag; known = None; causes = s_info.causes }',
+        'else { ty = shaped shape Types.Event lag; known = None; causes = s_info.causes }',
+    ),
+    (
+        'a full-sample zscore moves its result to the event grid',
+        'lib/check.ml',
+        'ty = shaped shape grid Types.Future;',
+        'ty = shaped shape Types.Event Types.Future;',
+    ),
+    (
+        "a full-sample zscore forgets the earlier causes",
+        "lib/check.ml",
+        "            s_info.causes\n            @ [\n                {\n"
+        '                  line = cause_line f.loc "zscore(..., full_sample)"',
+        "            [\n                {\n"
+        '                  line = cause_line f.loc "zscore(..., full_sample)"',
+    ),
+    (
+        "lead is not recorded as a cause",
+        "lib/check.ml",
+        '| "lead" -> moved env e f args Types.lag_add ~raises:true',
+        '| "lead" -> moved env e f args Types.lag_add ~raises:false',
+    ),
+    (
+        "shift is recorded as a cause",
+        "lib/check.ml",
+        '| "shift" -> moved env e f args Types.lag_sub ~raises:false',
+        '| "shift" -> moved env e f args Types.lag_sub ~raises:true',
+    ),
+    (
+        "a step that adds nothing is listed as a cause",
+        "lib/check.ml",
+        "if Int64.compare amount 0L > 0 then",
+        "if Int64.compare amount 0L >= 0 then",
+    ),
+    (
+        "finite steps are listed after a lag is future",
+        "lib/check.ml",
+        "  | Future -> causes\n  | Finite _ ->\n      if Int64.compare amount",
+        "  | Future | Finite _ ->\n      if Int64.compare amount",
+    ),
+    (
+        "combining keeps the causes of the earlier side",
+        "lib/check.ml",
+        "  if order > 0 then a\n  else if order < 0 then b",
+        "  if order > 0 then b\n  else if order < 0 then a",
+    ),
+    (
+        "equally late sides keep only the left causes",
+        "lib/check.ml",
+        "  else a @ List.filter (fun cause -> not (List.mem cause a)) b",
+        "  else a",
+    ),
+    (
+        "equally late sides list a shared cause twice",
+        "lib/check.ml",
+        "  else a @ List.filter (fun cause -> not (List.mem cause a)) b",
+        "  else a @ b",
+    ),
+    (
+        "causes are listed latest first",
+        "lib/check.ml",
+        "        causes @ [ { line; hint } ]",
+        "        { line; hint } :: causes",
+    ),
+    (
+        "a cause from lead points at the call, not at its name",
+        "lib/check.ml",
+        "raised s_info.causes ~before:lag ~amount f.loc",
+        "raised s_info.causes ~before:lag ~amount e.loc",
+    ),
+    (
+        "a cause from a window points at the call, not at its name",
+        "lib/check.ml",
+        "raised s_info.causes ~before:lag ~amount:reach f.loc",
+        "raised s_info.causes ~before:lag ~amount:reach (ignore f; e.loc)",
+    ),
+    (
+        "a cause gives its column before its line",
+        "lib/check.ml",
+        'Printf.sprintf "%s at %d:%d %s" what at.start.line at.start.col did',
+        'Printf.sprintf "%s at %d:%d %s" what at.start.col at.start.line did',
+    ),
+    (
+        'an input declared late is not a cause',
+        'lib/check.ml',
+        '          when not (Types.lag_is_safe lag) ->',
+        '          when false && not (Types.lag_is_safe lag) ->',
+    ),
+    (
+        "an annotation that raises a lag is not a cause",
+        "lib/check.ml",
+        "if Types.lag_equal lag declared_lag then value.causes",
+        "if true || Types.lag_equal lag declared_lag then value.causes",
+    ),
+    (
+        "a rejected feature is not told its causes",
+        "lib/check.ml",
+        "(cause_lines ~hints:true value.causes)",
+        "(cause_lines ~hints:true [])",
+    ),
+    (
+        "a rejected annotation is not told its causes",
+        "lib/check.ml",
+        "(cause_lines ~hints:false value.causes)",
+        "(cause_lines ~hints:false [])",
+    ),
+    (
+        "asof keeps only the causes of its first stream",
+        "lib/check.ml",
+        "let causes = later_causes a_lag a_info.causes b_lag b_info.causes in",
+        "let causes = a_info.causes in",
+    ),
+    (
+        "a number on the left drops the stream's causes",
+        'lib/check.ml',
+        '| Num, (Stream _ | Panel _) -> (r_info.ty, r_info.causes)',
+        '| Num, (Stream _ | Panel _) -> (r_info.ty, [])',
+    ),
+    (
+        'negation drops the causes',
+        'lib/check.ml',
+        '| Num | Stream _ | Panel _ -> { a_info with known = None }',
+        '| Num | Stream _ | Panel _ -> { a_info with known = None; causes = [] }',
+    ),
+    # --- the error format and its hints ---
+    (
+        "a rejected feature gets its causes without their hints",
+        "lib/check.ml",
+        "(cause_lines ~hints:true value.causes)",
+        "(cause_lines ~hints:false value.causes)",
+    ),
+    (
+        "a rejected annotation gets a hint under every cause",
+        "lib/check.ml",
+        "(cause_lines ~hints:false value.causes)",
+        "(cause_lines ~hints:true value.causes)",
+    ),
+    (
+        "the hint label loses its alignment",
+        "lib/check.ml",
+        'if hints then "\\n  hint  : " ^ cause.hint',
+        'if hints then "\\n  hint : " ^ cause.hint',
+    ),
+    (
+        "future is not quoted in a message",
+        "lib/types.ml",
+        '| Future -> "`future`"',
+        '| Future -> "future"',
+    ),
+    (
+        "a centred window's hint gives the whole window, not its reach",
+        "lib/check.ml",
+        '"use `trailing`, or shift the input back by %s"\n'
+        "                 (Duration.to_string reach))",
+        '"use `trailing`, or shift the input back by %s"\n'
+        "                 (Duration.to_string window))",
+    ),
+    (
+        "a late input on a bar grid is not told about whole bars",
+        "lib/check.ml",
+        "              | Bar width ->\n"
+        '                  Printf.sprintf "shift `%s` back by %s or more, in whole bars of %s" name.v\n'
+        "                    amount (Duration.to_string width)",
+        '              | Bar _ -> Printf.sprintf "shift `%s` back by %s or more" name.v amount',
+    ),
+    (
+        "a rejected annotation is told to declare the lag it already declared",
+        "lib/check.ml",
+        "                name.v (Types.lag_to_string lag)\n          | Future ->",
+        "                name.v (Types.lag_to_string declared_lag)\n          | Future ->",
+    ),
+    (
+        "an annotation's cause hint names the declared lag, not the value's",
+        "lib/check.ml",
+        "                       (Types.lag_to_string lag));\n              ]",
+        "                       (Types.lag_to_string declared_lag));\n              ]",
+    ),
+    # --- the code generator ---
+    (
+        'lead is generated as a shift',
+        'lib/emit.ml',
+        'let sign = if String.equal f.v "shift" then "" else "-" in',
+        'let sign = if String.equal f.v "shift" then "" else "" in',
+    ),
+    (
+        "shift is generated as a lead",
+        "lib/emit.ml",
+        'Printf.sprintf "%s.shift(freq=%s)"',
+        'Printf.sprintf "%s.shift(freq=-%s)"',
+    ),
+    (
+        "a centred window is generated as a trailing one",
+        "lib/emit.ml",
+        'then "center=True, " else ""',
+        'then "" else ""',
+    ),
+    (
+        "a trailing window is generated as a centred one",
+        "lib/emit.ml",
+        'if String.equal (word mode) "centred"',
+        'if String.equal (word mode) "trailing"',
+    ),
+    (
+        "a window is closed on both sides",
+        "lib/emit.ml",
+        '"%s.rolling(%s, %sclosed=\\"right\\"%s)"',
+        '"%s.rolling(%s, %sclosed=\\"both\\"%s)"',
+    ),
+    (
+        "a window is closed on the left, so it leaves out its own row",
+        "lib/emit.ml",
+        '"%s.rolling(%s, %sclosed=\\"right\\"%s)"',
+        '"%s.rolling(%s, %sclosed=\\"left\\"%s)"',
+    ),
+    (
+        "the stream a method is called on is never bracketed",
+        "lib/emit.ml",
+        "let receiver_strength = 4",
+        "let receiver_strength = 0",
+    ),
+    (
+        'generated arithmetic drops brackets on a right operand',
+        'lib/emit.ml',
+        '(x s) (binop_text op) (y (s + 1))',
+        '(x s) (binop_text op) (y s)',
+    ),
+    (
+        "a generated minus sign binds as loosely as subtraction",
+        "lib/emit.ml",
+        "let neg_strength = 3",
+        "let neg_strength = 1",
+    ),
+    (
+        "a whole number keeps its leading zeros in Python",
+        "lib/emit.ml",
+        "if i < n - 1 && Char.equal text.[i] '0' then first (i + 1) else i",
+        "if false && i < n - 1 && Char.equal text.[i] '0' then first (i + 1) else i",
+    ),
+    (
+        "first is generated as last",
+        "lib/emit.ml",
+        '| "first" -> ".apply(hto_rt.first_valid, raw=True)"',
+        '| "first" -> ".apply(hto_rt.last_valid, raw=True)"',
+    ),
+    (
+        "every aggregation is generated as a sum",
+        "lib/emit.ml",
+        '| "sum" | "mean" | "min" | "max" | "count" -> "." ^ how ^ "()"',
+        '| "sum" | "mean" | "min" | "max" | "count" -> ignore how; ".sum()"',
+    ),
+    (
+        "a Python keyword is used as a name unchanged",
+        "lib/emit.ml",
+        "if List.mem x python_words || List.mem x generated_words || ends_in_underscore then",
+        "if List.mem x generated_words || ends_in_underscore then",
+    ),
+    (
+        "a name the generated code uses is not renamed",
+        "lib/emit.ml",
+        "if List.mem x python_words || List.mem x generated_words || ends_in_underscore then",
+        "if List.mem x python_words || ends_in_underscore then",
+    ),
+    (
+        "two source names can become the same Python name",
+        "lib/emit.ml",
+        "if List.mem x python_words || List.mem x generated_words || ends_in_underscore then",
+        "if List.mem x python_words || List.mem x generated_words || (ends_in_underscore && false) then",
+    ),
+    (
+        'a duration bound to another name is forgotten',
+        'lib/emit.ml',
+        'match Env.find_opt x known with Some ns -> Env.add name.v ns known | None -> known)',
+        'match Env.find_opt x known with Some _ -> known | None -> known)',
+    ),
+    (
+        "a bar input is not checked against its grid",
+        "lib/emit.ml",
+        'let bar = match grid with Event -> "None" | Bar width -> timedelta width in',
+        'let bar = match grid with Event -> "None" | Bar _ -> "None" in',
+    ),
+    (
+        "labels are returned as features",
+        "lib/emit.ml",
+        'Printf.sprintf "        \\"features\\": %s," (outputs parts.features);',
+        'Printf.sprintf "        \\"features\\": %s," (outputs parts.labels);',
+    ),
+    (
+        "outputs are returned in reverse order",
+        "lib/emit.ml",
+        '(List.rev_map (fun n -> Printf.sprintf "\\"%s\\": %s" n (py_name n)) names)',
+        '(List.map (fun n -> Printf.sprintf "\\"%s\\": %s" n (py_name n)) names)',
+    ),
+    (
+        "a feature is computed and not returned",
+        "lib/emit.ml",
+        "        features = name.v :: parts.features;",
+        "        features = parts.features;",
+    ),
+    # --- the runtime module ---
+    (
+        "first_valid returns a missing first value",
+        "runtime/hto_rt.py",
+        "    for v in values:\n        if v == v:\n            return v",
+        "    for v in values:\n        return v",
+    ),
+    (
+        "last_valid reads the window forwards",
+        "runtime/hto_rt.py",
+        "    for v in values[::-1]:",
+        "    for v in values:",
+    ),
+    (
+        "the runtime skips the grid check",
+        "runtime/hto_rt.py",
+        "    if bar is not None:",
+        "    if False and bar is not None:",
+    ),
+    (
+        'the runtime accepts a repeated timestamp',
+        'runtime/hto_rt.py',
+        '(a DatetimeIndex)" % name)\n    if not (index.is_monotonic_increasing and index.is_unique):',
+        '(a DatetimeIndex)" % name)\n    if not index.is_monotonic_increasing:',
+    ),
+    (
+        'the runtime accepts timestamps that go backwards',
+        'runtime/hto_rt.py',
+        '(a DatetimeIndex)" % name)\n    if not (index.is_monotonic_increasing and index.is_unique):',
+        '(a DatetimeIndex)" % name)\n    if not index.is_unique:',
+    ),
+    (
+        'the runtime leaves a coarse index as it is',
+        'runtime/hto_rt.py',
+        '        index = index.as_unit("ns")\n        series = series.set_axis(index)',
+        '        index = index\n        series = series.set_axis(index)',
+    ),
+    # --- bar, asof and zscore: generated ---
+    (
+        "a start stamp is dropped when generating a bar",
+        "lib/emit.ml",
+        '| [ st ] when String.equal (word st) "at_start" ->',
+        '| [ st ] when false && String.equal (word st) "at_start" ->',
+    ),
+    (
+        "an explicit end stamp is generated as a start stamp",
+        "lib/emit.ml",
+        '| [ st ] when String.equal (word st) "at_start" ->',
+        '| [ st ] when String.equal (word st) "at_end" ->',
+    ),
+    (
+        "a forward asof is generated as a backward one",
+        "lib/emit.ml",
+        '| [ dir ] when String.equal (word dir) "forward" ->',
+        '| [ dir ] when false && String.equal (word dir) "forward" ->',
+    ),
+    (
+        "an explicit backward asof is generated as a forward one",
+        "lib/emit.ml",
+        '| [ dir ] when String.equal (word dir) "forward" ->',
+        '| [ dir ] when String.equal (word dir) "backward" ->',
+    ),
+    (
+        'the two streams of an asof are generated in the wrong order',
+        'lib/emit.ml',
+        '(a 0) (b 0) direction)',
+        '(b 0) (a 0) direction)',
+    ),
+    (
+        'every zscore is generated as expanding',
+        'lib/emit.ml',
+        '(s 0) (word mode))',
+        '(s 0) (ignore mode; "expanding"))',
+    ),
+    (
+        'every zscore is generated as full_sample',
+        'lib/emit.ml',
+        '(s 0) (word mode))',
+        '(s 0) (ignore mode; "full_sample"))',
+    ),
+    (
+        'every bar is generated with the aggregation last',
+        'lib/emit.ml',
+        '(expr_at env 0 s) width (word how) until',
+        '(expr_at env 0 s) width (ignore how; "last") until',
+    ),
+    # --- bar, asof and zscore: the runtime ---
+    (
+        "bars are closed on the left",
+        "runtime/hto_rt.py",
+        'width, closed="right", label=',
+        'width, closed="left", label=',
+    ),
+    (
+        "a bar is stamped with its start when the end was asked for",
+        "runtime/hto_rt.py",
+        'label="right" if stamp == "at_end" else "left"',
+        'label="left" if stamp == "at_end" else "right"',
+    ),
+    (
+        "bars are counted from the first row, not from the epoch",
+        "runtime/hto_rt.py",
+        'origin="epoch"',
+        'origin="start"',
+    ),
+    (
+        "an empty bar sums to zero",
+        "runtime/hto_rt.py",
+        "        return bars.sum(min_count=1)",
+        "        return bars.sum()",
+    ),
+    (
+        "a backward asof reads the next row",
+        "runtime/hto_rt.py",
+        'method="ffill" if direction == "backward" else "bfill"',
+        'method="bfill" if direction == "backward" else "ffill"',
+    ),
+    (
+        "asof returns the rows of its second stream",
+        "runtime/hto_rt.py",
+        "    return b.reindex(a.index, method=",
+        "    return a.reindex(b.index, method=",
+    ),
+    (
+        "an expanding zscore uses the whole sample",
+        "runtime/hto_rt.py",
+        '    if mode == "expanding":',
+        '    if mode == "expanding" and False:',
+    ),
+    (
+        "a constant series gets a z-score made of rounding noise",
+        "runtime/hto_rt.py",
+        "    if len(present) < 2 or min(present) == max(present):",
+        "    if len(present) < 2:",
+    ),
+    (
+        "the full-sample spread divides by the number of values",
+        "runtime/hto_rt.py",
+        "/ (len(present) - 1))",
+        "/ len(present))",
+    ),
+    (
+        'any number of bars is attempted',
+        'runtime/hto_rt.py',
+        '// step + 2\n        if rows > MAX_BARS:',
+        '// step + 2\n        if False and rows > MAX_BARS:',
+    ),
+    (
+        "a standard deviation is generated straight from pandas",
+        "lib/emit.ml",
+        '| "std", _ -> Printf.sprintf "hto_rt.rolling_std(%s)" (window ~counted:true)',
+        '| "std", _ -> window ~counted:true ^ ".std()"',
+    ),
+    (
+        "the runtime's standard deviation is used for a mean",
+        "lib/emit.ml",
+        '| "std", _ -> Printf.sprintf "hto_rt.rolling_std(%s)" (window ~counted:true)',
+        '| "mean", _ -> Printf.sprintf "hto_rt.rolling_std(%s)" (window ~counted:true)',
+    ),
+    (
+        "a constant window's spread is left to pandas",  # the same text as RESIDUE_BUG
+        "runtime/hto_rt.py",
+        "    return spread.mask(constant, 0.0)",
+        "    return spread",
+    ),
+    (
+        "a window holding one value gets a spread of zero",
+        "runtime/hto_rt.py",
+        "    constant = (windows.max() == windows.min()) & (windows.count() >= 2)",
+        "    constant = windows.max() == windows.min()",
+    ),
+    (
+        "a constant bar's mean is left to pandas",
+        "runtime/hto_rt.py",
+        "        return bars.mean().mask(highest == bars.min(), highest)",
+        "        return bars.mean()",
+    ),
+    (
+        'fill makes a late stream available at once',
+        'lib/check.ml',
+        '      | Num -> { ty = shaped shape grid lag; known = None; causes = s_info.causes }',
+        '      | Num -> { ty = shaped shape grid (ignore lag; Types.Finite 0L); known = None; causes = s_info.causes }',
+    ),
+    (
+        'fill adds a nanosecond to the lag',
+        'lib/check.ml',
+        '      | Num -> { ty = shaped shape grid lag; known = None; causes = s_info.causes }',
+        '      | Num -> { ty = shaped shape grid (Types.lag_add lag 1L); known = None; causes = s_info.causes }',
+    ),
+    (
+        'fill puts its result on the event grid',
+        'lib/check.ml',
+        '      | Num -> { ty = shaped shape grid lag; known = None; causes = s_info.causes }',
+        '      | Num -> { ty = shaped shape (ignore grid; Types.Event) lag; known = None; causes = s_info.causes }',
+    ),
+    (
+        'fill forgets the causes of its stream',
+        'lib/check.ml',
+        '      | Num -> { ty = shaped shape grid lag; known = None; causes = s_info.causes }',
+        '      | Num -> { ty = shaped shape grid lag; known = None; causes = [] }',
+    ),
+    (
+        'fill accepts a duration where its number or stream goes',
+        'lib/check.ml',
+        '      | Duration | Universe _ ->\n          fail x.loc\n            "the second argument of `fill` must be a number, a stream or a panel, but this is a %s"\n            (Types.kind_name x_info.ty))',
+        '      | Duration | Universe _ -> { ty = shaped shape grid lag; known = None; causes = s_info.causes })',
+    ),
+    (
+        'fill accepts extra arguments',
+        'lib/check.ml',
+        '  let fname = "fill" in\n  match args with\n  | [ s; x ] ->',
+        '  let fname = "fill" in\n  match args with\n  | s :: x :: _ ->',
+    ),
+    (
+        'fill reports its second argument as its first',
+        'lib/check.ml',
+        '      let shape, grid, lag = series_arg ~fname ~position:"first" s s_info in\n      let x_info = expr env x in',
+        '      let shape, grid, lag = series_arg ~fname ~position:"second" s s_info in\n      let x_info = expr env x in',
+    ),
+    (
+        'fill always fills with zero',
+        'lib/emit.ml',
+        'Printf.sprintf "%s.fillna(%s)" (s receiver_strength) (x 0))',
+        'Printf.sprintf "%s.fillna(%s)" (s receiver_strength) (ignore x; "0"))',
+    ),
+    (
+        'the stream in a fill is not bracketed',
+        'lib/emit.ml',
+        'Printf.sprintf "%s.fillna(%s)" (s receiver_strength) (x 0))',
+        'Printf.sprintf "%s.fillna(%s)" (s 0) (x 0))',
+    ),
+    (
+        'fill carries the last value forward before it fills',
+        'lib/emit.ml',
+        'Printf.sprintf "%s.fillna(%s)" (s receiver_strength) (x 0))',
+        'Printf.sprintf "%s.ffill().fillna(%s)" (s receiver_strength) (x 0))',
+    ),
+    (
+        'fill reads the next value where one is missing',
+        'lib/emit.ml',
+        'Printf.sprintf "%s.fillna(%s)" (s receiver_strength) (x 0))',
+        'Printf.sprintf "%s.bfill().fillna(%s)" (s receiver_strength) (x 0))',
+    ),
+    (
+        'a minimum count makes a centred window available at once',
+        'lib/check.ml',
+        'let lag = if centred then Types.lag_add lag reach else lag in',
+        'let lag = if centred && least = [] then Types.lag_add lag reach else lag in',
+    ),
+    (
+        'a minimum count of zero is accepted',
+        'lib/check.ml',
+        "(not (String.contains text '.')) && digits >= 1 && digits <= 9",
+        "(not (String.contains text '.')) && digits >= 0 && digits <= 9",
+    ),
+    (
+        'a minimum count may have a decimal point',
+        'lib/check.ml',
+        "(not (String.contains text '.')) && digits >= 1 && digits <= 9",
+        'digits >= 1 && digits <= 9',
+    ),
+    (
+        'a minimum count may be ten digits long',
+        'lib/check.ml',
+        "(not (String.contains text '.')) && digits >= 1 && digits <= 9",
+        "(not (String.contains text '.')) && digits >= 1 && digits <= 10",
+    ),
+    (
+        'a minimum count may be a name',
+        'lib/check.ml',
+        '    | Number text -> whole_and_in_range text\n    | Var _ | Duration _ | Neg _ | Binop _ | Call _ -> false',
+        '    | Number text -> whole_and_in_range text\n    | Var _ -> true\n    | Duration _ | Neg _ | Binop _ | Call _ -> false',
+    ),
+    (
+        'a minimum count is not checked at all',
+        'lib/check.ml',
+        '      List.iter (min_count_arg ~fname) least;',
+        '      ignore (min_count_arg ~fname, least);',
+    ),
+    (
+        'rolling takes a sixth argument',
+        'lib/check.ml',
+        'least when List.compare_length_with least 1 <= 0',
+        'least when List.compare_length_with least 2 <= 0',
+    ),
+    (
+        'a fill from a stream keeps the lag of its first stream',
+        'lib/check.ml',
+        '              ty = shaped (wider shape x_shape) grid (Types.lag_max lag x_lag);',
+        '              ty = shaped (wider shape x_shape) grid (ignore x_lag; lag);',
+    ),
+    (
+        'a fill from a stream takes the earlier of the two lags',
+        'lib/check.ml',
+        '              ty = shaped (wider shape x_shape) grid (Types.lag_max lag x_lag);',
+        '              ty = shaped (wider shape x_shape) grid (if Types.lag_le lag x_lag then lag else x_lag);',
+    ),
+    (
+        'a fill from a stream keeps the causes of its first stream only',
+        'lib/check.ml',
+        '              causes = later_causes lag s_info.causes x_lag x_info.causes;',
+        '              causes = s_info.causes;',
+    ),
+    (
+        'a fill from a stream on another grid is accepted',
+        'lib/check.ml',
+        '          if not (Types.grid_equal grid x_grid) then',
+        '          if false && not (Types.grid_equal grid x_grid) then',
+    ),
+    (
+        'a minimum count is left out of the generated window',
+        'lib/emit.ml',
+        '(match least with Some n when counted -> ", min_periods=" ^ n | _ -> "")',
+        '(match least with Some n when counted -> ignore n; "" | _ -> "")',
+    ),
+    (
+        'a minimum count is generated one too high',
+        'lib/emit.ml',
+        '(match least with Some n when counted -> ", min_periods=" ^ n | _ -> "")',
+        '(match least with Some n when counted -> ", min_periods=" ^ n ^ " + 1" | _ -> "")',
+    ),
+    (
+        'a count is held to a minimum number of rows, as pandas does it',
+        'lib/emit.ml',
+        '          | "count", Some n ->\n              Printf.sprintf "hto_rt.rolling_count(%s, %s)" (window ~counted:false) n',
+        '          | "count", Some _ -> window ~counted:true ^ aggregate "count"',
+    ),
+    (
+        'a standard deviation ignores its minimum count',
+        'lib/emit.ml',
+        '| "std", _ -> Printf.sprintf "hto_rt.rolling_std(%s)" (window ~counted:true)',
+        '| "std", _ -> Printf.sprintf "hto_rt.rolling_std(%s)" (window ~counted:false)',
+    ),
+    (
+        'a count needs more than its minimum',
+        'runtime/hto_rt.py',
+        '    return present.where(present >= at_least)',
+        '    return present.where(present > at_least)',
+    ),
+    (
+        'a count below its minimum is zero and not missing',
+        'runtime/hto_rt.py',
+        '    return present.where(present >= at_least)',
+        '    return present.where(present >= at_least, 0.0)',
+    ),
+    (
+        'Panel is not a keyword',
+        'lib/lexer.mll',
+        '  | "Panel" -> Some PANEL\n',
+        '',
+    ),
+    (
+        'the Universe keyword is spelled without its capital',
+        'lib/lexer.mll',
+        '  | "Universe" -> Some UNIVERSE',
+        '  | "universe" -> Some UNIVERSE',
+    ),
+    (
+        'a panel type is read as a stream type',
+        'lib/parser.mly',
+        '      { TPanel (g, d) }',
+        '      { TStream (g, d) }',
+    ),
+    (
+        'a universe type is read as a panel type',
+        'lib/parser.mly',
+        '      { TUniverse (g, d) }',
+        '      { TPanel (g, d) }',
+    ),
+    (
+        'a panel type is printed back as a stream type',
+        'lib/print.ml',
+        'Printf.sprintf "Panel[%s, lag %s]" (grid_to_string g) (Duration.to_string lag)',
+        'Printf.sprintf "Stream[%s, lag %s]" (grid_to_string g) (Duration.to_string lag)',
+    ),
+    (
+        'a declared panel is checked as a stream',
+        'lib/types.ml',
+        '  | TPanel (g, lag) -> Panel (grid_of_ast g, Finite lag)',
+        '  | TPanel (g, lag) -> Stream (grid_of_ast g, Finite lag)',
+    ),
+    (
+        'a panel is reported with the word Stream',
+        'lib/types.ml',
+        '  | Panel (g, l) -> Printf.sprintf "Panel[%s, lag %s]"',
+        '  | Panel (g, l) -> Printf.sprintf "Stream[%s, lag %s]"',
+    ),
+    (
+        'a panel is called a stream in messages',
+        'lib/types.ml',
+        '  | Panel _ -> "panel"',
+        '  | Panel _ -> "stream"',
+    ),
+    (
+        'a stream beside a panel stays a stream',
+        'lib/check.ml',
+        '  match (a, b) with One, One -> One | (One | Each | Members), _ -> Each',
+        '  match (a, b) with One, _ -> One | (Each | Members), _ -> Each',
+    ),
+    (
+        'two panels combined give a stream',
+        'lib/check.ml',
+        '  match (a, b) with One, One -> One | (One | Each | Members), _ -> Each',
+        '  match (a, b) with One, One | Each, Each -> One | (One | Each | Members), _ -> Each',
+    ),
+    (
+        'a function of a panel gives a stream',
+        'lib/check.ml',
+        '  | Each -> Panel (grid, lag)',
+        '  | Each -> Stream (grid, lag)',
+    ),
+    (
+        'a moved universe becomes a panel',
+        'lib/check.ml',
+        '  | Members -> Universe (grid, lag)',
+        '  | Members -> Panel (grid, lag)',
+    ),
+    (
+        'a universe is accepted wherever a series is',
+        'lib/check.ml',
+        '  | Num | Duration | Universe _ ->\n      fail a.loc "the %s argument of `%s` must be a stream or a panel, but this is a %s" position',
+        '  | Universe (grid, lag) -> (Each, grid, lag)\n  | Num | Duration ->\n      fail a.loc "the %s argument of `%s` must be a stream or a panel, but this is a %s" position',
+    ),
+    (
+        'a universe on the left of an operator is reported at the right',
+        'lib/check.ml',
+        '    | Universe _, _ -> fail l.loc "a universe cannot be used in arithmetic"',
+        '    | Universe _, _ -> fail r.loc "a universe cannot be used in arithmetic"',
+    ),
+    (
+        'a universe is reported ahead of a duration in arithmetic',
+        'lib/check.ml',
+        '    | Duration, _ -> fail l.loc "a Duration cannot be used in arithmetic"\n    | _, Duration -> fail r.loc "a Duration cannot be used in arithmetic"\n    | Universe _, _ -> fail l.loc "a universe cannot be used in arithmetic"\n    | _, Universe _ -> fail r.loc "a universe cannot be used in arithmetic"',
+        '    | Universe _, _ -> fail l.loc "a universe cannot be used in arithmetic"\n    | _, Universe _ -> fail r.loc "a universe cannot be used in arithmetic"\n    | Duration, _ -> fail l.loc "a Duration cannot be used in arithmetic"\n    | _, Duration -> fail r.loc "a Duration cannot be used in arithmetic"',
+    ),
+    (
+        'a universe can be negated',
+        'lib/check.ml',
+        '      | Universe _ -> fail a.loc "a universe cannot be used in arithmetic")',
+        '      | Universe _ -> a_info)',
+    ),
+    (
+        'a universe may be a feature or a label',
+        'lib/check.ml',
+        '  | Num | Duration | Universe _ ->\n      fail body.loc',
+        '  | Universe _ -> ignore what\n  | Num | Duration ->\n      fail body.loc',
+    ),
+    (
+        'a universe may sit on the event grid',
+        'lib/check.ml',
+        '  | TUniverse (Event, _) -> fail t.loc "a universe needs a bar grid, such as `bar 1min`"\n',
+        '',
+    ),
+    (
+        'shift and lead refuse a universe',
+        'lib/check.ml',
+        '  | Universe (grid, lag) -> (Members, grid, lag)\n  | Num | Duration ->',
+        '  | Num | Duration | Universe _ ->',
+    ),
+    (
+        'a panel annotation accepts a stream',
+        'lib/check.ml',
+        '  | Panel (declared_grid, declared_lag), Panel (grid, lag)\n',
+        '  | Panel (declared_grid, declared_lag), (Panel (grid, lag) | Stream (grid, lag))\n',
+    ),
+    (
+        'a panel input declared late is not a cause',
+        'lib/check.ml',
+        '        | (Stream (grid, lag) | Panel (grid, lag) | Universe (grid, lag))\n',
+        '        | (Stream (grid, lag) | Universe (grid, lag))\n',
+    ),
+    (
+        'fill takes a universe where its number goes',
+        'lib/check.ml',
+        '      | Duration | Universe _ ->\n          fail x.loc',
+        '      | Universe _ -> { ty = shaped shape grid lag; known = None; causes = s_info.causes }\n      | Duration ->\n          fail x.loc',
+    ),
+    (
+        'across forgets the lag of its universe',
+        'lib/check.ml',
+        'ty = shaped shape grid (Types.lag_max p_lag u_lag);',
+        'ty = shaped shape grid p_lag;',
+    ),
+    (
+        'across forgets the lag of its panel',
+        'lib/check.ml',
+        'ty = shaped shape grid (Types.lag_max p_lag u_lag);',
+        'ty = shaped shape grid u_lag;',
+    ),
+    (
+        'across forgets the causes of its universe',
+        'lib/check.ml',
+        'causes = later_causes p_lag p_info.causes u_lag u_info.causes;',
+        'causes = p_info.causes;',
+    ),
+    (
+        'across forgets the causes of its panel',
+        'lib/check.ml',
+        'causes = later_causes p_lag p_info.causes u_lag u_info.causes;',
+        'causes = u_info.causes;',
+    ),
+    (
+        'across lists the causes of both sides whichever is later',
+        'lib/check.ml',
+        'causes = later_causes p_lag p_info.causes u_lag u_info.causes;',
+        'causes = p_info.causes @ u_info.causes;',
+    ),
+    (
+        'every across gives a panel',
+        'lib/check.ml',
+        'let shape = if List.mem how collapsing then One else Each in',
+        'let shape = if List.mem how [] then One else Each in',
+    ),
+    (
+        'every across gives a stream',
+        'lib/check.ml',
+        'let shape = if List.mem how collapsing then One else Each in',
+        'let shape = if List.mem how across_modes then One else Each in',
+    ),
+    (
+        'an across count gives a panel',
+        'lib/check.ml',
+        'let collapsing = [ "mean"; "sum"; "count" ]',
+        'let collapsing = [ "mean"; "sum" ]',
+    ),
+    (
+        'an across demean gives a stream',
+        'lib/check.ml',
+        'let collapsing = [ "mean"; "sum"; "count" ]',
+        'let collapsing = [ "mean"; "sum"; "count"; "demean" ]',
+    ),
+    (
+        'across does not compare the two grids',
+        'lib/check.ml',
+        '      if not (Types.grid_equal grid u_grid) then\n        fail e.loc\n          "the panel and the universe',
+        '      if false then\n        fail e.loc\n          "the panel and the universe',
+    ),
+    (
+        'across names the two grids the wrong way round',
+        'lib/check.ml',
+        '          (Types.grid_to_string grid) (Types.grid_to_string u_grid);',
+        '          (Types.grid_to_string u_grid) (Types.grid_to_string grid);',
+    ),
+    (
+        'across reports mismatched grids at the panel',
+        'lib/check.ml',
+        '        fail e.loc\n          "the panel and the universe',
+        '        fail p.loc\n          "the panel and the universe',
+    ),
+    (
+        'across checks its universe before its panel',
+        'lib/check.ml',
+        '      let grid, p_lag = panel_arg ~fname ~position:"first" p p_info in\n      let u_grid, u_lag = universe_arg ~fname ~position:"second" u u_info in',
+        '      let u_grid, u_lag = universe_arg ~fname ~position:"second" u u_info in\n      let grid, p_lag = panel_arg ~fname ~position:"first" p p_info in',
+    ),
+    (
+        'across reads its universe before its panel',
+        'lib/check.ml',
+        '      let p_info = expr env p in\n      let u_info = expr env u in\n      let grid, p_lag',
+        '      let u_info = expr env u in\n      let p_info = expr env p in\n      let grid, p_lag',
+    ),
+    (
+        'across checks its mode before its grids',
+        'lib/check.ml',
+        '      if not (Types.grid_equal grid u_grid) then\n        fail e.loc\n          "the panel and the universe in `across` are on different grids, `%s` and `%s`: bring \\\n           the panel to the universe\'s grid with `bar` first"\n          (Types.grid_to_string grid) (Types.grid_to_string u_grid);\n      let how = word_arg ~fname ~position:"third" ~what:"an across mode" across_modes how in',
+        '      let how = word_arg ~fname ~position:"third" ~what:"an across mode" across_modes how in\n      if not (Types.grid_equal grid u_grid) then\n        fail e.loc\n          "the panel and the universe in `across` are on different grids, `%s` and `%s`: bring \\\n           the panel to the universe\'s grid with `bar` first"\n          (Types.grid_to_string grid) (Types.grid_to_string u_grid);',
+    ),
+    (
+        'across miscounts its arguments in the message',
+        'lib/check.ml',
+        '(a panel, a universe and an across mode), but got %d"\n        (List.length args)',
+        '(a panel, a universe and an across mode), but got %d"\n        (List.length args - 1)',
+    ),
+    (
+        'median is an across mode',
+        'lib/check.ml',
+        'let across_modes = [ "rank"; "demean"; "zscore"; "mean"; "sum"; "count" ]',
+        'let across_modes = [ "rank"; "demean"; "zscore"; "mean"; "sum"; "count"; "median" ]',
+    ),
+    (
+        'zscore is not an across mode',
+        'lib/check.ml',
+        'let across_modes = [ "rank"; "demean"; "zscore"; "mean"; "sum"; "count" ]',
+        'let across_modes = [ "rank"; "demean"; "mean"; "sum"; "count" ]',
+    ),
+    (
+        'a stream may stand where a panel is needed',
+        'lib/check.ml',
+        '  | Panel (grid, lag) -> (grid, lag)\n  | Num | Duration | Stream _ | Universe _ ->\n      fail a.loc "the %s argument of `%s` must be a panel',
+        '  | Panel (grid, lag) | Stream (grid, lag) -> (grid, lag)\n  | Num | Duration | Universe _ ->\n      fail a.loc "the %s argument of `%s` must be a panel',
+    ),
+    (
+        'a panel may stand where a universe is needed',
+        'lib/check.ml',
+        '  | Universe (grid, lag) -> (grid, lag)\n  | Num | Duration | Stream _ | Panel _ ->\n      fail a.loc "the %s argument of `%s` must be a universe',
+        '  | Universe (grid, lag) | Panel (grid, lag) -> (grid, lag)\n  | Num | Duration | Stream _ ->\n      fail a.loc "the %s argument of `%s` must be a universe',
+    ),
+    (
+        'a universe may be built from an event panel',
+        'lib/check.ml',
+        '  | Bar _ -> (grid, lag)\n  | Event ->\n      fail a.loc "`%s` needs a panel on a bar grid, and this one is on the event grid: use `bar` first"\n        fname',
+        '  | Bar _ -> (grid, lag)\n  | Event -> (grid, lag)',
+    ),
+    (
+        'present gives a universe that is known at once',
+        'lib/check.ml',
+        '      { ty = Universe (grid, lag); known = None; causes = p_info.causes }\n  | _ -> fail e.loc "`present` takes',
+        '      { ty = Universe (grid, (ignore lag; Types.zero)); known = None; causes = p_info.causes }\n  | _ -> fail e.loc "`present` takes',
+    ),
+    (
+        'present forgets the causes of its panel',
+        'lib/check.ml',
+        '      { ty = Universe (grid, lag); known = None; causes = p_info.causes }\n  | _ -> fail e.loc "`present` takes',
+        '      { ty = Universe (grid, lag); known = None; causes = [] }\n  | _ -> fail e.loc "`present` takes',
+    ),
+    (
+        'present miscounts its arguments in the message',
+        'lib/check.ml',
+        '"`present` takes 1 argument (a panel), but got %d" (List.length args)',
+        '"`present` takes 1 argument (a panel), but got %d" (List.length args + 1)',
+    ),
+    (
+        'top gives a universe that is known at once',
+        'lib/check.ml',
+        '      { ty = Universe (grid, lag); known = None; causes = p_info.causes }\n  | _ ->\n      fail e.loc "`top` takes',
+        '      { ty = Universe (grid, (ignore lag; Types.zero)); known = None; causes = p_info.causes }\n  | _ ->\n      fail e.loc "`top` takes',
+    ),
+    (
+        'top forgets the causes of its panel',
+        'lib/check.ml',
+        '      { ty = Universe (grid, lag); known = None; causes = p_info.causes }\n  | _ ->\n      fail e.loc "`top` takes',
+        '      { ty = Universe (grid, lag); known = None; causes = [] }\n  | _ ->\n      fail e.loc "`top` takes',
+    ),
+    (
+        'top does not check its count',
+        'lib/check.ml',
+        '      whole_count ~fname ~position:"second" ~what:"a count of symbols" ~example:"100" n;',
+        '      ignore n;',
+    ),
+    (
+        'top checks its count before its panel',
+        'lib/check.ml',
+        '      let grid, lag = bar_panel_arg ~fname p p_info in\n      whole_count ~fname ~position:"second" ~what:"a count of symbols" ~example:"100" n;',
+        '      whole_count ~fname ~position:"second" ~what:"a count of symbols" ~example:"100" n;\n      let grid, lag = bar_panel_arg ~fname p p_info in',
+    ),
+    (
+        'top calls its count the third argument',
+        'lib/check.ml',
+        'whole_count ~fname ~position:"second" ~what:"a count of symbols"',
+        'whole_count ~fname ~position:"third" ~what:"a count of symbols"',
+    ),
+    (
+        'ever gives a universe as late as its panel, like present',
+        'lib/check.ml',
+        '      let grid, _ = bar_panel_arg ~fname p p_info in\n      {\n        ty = Universe (grid, Types.Future);',
+        '      let grid, lag = bar_panel_arg ~fname p p_info in\n      {\n        ty = Universe (grid, lag);',
+    ),
+    (
+        'ever is treated as present',
+        'lib/check.ml',
+        '| "ever" -> ever env e f args',
+        '| "ever" -> ignore ever; present env e args',
+    ),
+    (
+        'ever forgets the causes of its panel',
+        'lib/check.ml',
+        '        causes =\n          p_info.causes\n          @ [\n              {\n                line = cause_line f.loc "ever(...)"',
+        '        causes =\n          []\n          @ [\n              {\n                line = cause_line f.loc "ever(...)"',
+    ),
+    (
+        'ever is not listed as a cause',
+        'lib/check.ml',
+        '          p_info.causes\n          @ [\n              {\n                line = cause_line f.loc "ever(...)" "uses the whole sample";\n                hint = "use `present`, which lists the symbols that have a value at each bar";\n              };\n            ];',
+        '          p_info.causes\n          @ (ignore f; []);',
+    ),
+    (
+        'the cause for ever points at its argument',
+        'lib/check.ml',
+        'line = cause_line f.loc "ever(...)" "uses the whole sample";',
+        'line = cause_line (ignore f; p.loc) "ever(...)" "uses the whole sample";',
+    ),
+    (
+        'the hint for ever suggests top',
+        'lib/check.ml',
+        'hint = "use `present`, which lists the symbols that have a value at each bar";',
+        'hint = "use `top`, which lists the symbols that have a value at each bar";',
+    ),
+    (
+        'ever may read an event panel',
+        'lib/check.ml',
+        '      let grid, _ = bar_panel_arg ~fname p p_info in',
+        '      let grid, _ = panel_arg ~fname ~position:"first" p p_info in',
+    ),
+    (
+        'across is missing from the list of functions in the hint',
+        'lib/check.ml',
+        '             `fill`, `across`, `present`, `top` and `ever`"',
+        '             `fill`, `present`, `top` and `ever`"',
+    ),
+    (
+        'a number on the left of a panel is put on its right',
+        'lib/emit.ml',
+        '(body (plain a) (fun _ -> one_))',
+        '(body (fun _ -> one_) (plain a))',
+    ),
+    (
+        'the two sides of a pairing are generated in the wrong order',
+        'lib/emit.ml',
+        'Printf.sprintf "hto_rt.pair(%s, %s, lambda %s, %s: %s)" (expr_at env 0 a) (expr_at env 0 b)',
+        'Printf.sprintf "hto_rt.pair(%s, %s, lambda %s, %s: %s)" (expr_at env 0 b) (expr_at env 0 a)',
+    ),
+    (
+        'a leading minus on a panel is dropped',
+        'lib/emit.ml',
+        '| KPanel -> over env a (fun s -> "-" ^ s neg_strength)',
+        '| KPanel -> over env a (fun s -> s neg_strength)',
+    ),
+    (
+        'a universe is moved the wrong way',
+        'lib/emit.ml',
+        'Printf.sprintf "hto_rt.move(%s, %s)" (expr_at env 0 s) by',
+        'Printf.sprintf "hto_rt.move(%s, -%s)" (expr_at env 0 s) by',
+    ),
+    (
+        'a universe is not moved at all',
+        'lib/emit.ml',
+        'Printf.sprintf "hto_rt.move(%s, %s)" (expr_at env 0 s) by',
+        'Printf.sprintf "hto_rt.move(%s, 0 * %s)" (expr_at env 0 s) by',
+    ),
+    (
+        'every across is generated as a rank',
+        'lib/emit.ml',
+        '(expr_at env 0 p) (expr_at env 0 u) (word how)',
+        '(expr_at env 0 p) (expr_at env 0 u) (ignore how; "rank")',
+    ),
+    (
+        'present is generated as ever',
+        'lib/emit.ml',
+        '| ("present" | "ever"), [ p ] -> Printf.sprintf "hto_rt.%s(%s)" f.v (expr_at env 0 p)',
+        '| ("present" | "ever"), [ p ] -> Printf.sprintf "hto_rt.%s(%s)" "ever" (expr_at env 0 p)',
+    ),
+    (
+        'ever is generated as present',
+        'lib/emit.ml',
+        '| ("present" | "ever"), [ p ] -> Printf.sprintf "hto_rt.%s(%s)" f.v (expr_at env 0 p)',
+        '| ("present" | "ever"), [ p ] -> Printf.sprintf "hto_rt.%s(%s)" "present" (expr_at env 0 p)',
+    ),
+    (
+        'top is generated with a count of one',
+        'lib/emit.ml',
+        '(expr_at env 0 p) (number n)',
+        '(expr_at env 0 p) (ignore n; "1")',
+    ),
+    (
+        'the generator takes an across count for a panel',
+        'lib/emit.ml',
+        'let collapsing = [ "mean"; "sum"; "count" ]',
+        'let collapsing = [ "mean"; "sum" ]',
+    ),
+    (
+        'the generator takes the kind of two series from the first',
+        'lib/emit.ml',
+        '| ("asof" | "fill"), a :: b :: _ -> wider (kind_of env a) (kind_of env b)',
+        '| ("asof" | "fill"), a :: _ :: _ -> kind_of env a',
+    ),
+    (
+        'a panel input is not checked on the way in',
+        'lib/emit.ml',
+        '| Panel (grid, _) -> check "panel" grid :: parts.checks',
+        '| Panel _ -> parts.checks',
+    ),
+    (
+        'a universe input is not checked on the way in',
+        'lib/emit.ml',
+        '| Universe (grid, _) -> check "universe" grid :: parts.checks',
+        '| Universe _ -> parts.checks',
+    ),
+    (
+        "a lambda's name can capture a name from the program",
+        'lib/emit.ml',
+        'let one_ = "s_"',
+        'let one_ = "s"',
+    ),
+    (
+        "a panel's bars stop at each symbol's own last row",
+        'runtime/hto_rt.py',
+        '    ahead = (last_end - first_end) // step - (len(bars) - 1)\n    if ahead > 0:',
+        '    ahead = 0\n    if ahead > 0:',
+    ),
+    (
+        "a panel's bars run one bar past the end of the panel",
+        'runtime/hto_rt.py',
+        '    ahead = (last_end - first_end) // step - (len(bars) - 1)\n    if ahead > 0:',
+        '    ahead = (last_end - first_end) // step - (len(bars) - 2)\n    if ahead > 0:',
+    ),
+    (
+        'a bar added to reach the end of the panel has no count',
+        'runtime/hto_rt.py',
+        '    empty = 0.0 if how == "count" else np.nan',
+        '    empty = np.nan',
+    ),
+    (
+        'a bar added to reach the end of the panel is zero whatever the aggregation',
+        'runtime/hto_rt.py',
+        '    empty = 0.0 if how == "count" else np.nan',
+        '    empty = 0.0',
+    ),
+    (
+        'a stream beside a panel is read from its start',
+        'runtime/hto_rt.py',
+        '    return stream[stream.index >= other.index[0]]',
+        '    return stream',
+    ),
+    (
+        "a stream beside a panel loses the row at the symbol's first row",
+        'runtime/hto_rt.py',
+        '    return stream[stream.index >= other.index[0]]',
+        '    return stream[stream.index > other.index[0]]',
+    ),
+    (
+        'two panels keep only the symbols both have',
+        'runtime/hto_rt.py',
+        '        for k in sorted(set(a) | set(b)):',
+        '        for k in sorted(set(a) & set(b)):',
+    ),
+    (
+        'present lists a symbol wherever it has a row',
+        'runtime/hto_rt.py',
+        '    return {k: stream.index[stream.notna().to_numpy()] for k, stream in panel.items()}',
+        '    return {k: stream.index for k, stream in panel.items()}',
+    ),
+    (
+        'ever lists a symbol that never has a value',
+        'runtime/hto_rt.py',
+        '    return {k: bars if stream.notna().any() else bars[:0] for k, stream in panel.items()}',
+        '    return {k: bars for k, stream in panel.items()}',
+    ),
+    (
+        'top takes every symbol level with the last place',
+        'runtime/hto_rt.py',
+        'place = table.rank(axis=1, method="first", ascending=False)',
+        'place = table.rank(axis=1, method="min", ascending=False)',
+    ),
+    (
+        'top takes the smallest values',
+        'runtime/hto_rt.py',
+        'place = table.rank(axis=1, method="first", ascending=False)',
+        'place = table.rank(axis=1, method="first", ascending=True)',
+    ),
+    (
+        'top takes one symbol too few',
+        'runtime/hto_rt.py',
+        '    chosen = place <= n',
+        '    chosen = place < n',
+    ),
+    (
+        'a universe is moved earlier where it should be later',
+        'runtime/hto_rt.py',
+        '    return {k: bars + by for k, bars in universe.items()}',
+        '    return {k: bars - by for k, bars in universe.items()}',
+    ),
+    (
+        'across compares every symbol, member or not',
+        'runtime/hto_rt.py',
+        '    group = table.where(member)',
+        '    group = table',
+    ),
+    (
+        'across drops the rows of a symbol outside the group',
+        'runtime/hto_rt.py',
+        '    return {k: result[k].reindex(panel[k].index) for k in panel}',
+        '    return {k: result[k].reindex(panel[k].index)[member[k].reindex(panel[k].index).to_numpy()] for k in panel}',
+    ),
+    (
+        'an across rank runs from 1/n to 1',
+        'runtime/hto_rt.py',
+        '        result = place.sub(1).div(size - 1, axis=0)',
+        '        result = place.div(size, axis=0)',
+    ),
+    (
+        'an across rank of one symbol is zero',
+        'runtime/hto_rt.py',
+        '        result = result.mask(group.notna().mul(size == 1, axis=0), 0.5)',
+        '        result = result.mask(group.notna().mul(size == 1, axis=0), 0.0)',
+    ),
+    (
+        'the mean of a level group is left to rounding',
+        'runtime/hto_rt.py',
+        '    mean = group.mean(axis=1).mask(highest == lowest, highest)',
+        '    mean = group.mean(axis=1)',
+    ),
+    (
+        'the spread of a level group is left to rounding',
+        'runtime/hto_rt.py',
+        '            spread = group.std(axis=1).mask((highest == lowest) & (size >= 2), 0.0)',
+        '            spread = group.std(axis=1)',
+    ),
+    (
+        'an across sum over nobody is zero',
+        'runtime/hto_rt.py',
+        '        return group.sum(axis=1, min_count=1)',
+        '        return group.sum(axis=1)',
+    ),
+    (
+        'an across count counts members, with a value or not',
+        'runtime/hto_rt.py',
+        '    size = group.count(axis=1)',
+        '    size = member.sum(axis=1)',
+    ),
+    (
+        'a panel may have a symbol that is not a string',
+        'runtime/hto_rt.py',
+        '    for symbol in panel:\n        if not isinstance(symbol, str):',
+        '    for symbol in panel:\n        if False:',
+    ),
+    (
+        'a universe off its grid is accepted',
+        'runtime/hto_rt.py',
+        '        off_grid = index.asi8 % width != 0\n        if off_grid.any():\n            raise ValueError(\n                "input `%s[%r]` is declared',
+        '        off_grid = index.asi8 % width != 0\n        if False:\n            raise ValueError(\n                "input `%s[%r]` is declared',
+    ),
+    (
+        'a universe with bars out of order is accepted',
+        'runtime/hto_rt.py',
+        '        if not (index.is_monotonic_increasing and index.is_unique):\n            raise ValueError("input `%s[%r]` must',
+        '        if False:\n            raise ValueError("input `%s[%r]` must',
+    ),
+    (
+        "a panel's bars are generated with the aggregation last",
+        'lib/emit.ml',
+        '            (word how)\n            (bound_text (bound_of env s))',
+        '            (ignore how; "last")\n            (bound_text (bound_of env s))',
+    ),
+    (
+        'a shift is left out of how far a panel reaches',
+        'lib/emit.ml',
+        '| "shift", [ s; d ] -> moved (duration_value env.known d) (bound_of env s)',
+        '| "shift", [ s; _ ] -> bound_of env s',
+    ),
+    (
+        'a lead is left out of how far a panel reaches',
+        'lib/emit.ml',
+        '| "lead", [ s; d ] -> moved (Int64.neg (duration_value env.known d)) (bound_of env s)',
+        '| "lead", [ s; _ ] -> bound_of env s',
+    ),
+    (
+        'a bar is left out of how far a panel reaches',
+        'lib/emit.ml',
+        '          List.map (fun r -> Barred (r, width, at_start)) (bound_of env s)',
+        '          ignore (width, at_start);\n          bound_of env s',
+    ),
+    (
+        'two series reach only as far as the first',
+        'lib/emit.ml',
+        '| Binop (_, a, b) -> latest (bound_of env a) (bound_of env b)\n  | Call (f, args) -> (\n      match (f.v, args) with\n      | "shift", [ s; d ] -> moved',
+        '| Binop (_, a, b) -> ignore b; bound_of env a\n  | Call (f, args) -> (\n      match (f.v, args) with\n      | "shift", [ s; d ] -> moved',
+    ),
+    (
+        'the bars of a stream made from a panel stop at its own last row',
+        'lib/emit.ml',
+        '            if from_panel env s then (',
+        '            if false && from_panel env s then (',
+    ),
+    (
+        'a stream made by across is not taken to come from a panel',
+        'lib/emit.ml',
+        '| ("shift" | "lead" | "rolling" | "zscore" | "bar" | "across"), s :: _ -> from_panel env s',
+        '| ("shift" | "lead" | "rolling" | "zscore" | "bar"), s :: _ -> from_panel env s',
+    ),
+    (
+        'the end of the sample is read from the streams alone',
+        'lib/emit.ml',
+        '        | Stream _ | Panel _ -> param :: parts.series_params\n        | Num | Duration | Universe _ -> parts.series_params',
+        '        | Stream _ -> param :: parts.series_params\n        | Num | Duration | Universe _ | Panel _ -> parts.series_params',
+    ),
+    (
+        'the end of the sample is the earliest last row, not the latest',
+        'runtime/hto_rt.py',
+        '                if latest is None or index[-1] > latest:',
+        '                if latest is None or index[-1] < latest:',
+    ),
+    (
+        'the end of the sample passes over panels',
+        'runtime/hto_rt.py',
+        '        streams = value.values() if isinstance(value, dict) else [value]\n        for stream in streams:\n            index = getattr',
+        '        streams = [value]\n        for stream in streams:\n            index = getattr',
+    ),
+    (
+        'how far a bar reaches is rounded down to a bar',
+        'runtime/hto_rt.py',
+        '    ahead = -(-moment.value // step) * step - moment.value',
+        '    ahead = (moment.value // step) * step - moment.value',
+    ),
+    (
+        'a bar stamped at its start reaches as far as one stamped at its end',
+        'runtime/hto_rt.py',
+        '    if stamp == "at_start":\n        ahead -= step\n    return moment',
+        '    return moment',
+    ),
+    (
+        'a panel with no symbols is accepted',
+        'runtime/hto_rt.py',
+        '    if not panel:\n        # With no symbol',
+        '    if False:\n        # With no symbol',
+    ),
+    (
+        'a panel cuts a stream it only reads',
+        'lib/emit.ml',
+        '  | KPanel, KStream when reads ->',
+        '  | KPanel, KStream when reads && false ->',
+    ),
+    (
+        "a stream that a panel only reads is cut at the symbol's first row",
+        'runtime/hto_rt.py',
+        '    return {k: f(one, stream) for k, one in panel.items()}',
+        '    return {k: f(one, _since(stream, one)) for k, one in panel.items()}',
+    ),
+]
+
+# Bugs in the scripts that only the real day can show. They are run when
+# the exported day and its tape are both at hand, against the real-data
+# check alone, since no other check reads these files.
+REAL_DATA_BUGS = [
+    (
+        "the export keeps rows from outside the regular session",
+        "scripts/export_itch.py",
+        '    regular = mine[mine["phase"] == REGULAR]',
+        "    regular = mine",
+    ),
+    (
+        "the export flips the sign of the flow",
+        "scripts/export_itch.py",
+        '    amounts = printable["sign"].astype(np.int64) * printable["shares"].astype(np.int64)',
+        '    amounts = -printable["sign"].astype(np.int64) * printable["shares"].astype(np.int64)',
+    ),
+    (
+        "the export counts hidden trades in the flow",
+        "scripts/export_itch.py",
+        '    signed = usable[np.isin(usable["type"], [b"E", b"C"]) & (usable["sign"] != 0)]',
+        '    signed = usable[np.isin(usable["type"], [b"E", b"C", b"P"])]',
+    ),
+    (
+        "the export counts non-printable executions in the flow",
+        "scripts/export_itch.py",
+        '    printable = signed[signed["printable"] != b"N"]',
+        "    printable = signed",
+    ),
+    (
+        "the export keeps one record of the flow at a repeated timestamp, not the sum",
+        "scripts/export_itch.py",
+        '    flow_v = np.add.reduceat(amounts, start).astype("float64") if len(stamps)',
+        '    flow_v = amounts[start].astype("float64") if len(stamps)',
+    ),
+    (
+        "the export writes the bid as the mid",
+        "scripts/export_itch.py",
+        '    both = sane["bid_px"].astype(np.int64) + sane["ask_px"].astype(np.int64)',
+        '    both = 2 * sane["bid_px"].astype(np.int64)',
+    ),
+    (
+        "the export leaves prices in ITCH units",
+        "scripts/export_itch.py",
+        "    mid_v = both[last_at_stamp] / (2.0 * PRICE_UNITS)",
+        "    mid_v = both[last_at_stamp] / 2.0",
+    ),
+    (
+        "the export keeps the first mid at a repeated timestamp, not the last",
+        "scripts/export_itch.py",
+        "    last_at_stamp = np.append(stamps[1:] != stamps[:-1], True)",
+        "    last_at_stamp = np.append(True, stamps[1:] != stamps[:-1])",
+    ),
+    (
+        "the export reads the quote before the opening cross as a mid",
+        "scripts/export_itch.py",
+        '    quoted = usable[np.isin(usable["type"], [b"E", b"C", b"P"])]',
+        '    quoted = usable[np.isin(usable["type"], [b"E", b"C", b"P", b"Q"])]',
+    ),
+    (
+        "the export takes Eastern midnight to be UTC midnight",
+        "scripts/export_itch.py",
+        '    midnight_utc_ns = pd.Timestamp(date, tz="America/New_York").value',
+        '    midnight_utc_ns = pd.Timestamp(date, tz="UTC").value',
+    ),
+    (
+        "the export keeps a crossed or locked quote",
+        "scripts/export_itch.py",
+        '    sane = two_sided[two_sided["bid_px"] < two_sided["ask_px"]]',
+        "    sane = two_sided",
+    ),
+    (
+        "the export keeps a quote with one side empty",
+        "scripts/export_itch.py",
+        '    two_sided = quoted[(quoted["bid_px"] > 0) & (quoted["ask_px"] > 0)]',
+        "    two_sided = quoted",
+    ),
+    (
+        "the export keeps records from outside trading state T",
+        "scripts/export_itch.py",
+        '    usable = regular[((regular["flags"] & BAD_FLAGS) == 0) & (regular["tstate"] == b"T")]',
+        '    usable = regular[(regular["flags"] & BAD_FLAGS) == 0]',
+    ),
+    (
+        "the export keeps orphan, over-executed and halted records",
+        "scripts/export_itch.py",
+        '    usable = regular[((regular["flags"] & BAD_FLAGS) == 0) & (regular["tstate"] == b"T")]',
+        '    usable = regular[regular["tstate"] == b"T"]',
+    ),
+    (
+        "the export drops a record for a flag that only says a size was capped",
+        "scripts/export_itch.py",
+        '    usable = regular[((regular["flags"] & BAD_FLAGS) == 0) & (regular["tstate"] == b"T")]',
+        '    usable = regular[(regular["flags"] == 0) & (regular["tstate"] == b"T")]',
+    ),
+    (
+        "by hand, the volatility window is 61 rows",
+        "scripts/pipeline_by_hand.py",
+        "        vol_60 = spread(ret_1s, 60, 2)",
+        "        vol_60 = spread(ret_1s, 61, 2)",
+    ),
+    (
+        "by hand, the label looks four rows ahead",
+        "scripts/pipeline_by_hand.py",
+        "    fwd_ret = mid_1s.shift(-5) / mid_1s - 1",
+        "    fwd_ret = mid_1s.shift(-4) / mid_1s - 1",
+    ),
+    (
+        "by hand, a bar is stamped with the second it starts in",
+        "scripts/pipeline_by_hand.py",
+        '    mid_1s = mid.groupby(mid.index.ceil("1s")).last().asfreq("1s")',
+        '    mid_1s = mid.groupby(mid.index.floor("1s")).last().asfreq("1s")',
+    ),
+    (
+        "by hand, an empty second of flow is left missing in the filled program",
+        "scripts/pipeline_by_hand.py",
+        '    flow_1s = flow_1s.asfreq("1s", fill_value=0.0) if fill else flow_1s.asfreq("1s")',
+        '    flow_1s = flow_1s.asfreq("1s")',
+    ),
+    (
+        "by hand, a missing momentum is filled with one",
+        "scripts/pipeline_by_hand.py",
+        "        momentum = momentum.where(momentum.notna(), 0.0)",
+        "        momentum = momentum.where(momentum.notna(), 1.0)",
+    ),
+    (
+        "by hand, the momentum window is 30 rows with every row required",
+        "scripts/pipeline_by_hand.py",
+        "    momentum = ret_1s.rolling(30, min_periods=1).mean() / vol_60",
+        "    momentum = ret_1s.rolling(30).mean() / vol_60",
+    ),
+    (
+        'by hand, the slow spread is taken over five minutes',
+        'scripts/pipeline_by_hand.py',
+        '        fast, slow = spread(ret_1s, 60, 10), spread(ret_1s, 600, 10)',
+        '        fast, slow = spread(ret_1s, 60, 10), spread(ret_1s, 300, 10)',
+    ),
+    (
+        'by hand, the fast spread needs nine returns',
+        'scripts/pipeline_by_hand.py',
+        '        fast, slow = spread(ret_1s, 60, 10), spread(ret_1s, 600, 10)',
+        '        fast, slow = spread(ret_1s, 60, 9), spread(ret_1s, 600, 10)',
+    ),
+    (
+        'by hand, the slow spread is used ahead of the fast one',
+        'scripts/pipeline_by_hand.py',
+        '        vol_60 = fast.where(fast.notna(), slow)',
+        '        vol_60 = slow.where(slow.notna(), fast)',
+    ),
+]
+REAL_DATA_FILES = {rel for _, rel, _, _ in REAL_DATA_BUGS}
+
+# Bugs in the scripts for many real stocks: the exporter that chooses and
+# writes them, and the hand-written version of examples/many_stocks.hto.
+# They are run against scripts/diff_panel.py, when the exported panel and
+# its tape are both at hand.
+PANEL_BUGS = [
+    (
+        'the panel takes stocks listed on any exchange',
+        'scripts/export_panel.py',
+        'NASDAQ_LISTED = ("Q", "G", "S")',
+        'NASDAQ_LISTED = ("Q", "G", "S", "N")',
+    ),
+    (
+        'the choice of stocks counts non-printable executions',
+        'scripts/export_panel.py',
+        '        & (records["sign"] != 0)\n        & (records["printable"] != b"N")\n',
+        '        & (records["sign"] != 0)\n',
+    ),
+    (
+        'the choice of stocks is in order of symbol, not of executions',
+        'scripts/export_panel.py',
+        '    ordered = sorted(candidates)',
+        '    ordered = sorted(candidates, key=lambda row: row[1])',
+    ),
+    (
+        'the choice of stocks never reaches the most traded',
+        'scripts/export_panel.py',
+        'places = sorted({(2 * k * (n - 1) + (how_many - 1)) // (2 * (how_many - 1)) for k in range(how_many)})',
+        'places = sorted({(2 * k * (n - 2) + (how_many - 1)) // (2 * (how_many - 1)) for k in range(how_many)})',
+    ),
+    (
+        'the choice of stocks rounds every place down',
+        'scripts/export_panel.py',
+        'places = sorted({(2 * k * (n - 1) + (how_many - 1)) // (2 * (how_many - 1)) for k in range(how_many)})',
+        'places = sorted({(2 * k * (n - 1)) // (2 * (how_many - 1)) for k in range(how_many)})',
+    ),
+    (
+        "the index is the fund's flow, not its mid",
+        'scripts/export_panel.py',
+        '    (index_t, index_v), _, index_detail = export_itch.streams(records, index_locate, midnight_utc_ns)',
+        '    _, (index_t, index_v), index_detail = export_itch.streams(records, index_locate, midnight_utc_ns)',
+    ),
+    (
+        "the mid and the flow of the panel are written to each other's files",
+        'scripts/export_panel.py',
+        '    for name, path in (("mid", mid_path), ("flow", flow_path)):\n        pd.concat',
+        '    for name, path in (("flow", mid_path), ("mid", flow_path)):\n        pd.concat',
+    ),
+    (
+        'the panel stamps its rows an hour late',
+        'scripts/export_panel.py',
+        '    midnight_utc_ns = pd.Timestamp(date, tz="America/New_York").value\n    records = export_itch.read_tape(tape_path)',
+        '    midnight_utc_ns = pd.Timestamp(date, tz="America/Chicago").value\n    records = export_itch.read_tape(tape_path)',
+    ),
+    (
+        'by hand, the spread is over 59 seconds',
+        'scripts/many_by_hand.py',
+        '    vol = spread(ret, 60)',
+        '    vol = spread(ret, 59)',
+    ),
+    (
+        'by hand, the busy list holds 99',
+        'scripts/many_by_hand.py',
+        'def by_hand(mid, flow, index, busiest=100):',
+        'def by_hand(mid, flow, index, busiest=99):',
+    ),
+    (
+        'by hand, level stocks are taken in reverse order of name',
+        'scripts/many_by_hand.py',
+        '            order = np.lexsort((names[there], -values[i][there]))[:busiest]',
+        '            order = np.lexsort((-names[there], -values[i][there]))[:busiest]',
+    ),
+    (
+        'by hand, level stocks share the lowest place and not the mean',
+        'scripts/many_by_hand.py',
+        '        out[there] = (below + (level + 1) / 2 - 1) / (len(group) - 1)',
+        '        out[there] = below / (len(group) - 1)',
+    ),
+    (
+        'by hand, the label looks four seconds ahead',
+        'scripts/many_by_hand.py',
+        '    fwd_ret = (price.shift(-5) / price - 1)',
+        '    fwd_ret = (price.shift(-4) / price - 1)',
+    ),
+    (
+        "by hand, a stock's bars stop at the bar of the last trade of all, one second early",
+        'scripts/many_by_hand.py',
+        '    last_bar = max(ends).ceil("1s")',
+        '    last_bar = max(ends).floor("1s")',
+    ),
+    (
+        "by hand, the index is missing at a stock's first second and the second after",
+        'scripts/many_by_hand.py',
+        '.where(mid_rows & mid_rows.shift(1, fill_value=False))',
+        '.where(mid_rows & mid_rows.shift(2, fill_value=False))',
+    ),
+]
+
+PANEL_FILES = {rel for _, rel, _, _ in PANEL_BUGS}
+
+# Bugs in the measurement of what a hindsight list knows: the script that
+# runs the compiled lists and makes the tables, and the script that
+# repeats it at looser tests, with its second route and its drawing of
+# the stocks again. They are run against scripts/fair_baseline.py, when
+# the exported panel is at hand.
+BASELINE_BUGS = [
+    (
+        "the first route reads the next return one second late",
+        "scripts/demo_universe.py",
+        '"move": fwd.loc[minutes].abs().to_numpy(),',
+        '"move": fwd.shift(1).loc[minutes].abs().to_numpy(),',
+    ),
+    (
+        "never active counts stocks that have no price yet",
+        "scripts/demo_universe.py",
+        '("never active that day", priced & ~ever),',
+        '("never active that day", ~ever),',
+    ),
+    (
+        "a group's share that move counts a price that stays put",
+        "scripts/demo_universe.py",
+        '(values > 0).mean() if len(values) else float("nan")))',
+        '(values >= 0).mean() if len(values) else float("nan")))',
+    ),
+    (
+        "the minutes measured start at the open",
+        "scripts/demo_universe.py",
+        'first, last = grid[0] + pd.Timedelta("15min"), grid[-1] - pd.Timedelta("10min")',
+        'first, last = grid[0], grid[-1] - pd.Timedelta("10min")',
+    ),
+    (
+        "counted by hand, the window is 601 seconds",
+        "scripts/demo_universe.py",
+        "rolling(WINDOW, min_periods=1)",
+        "rolling(WINDOW + 1, min_periods=1)",
+    ),
+    (
+        "a looser test is compiled one second stricter than asked",
+        "scripts/demo_universe.py",
+        'text.replace(old, "trailing, count, %d)" % needed)',
+        'text.replace(old, "trailing, count, %d)" % (needed + 1))',
+    ),
+    (
+        "counted by hand, every test is 20 seconds",
+        "scripts/demo_universe.py",
+        "    now = seconds >= needed\n",
+        "    now = seconds >= NEEDED\n",
+    ),
+    (
+        "the whole-day list is measured as the list of stocks active so far",
+        "scripts/demo_universe.py",
+        '"ever": on_ever.loc[minutes].to_numpy(),',
+        '"ever": on_so_far.loc[minutes].to_numpy(),',
+    ),
+    (
+        "the second route looks 299 seconds ahead",
+        "scripts/fair_baseline.py",
+        "AHEAD = 300 ",
+        "AHEAD = 299 ",
+    ),
+    (
+        "the second route's window is 601 seconds",
+        "scripts/fair_baseline.py",
+        'np.searchsorted(traded, minutes - WINDOW, side="right")',
+        'np.searchsorted(traded, minutes - WINDOW - 1, side="right")',
+    ),
+    (
+        "the second route calls a stock active so far from its first trade",
+        "scripts/fair_baseline.py",
+        "(minutes >= met[0]) & marked",
+        "(minutes >= traded[0]) & marked",
+    ),
+    (
+        "the second route fits the test into 601 seconds",
+        "scripts/fair_baseline.py",
+        "<= WINDOW - 1]",
+        "<= WINDOW]",
+    ),
+    (
+        "the sums behind a correlation leave out the square",
+        "scripts/fair_baseline.py",
+        "(x * x).sum(axis=0)",
+        "x.sum(axis=0)",
+    ),
+    (
+        "the sums behind a correlation count every cell, priced or not",
+        "scripts/fair_baseline.py",
+        'np.stack([have.sum(axis=0).astype("float64"), ',
+        'np.stack([np.full(have.shape[1], float(have.shape[0])), ',
+    ),
+    (
+        "a stock with no return at a minute measured is let through",
+        "scripts/demo_universe.py",
+        "    if unknown:\n",
+        "    if unknown < 0:\n",
+    ),
+    (
+        "the last stock is never drawn",
+        "scripts/fair_baseline.py",
+        "random.randint(0, stocks, size=(DRAWS, stocks))",
+        "random.randint(0, stocks - 1, size=(DRAWS, stocks))",
+    ),
+    (
+        "a stock drawn twice counts once",
+        "scripts/fair_baseline.py",
+        'for row in drawn]).astype("float64")',
+        'for row in drawn]).clip(0, 1).astype("float64")',
+    ),
+]
+BASELINE_FILES = {rel for _, rel, _, _ in BASELINE_BUGS}
+
+# Bugs in the demo, which prints numbers people will read. They are run
+# against scripts/check_demo.py, which reaches the same numbers by a
+# second route. It works on invented data, so these can always be run.
+DEMO_BUGS = [
+    (
+        "the demo correlates with the last five seconds, not the next",
+        "scripts/demo.py",
+        'LABEL = "label fwd_ret = lead(mid_1s, 5s) / mid_1s - 1\\n"',
+        'LABEL = "label fwd_ret = mid_1s / shift(mid_1s, 5s) - 1\\n"',
+    ),
+    (
+        "the demo's different future is the same future",
+        "scripts/demo.py",
+        "    values[later] = values[later] * rng.uniform(0.5, 1.5, len(later)) + rng.uniform(-1, 1, len(later))",
+        "    values[later] = values[later] * 1.0",
+    ),
+    (
+        "the demo counts rows after the cut as already known",
+        "scripts/demo.py",
+        "    a, b = before[before.index <= cut_time], after[after.index <= cut_time]",
+        "    a, b = before, after",
+    ),
+    (
+        "the demo's correlation counts a missing value as zero",
+        "scripts/demo.py",
+        "    both = both[np.isfinite(both).all(axis=1)]",
+        "    both = both.fillna(0.0)",
+    ),
+]
+DEMO_CHECK = ("demo check", [sys.executable, "scripts/check_demo.py"])
+REAL_DATA_CHECK = ("real data", [sys.executable, "scripts/diff_itch.py", "--quick", "--require-tape"])
+PANEL_CHECK = ("many real stocks", [sys.executable, "scripts/diff_panel.py", "--quick", "--require-tape"])
+BASELINE_CHECK = ("a fairer baseline", [sys.executable, "scripts/fair_baseline.py"])
+
+# Whether this pandas leaves anything behind in the spread of a window of
+# identical values. Version 3.0.5 does and 2.3.3 does not. Where it does
+# not, the bug named RESIDUE_BUG changes nothing and cannot be caught.
+RESIDUE_PROBE = """
+import random
+import pandas as pd
+rng = random.Random(133)
+values = [rng.uniform(-1e-3, 1e-3) for _ in range(rng.randrange(60, 300))] + [0.0] * 12
+index = pd.to_datetime([i * 10**9 for i in range(len(values))], unit="ns", utc=True)
+tail = pd.Series(values, index=index).rolling(pd.Timedelta("5s"), closed="right").std().iloc[-6:]
+raise SystemExit(0 if (tail != 0).any() else 1)
+"""
+
+# Every check is run for every bug, so the output shows which ones can see it.
+CHECKS = [
+    ("expect tests", ["dune", "test"]),
+    ("lexer differential", [sys.executable, "scripts/diff_lexer.py", "1000", "0"]),
+    ("parser differential", [sys.executable, "scripts/diff_parser.py", "1000", "0"]),
+    ("checker differential", [sys.executable, "scripts/diff_check.py", "1000", "0"]),
+    ("generated code", [sys.executable, "scripts/diff_emit.py", "300", "0"]),
+]
+
+
+# The longest one check may take. A check that hangs would otherwise
+# stop the run for good, and stopping it by hand makes it look like a
+# check that failed, which this script counts as a bug caught.
+CHECK_SECONDS = 1800
+TIMED_OUT = "timed out"
+ONE_AT_A_TIME = threading.Lock()
+
+
+def run(cmd, cwd):
+    """Run a command. Returns (exit code, output), with TIMED_OUT in place
+    of the exit code if it did not finish in CHECK_SECONDS."""
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=CHECK_SECONDS)
+    except subprocess.TimeoutExpired:
+        return TIMED_OUT, ""
+    return p.returncode, (p.stdout + p.stderr)
+
+
+def try_bug(work, bug):
+    """Apply one bug to the copy at `work`, run the checks, undo it.
+    Returns (caught, line to print)."""
+    description, rel, old, new = bug
+    path = os.path.join(work, rel)
+    with open(path, encoding="utf-8") as f:
+        original = f.read()
+    if original.count(old) != 1:
+        return False, "NOT APPLIED  %s (the text to replace was found %d times)" % (
+            description, original.count(old))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(original.replace(old, new))
+    try:
+        code, _ = run(["dune", "build"], work)
+        if code != 0:
+            return False, "DOES NOT BUILD  %s" % description
+        if rel in REAL_DATA_FILES:
+            checks = [REAL_DATA_CHECK]
+        elif rel in PANEL_FILES:
+            checks = [PANEL_CHECK]
+        elif rel in BASELINE_FILES:
+            checks = [BASELINE_CHECK]
+        elif rel == "scripts/demo.py":
+            checks = [DEMO_CHECK]
+        else:
+            checks = CHECKS
+        if checks == [PANEL_CHECK]:
+            # This check holds a whole day of 200 stocks in memory, several
+            # times over. Two of them at once can run a small machine out
+            # of memory, so they take turns.
+            with ONE_AT_A_TIME:
+                codes = [(name, run(cmd, work)[0]) for name, cmd in checks]
+        else:
+            codes = [(name, run(cmd, work)[0]) for name, cmd in checks]
+        stalled = [name for name, code in codes if code == TIMED_OUT]
+        if stalled:
+            # No verdict: a check that never finished says nothing about the bug.
+            return False, "NO RESULT  %s (%s did not finish in %d seconds)" % (
+                description, ", ".join(stalled), CHECK_SECONDS)
+        killed = [name for name, code in codes if isinstance(code, int) and code < 0]
+        if killed:
+            # No verdict either: a check stopped by a signal, as when the
+            # machine runs out of memory, did not fail because of the bug.
+            return False, "NO RESULT  %s (%s was stopped by a signal)" % (description, ", ".join(killed))
+        by = [name for name, code in codes if code != 0]
+        if by:
+            return True, "caught  %-50s by %s" % (description, ", ".join(by))
+        return False, "MISSED  %s" % description
+    finally:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(original)
+
+
+def main():
+    jobs = min(4, os.cpu_count() or 1)
+    args = sys.argv[1:]
+    if args[:1] == ["--jobs"] and len(args) == 2 and args[1].isdigit() and int(args[1]) > 0:
+        jobs = int(args[1])
+    elif args:
+        print("usage: planted_bugs.py [--jobs N]")
+        return 2
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # Each worker gets its own copy of the repo, so bugs never mix.
+        works = []
+        for n in range(jobs):
+            work = os.path.join(tmp, "copy%d" % n, "hitherto")
+            shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns(".git"))
+            works.append(work)
+
+        code, out = run(["dune", "build"], works[0])
+        if code != 0:
+            print("the unmodified copy does not build:\n" + out)
+            return 2
+        for name, cmd in CHECKS + [DEMO_CHECK]:
+            if run(cmd, works[0])[0] != 0:
+                print("the unmodified copy fails its own %s" % name)
+                return 2
+
+        bugs, skipped = list(BUGS) + DEMO_BUGS, []
+        if run([sys.executable, "-c", RESIDUE_PROBE], works[0])[0] != 0:
+            bugs = [bug for bug in bugs if bug[0] != RESIDUE_BUG]
+            skipped.append("%s (this pandas already gives exactly zero there)" % RESIDUE_BUG)
+        if run(REAL_DATA_CHECK[1], works[0])[0] == 0:
+            bugs += REAL_DATA_BUGS
+        else:
+            skipped += [
+                "%s (the real-data check does not pass here: it needs demo/data, the tape, pandas and pyarrow)"
+                % bug[0]
+                for bug in REAL_DATA_BUGS
+            ]
+        if run(PANEL_CHECK[1], works[0])[0] == 0:
+            bugs += PANEL_BUGS
+        else:
+            skipped += [
+                "%s (the check on many real stocks does not pass here: it needs demo/data/panels, "
+                "the tape, pandas and pyarrow)" % bug[0]
+                for bug in PANEL_BUGS
+            ]
+        if run(BASELINE_CHECK[1], works[0])[0] == 0:
+            bugs += BASELINE_BUGS
+        else:
+            skipped += [
+                "%s (the fairer baseline does not pass here: it needs demo/data/panels, pandas and pyarrow)" % bug[0]
+                for bug in BASELINE_BUGS
+            ]
+
+        todo = queue.Queue()
+        for index, bug in enumerate(bugs):
+            todo.put((index, bug))
+        results = {}  # index -> (caught, line)
+        lock = threading.Lock()
+        printed = [0]
+
+        def worker(work):
+            while True:
+                try:
+                    index, bug = todo.get_nowait()
+                except queue.Empty:
+                    return
+                outcome = try_bug(work, bug)
+                with lock:
+                    results[index] = outcome
+                    # Print in the order of the list, as soon as each line is ready.
+                    while printed[0] in results:
+                        print(results[printed[0]][1], flush=True)
+                        printed[0] += 1
+
+        threads = [threading.Thread(target=worker, args=(work,)) for work in works]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    for line in skipped:
+        print("skipped  " + line)
+    caught_all = len(results) == len(bugs) and all(caught for caught, _ in results.values())
+    if not caught_all:
+        print("some planted bugs were NOT caught")
+    elif skipped:
+        print("every planted bug that was run was caught: %d run, %d skipped" % (len(bugs), len(skipped)))
+    else:
+        print("every planted bug was caught")
+    return 0 if caught_all else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

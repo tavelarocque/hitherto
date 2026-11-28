@@ -131,6 +131,25 @@ A 30-minute move of that price has a standard deviation of about 0.42%, so the l
 
 The first run of this measurement failed its own check, and the reason was a second look-ahead, in the evaluation. The plan averaged each day's mean return, and by that average the honest rule made +0.15% per trade, almost seven standard errors from zero. A day's mean divides by the number of entries in the day, which is not known until the day is over, and a day that keeps falling has more of them. `docs/26-minmax-and-a-shipped-leak.md` has the plan as it was written, the failure, a two-entry example that shows the bias by hand, and the statistic that replaced it. No type in this language would have caught that one: it is not in a feature.
 
+## A leak in a library
+
+The leak above was already marked by the people who published it. This one was looked for. The rules for what would count were written down first, in `leakhunt/PLAN.md`: a test that changes the data after a cut and shows an earlier value move, on default arguments, in something used as a feature, and not already reported. `leakhunt/harness.py` ran that test on all 355 indicators that five Python libraries expose on their defaults: ta, pandas-ta, finta, stockstats and freqtrade's technical. Nine moved. Eight were already known or read the future by what they are, such as an Ichimoku chikou span. The ninth is `STOCHRSI` in finta 1.3, the latest release:
+
+```
+((rsi - rsi.min()) / (rsi.max() - rsi.min())).rolling(window=stoch_period).mean()
+```
+
+Its docstring describes the usual indicator, RSI against its range over a set time period. The code takes the range over the whole table, so every value depends on RSI values that come later. No report of it turned up in finta's issues, its pull requests or on the web. Written in Hitherto, `examples/leak_stochrsi.hto`, it is refused.
+
+One public freqtrade strategy buys when it is below 0.2 and sells above 0.8. `leakhunt/stochrsi_measure.py` runs that rule on 200 invented paths of a price nothing can predict, as backtested and as the indicator stood at each bar:
+
+| Version | Trades | Return per trade | Standard error |
+| --- | --- | --- | --- |
+| As of each bar | 111 | +2.13% | 1.37% |
+| As backtested | 122 | +2.47% | 1.19% |
+
+The two cannot be told apart: the rule trades about once a path and each trade is mostly noise. What the leak does change is what the backtest describes. 11 of its 122 entries, 9%, were made where the indicator as it stood then was not below 0.2, which the strategy running live would not have done. `docs/28-a-leak-in-a-library.md` has the plan as written before the run, the checks, and the limits. Nothing has been reported to finta.
+
 ## Install
 
 ```
@@ -245,7 +264,7 @@ A duration is not a number. `5s * 2` is an error, and a negative shift is writte
 
 The compiler was built in twenty steps, and each step had to pass the same four kinds of check before the next began.
 
-**Expect tests.** 197 of them, recording the exact output for small programs, including every error message.
+**Expect tests.** 198 of them, recording the exact output for small programs, including every error message.
 
 **Independent references.** The lexer, the parser and the type checker each have a second implementation in Python, written separately. The two are compared on thousands of random programs, valid and invalid, down to the position and text of every error. The code generator has a second implementation in Python too. That one is a port and not an independent design, and it has to write the same Python as the OCaml one, character for character, on every program.
 
@@ -361,6 +380,7 @@ Each `leak_*.hto` file is a small program with one look-ahead leak in it. The fi
 | `leak_zscore.hto` | A z-score computed with the mean and spread of the whole sample |
 | `leak_universe.hto` | Stocks compared over the list of those that trade at some point in the sample |
 | `leak_minmax.hto` | A baseline of the price scaled by its smallest and largest value over the whole sample, as in four published strategies |
+| `leak_stochrsi.hto` | finta's stochastic RSI, scaled by the smallest and largest RSI of the whole table |
 
 ## Layout
 
@@ -379,7 +399,8 @@ lib/check.ml          the type checker
 lib/emit.ml           the code generator
 runtime/hto_rt.py     the small Python module the generated code imports
 test/                 expect tests
-examples/             four versions of the pipeline, two for many stocks and five leak programs
+examples/             four versions of the pipeline, two for many stocks and six leak programs
+leakhunt/             the search for a leak in five indicator libraries, and the measurement of the one found
 docs/                 one prose walkthrough per build step
 hitherto/             the compiler a second time, in Python: lexer.py, parser.py,
                       checker.py and emit.py, with api.py and a command line around them
@@ -447,6 +468,7 @@ LICENSE               MIT
 | `25-ci-and-no-ocaml.md` | Checks that run on every push, a check that needs no OCaml, and scripts that work with either compiler |
 | `26-minmax-and-a-shipped-leak.md` | `minmax`, a leak from four published strategies, and a measurement whose own average looked ahead |
 | `27-sums-of-its-own.md` | A newer pandas that rounds a bar's sum by what comes later, and a runtime that adds bars up itself |
+| `28-a-leak-in-a-library.md` | A changed-future test of 355 indicators, a leak in finta's StochRSI, and what it does to a rule built on it |
 
 ## Licence
 

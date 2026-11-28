@@ -2145,3 +2145,7 @@ let%expect_test "minmax of a panel is a panel, and of a universe is refused" =
 let%expect_test "the leak of the published strategies is refused as its file says" =
   against_expected "leak_minmax";
   [%expect {| leak_minmax.hto is rejected exactly as leak_minmax.expected says |}]
+
+let%expect_test "the stochastic RSI of a published library is refused as its file says" =
+  against_expected "leak_stochrsi";
+  [%expect {| leak_stochrsi.hto is rejected exactly as leak_stochrsi.expected says |}]

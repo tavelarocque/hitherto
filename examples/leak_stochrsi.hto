@@ -1,0 +1,14 @@
+# The stochastic RSI of a published Python library, written in Hitherto.
+#
+# finta 1.3 (github.com/peerchemist/finta) puts RSI on a scale from 0 to 1
+# using the smallest and largest RSI of the whole table, then averages the
+# last 14 values. Its docstring says the range is taken over a set time
+# period. The code takes it over all of the data, so every value depends on
+# RSI values that come later. leakhunt/RESULTS.md says how it was found.
+#
+# RSI itself only looks back, so it comes in here as an input with no
+# delay, on 15-minute bars. The scaling step is what the compiler refuses.
+
+input rsi : Stream[bar 15min, lag 0ms]
+
+feature stoch_rsi = rolling(minmax(rsi, full_sample), 210min, trailing, mean)

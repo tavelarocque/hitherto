@@ -1,0 +1,4 @@
+leak_stochrsi.hto:14:21: error: feature reads the future
+  feature `stoch_rsi` has lag `future`, and a feature needs a lag of zero or less
+  cause : minmax(..., full_sample) at 14:29 uses the whole sample
+  hint  : use `expanding`

@@ -63,7 +63,7 @@ Once it passes, ask yourself whether your function repeats `moved` almost exactl
 
 ## Step 4: teach the reference checker
 
-Open `scripts/check_ref.py` and find `check_moved`, then the place in `check_expr` where `"shift"` and `"lead"` are recognised. Add `diff` there. The reference is deliberately a second, independent implementation, so write it from your rule and not by translating your OCaml.
+Open `hitherto/checker.py` (it was `scripts/check_ref.py` until milestone 24) and find `check_moved`, then the place in `check_expr` where `"shift"` and `"lead"` are recognised. Add `diff` there. The reference is deliberately a second, independent implementation, so write it from your rule and not by translating your OCaml.
 
 Run the script again. Part 3 should pass.
 

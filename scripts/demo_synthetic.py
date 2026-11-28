@@ -2,24 +2,24 @@
 """Compile the target program and run it on made-up data.
 
 This is the smallest end-to-end run there is: `examples/pipeline.hto` is
-compiled to Python by `htoc`, the Python is loaded, and its `run`
-function is called on ten minutes of invented mid-prices and trades.
-The data means nothing. The point is that the whole chain works, from
-source text to features.
+compiled to Python, the Python is loaded, and its `run` function is
+called on ten minutes of invented mid-prices and trades. The data means
+nothing. The point is that the whole chain works, from source text to
+features.
 
-Needs pandas. Usage, from the repo root after `dune build`:
+The compiler is `htoc` where it has been built and the one in Python
+where it has not. Needs pandas. Usage, from the repo root:
     python3 scripts/demo_synthetic.py
 """
 
 import os
 import random
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-HTOC = os.path.join(ROOT, "_build", "default", "bin", "htoc.exe")
 sys.path.insert(0, os.path.join(ROOT, "runtime"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 try:
     import pandas as pd
@@ -50,17 +50,15 @@ def invented_data(seed=0, seconds=600):
 
 
 def main():
-    if not os.path.exists(HTOC):
-        print("htoc is not built. Run `dune build` first.")
-        return 2
-    source = os.path.join(ROOT, "examples", "pipeline.hto")
-    compiled = subprocess.run([HTOC, source], capture_output=True, text=True)
-    if compiled.returncode != 0:
-        print(compiled.stderr)
+    import itch_inputs  # here and not at the top: scripts/demo.py imports this file for its data
+
+    code, python, complaint = itch_inputs.run_compiler([os.path.join(ROOT, "examples", "pipeline.hto")])
+    if code != 0:
+        print(complaint)
         return 1
 
     namespace = {}
-    exec(compile(compiled.stdout, "pipeline.py", "exec"), namespace)
+    exec(compile(python, "pipeline.py", "exec"), namespace)
     mid, flow = invented_data()
     result = namespace["run"](mid, flow)
 

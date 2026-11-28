@@ -4,6 +4,7 @@ how to load one as Hitherto inputs, and how to compile an example program."""
 import json
 import os
 import subprocess
+import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -61,32 +62,61 @@ def load(name=DEFAULT, data_dir=DATA):
     return read_stream(mid_path), read_stream(flow_path)
 
 
-def compile_pipeline(file_name="pipeline.hto"):
-    """The Python that htoc generates for one of the example programs."""
-    if not os.path.exists(HTOC):
+def compiler():
+    """The command that compiles a program, and the environment to run it
+    in. That is `htoc` where it has been built. Where it has not, or
+    where HITHERTO_COMPILER=python asks for it, it is the compiler in
+    Python, which prints the same thing for every program. So the
+    scripts that use this work on a machine with no OCaml."""
+    choice = os.environ.get("HITHERTO_COMPILER", "")
+    if choice not in ("", "htoc", "python"):
+        raise SystemExit("HITHERTO_COMPILER is `%s`, and it can be `htoc` or `python`" % choice)
+    if choice != "python" and os.path.exists(HTOC):
+        return [HTOC], None
+    if choice == "htoc":
         raise SystemExit("htoc is not built. Run `dune build` first.")
-    source = os.path.join(ROOT, "examples", file_name)
-    compiled = subprocess.run([HTOC, source], capture_output=True, text=True)
-    if compiled.returncode != 0:
-        raise SystemExit("htoc rejected examples/%s:\n%s" % (file_name, compiled.stderr))
-    return compiled.stdout
+    try:
+        import hitherto
+    except ImportError:
+        sys.path.insert(0, ROOT)  # not installed: use the package in this repository
+        import hitherto
+    # The child process must find the same package this one did.
+    home = os.path.dirname(os.path.dirname(os.path.abspath(hitherto.__file__)))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([home] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    return [sys.executable, "-m", "hitherto"], env
+
+
+def run_compiler(arguments, cwd=None):
+    """(exit code, what it printed, what it complained of) for the
+    compiler run on these arguments."""
+    command, env = compiler()
+    done = subprocess.run(command + arguments, capture_output=True, text=True, cwd=cwd, env=env)
+    return done.returncode, done.stdout, done.stderr
+
+
+def compile_pipeline(file_name="pipeline.hto"):
+    """The Python the compiler generates for one of the example programs."""
+    code, python, complaint = run_compiler([os.path.join(ROOT, "examples", file_name)])
+    if code != 0:
+        raise SystemExit("the compiler rejected examples/%s:\n%s" % (file_name, complaint))
+    return python
 
 
 def compile_source(text):
-    """Compile a program given as text. Returns (Python, None) when htoc
-    accepts it and (None, the compiler's message) when it does not."""
+    """Compile a program given as text. Returns (Python, None) when the
+    compiler accepts it and (None, the compiler's message) when it does
+    not."""
     import tempfile
 
-    if not os.path.exists(HTOC):
-        raise SystemExit("htoc is not built. Run `dune build` first.")
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "program.hto")
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
-        compiled = subprocess.run([HTOC, "program.hto"], capture_output=True, text=True, cwd=tmp)
-    if compiled.returncode != 0:
-        return None, compiled.stderr
-    return compiled.stdout, None
+        code, python, complaint = run_compiler(["program.hto"], cwd=tmp)
+    if code != 0:
+        return None, complaint
+    return python, None
 
 
 def load_run(code):

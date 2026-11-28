@@ -1,17 +1,15 @@
-#!/usr/bin/env python3
-"""An independent reference tokenizer for Hitherto.
+"""The tokenizer of the Python compiler.
 
 It is written by hand as a character scanner and shares no code with
-lib/lexer.mll. Its only job is to disagree with the real lexer when one
-of the two is wrong. scripts/diff_lexer.py compares them.
+lib/lexer.mll, the tokenizer of the OCaml compiler. It began as a test
+reference whose only job was to disagree with that one when either was
+wrong, and scripts/diff_lexer.py still compares the two.
 
 Output matches `htoc --tokens`: one "line:col-line:col<TAB>TOKEN" per
 line, giving where the token starts and the position just after it. On the
 first error nothing is printed to stdout, the message goes to stderr as
 "file:line:col: error: message", and the exit code is 1.
 """
-
-import sys
 
 KEYWORDS = {
     "input": "INPUT",
@@ -182,12 +180,3 @@ def run(path):
     ]
     return "".join(lines), "", 0
 
-
-if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.stderr.write("usage: lexer_ref.py <file.hto>\n")
-        sys.exit(2)
-    stdout_text, stderr_text, code = run(sys.argv[1])
-    sys.stdout.write(stdout_text)
-    sys.stderr.write(stderr_text)
-    sys.exit(code)

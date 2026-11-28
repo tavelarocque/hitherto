@@ -151,9 +151,7 @@ def check(description, mid, flow):
 
 
 def main():
-    if not os.path.exists(itch_inputs.HTOC):
-        print("htoc is not built. Run `dune build` first.")
-        return 2
+    itch_inputs.compiler()  # stops here, with the reason, if there is none to use
     description, real, mid, flow = demo.data(invented=True)
     if not check(description, mid, flow):
         return 1

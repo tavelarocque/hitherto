@@ -1,5 +1,7 @@
 # Hitherto
 
+[![CI](https://github.com/tavelarocque/hitherto/actions/workflows/ci.yml/badge.svg)](https://github.com/tavelarocque/hitherto/actions/workflows/ci.yml)
+
 Hitherto is a small typed language for time-series feature pipelines. Its compiler rejects any feature that reads the future, then emits ordinary Python with pandas. The name means "up to this point in time", which is all a feature is allowed to see.
 
 Look-ahead bias is the classic silent bug in a backtest. A feature at time t quietly uses data that only existed after t, the backtest looks excellent, and the live strategy fails. Hitherto puts the check in the type system, so the mistake is a compile error with a line number.
@@ -103,14 +105,40 @@ So the comparison that was fixed in advance shows no advantage for hindsight. He
 
 This is one day and 200 stocks, about the size of a move and not its direction, and not a profit. The reason to refuse a whole-day list is that it cannot be computed live, and that holds whatever it scores. And the checker only sees a list that is built in the program. The 200 stocks themselves were chosen by a script from those that traded that day, which is the same kind of list, made where the checker cannot see it.
 
+## Install
+
+```
+pip install git+https://github.com/tavelarocque/hitherto
+```
+
+That installs the compiler written in Python, the command `hitherto`, and the one small module the generated code imports. It needs Python 3.11 or later and pandas 2.3 or later, and no OCaml.
+
+```python
+import hitherto
+
+program = hitherto.compile("""
+    input mid : Stream[event, lag 0ms]
+    let mid_1s = bar(mid, 1s, last)
+    feature ret  = mid_1s / shift(mid_1s, 1s) - 1
+    label   next = lead(mid_1s, 5s) / mid_1s - 1
+""")
+
+out = program.run(mid=prices)      # prices: a pandas Series indexed by timestamps
+out["features"]["ret"]
+print(program.python)              # the pandas it compiled to
+```
+
+A program that reads the future raises `hitherto.CompileError`, and its text is the message shown above: where, what, the cause and a hint. Nothing is generated for it. From a shell, `hitherto file.hto` prints the Python and `hitherto --check file.hto` prints each name's type.
+
+There are two compilers here and they are held to each other. `htoc` is written in OCaml and was built first. The package `hitherto` is the same four stages in Python. On every program the two must print the same tokens, the same tree, the same types, the same error at the same place and the same Python, to the character. `docs/23-a-second-generator.md` and `docs/24-a-package.md` have how.
+
 ## Try it
 
 ```
-dune build
 python3 scripts/demo.py
 ```
 
-The demo needs Python 3 with pandas. With no market data present it runs on an invented hour, so it works on a fresh clone.
+The demo needs Python 3 with pandas. It compiles with `htoc` if that has been built with `dune build`, and with the compiler in Python if not, and prints the same either way. With no market data present it runs on an invented hour, so it works on a fresh clone.
 
 ## The idea
 
@@ -190,11 +218,11 @@ The compiler was built in twenty steps, and each step had to pass the same four 
 
 **Expect tests.** 189 of them, recording the exact output for small programs, including every error message.
 
-**Independent references.** The lexer, the parser and the type checker each have a second implementation in Python, written separately. The two are compared on thousands of random programs, valid and invalid, down to the position and text of every error.
+**Independent references.** The lexer, the parser and the type checker each have a second implementation in Python, written separately. The two are compared on thousands of random programs, valid and invalid, down to the position and text of every error. The code generator has a second implementation in Python too. That one is a port and not an independent design, and it has to write the same Python as the OCaml one, character for character, on every program.
 
 **The promise itself.** The generated Python is compared with a reference interpreter that uses no pandas. Then every program is run twice, on two data sets that agree on everything available by a cut time and differ after it, and every output row the type checker says was known by then must be identical. To show that test can fail, outputs that are late by design are also treated as features, and their leak must show. For programs with many stocks, the second data set also changes which stocks there are after the cut: a stock may stop, carry on, come back or appear for the first time, and a whole panel may stop.
 
-**Planted bugs.** 392 deliberate bugs, each applied to a copy of the repository: in the lexer, parser, checker, generator, runtime, the real-data scripts, the demo and the measurement of the whole-day list. Every one must be caught by at least one check. All 392 are.
+**Planted bugs.** 492 deliberate bugs, each applied to a copy of the repository: in both compilers, the runtime, the package, the real-data scripts, the demo and the measurement of the whole-day list. Every one must be caught by at least one check. All 492 are.
 
 It has also been run on real data: three symbol-days from NASDAQ TotalView-ITCH, from Apple down to the median stock by trading activity. On each, the compiled output was compared with a hand-written pandas version and with the reference interpreter on every row. Real data found things invented data had not, and `docs/12-one-real-day.md` and `docs/13-thin-stocks.md` describe them.
 
@@ -220,6 +248,8 @@ Programs with many stocks have run on one real day of 200 stocks and nothing lar
 
 A universe built from the whole sample is refused in a feature. That is the only kind of survivorship caught. Which symbols a panel holds comes from the data and is outside the checker: a file of survivors gives a panel of survivors, and a universe input with a false declared lag is believed.
 
+How far a series reaches is worked out in 64-bit arithmetic that wraps round, in both generators. Two shifts of 292 years each would give a wrong moment. No run can reach it, since pandas refuses the first of those shifts with an overflow error.
+
 Three single-stock days and one day of 200 stocks is all the real data it has seen, and that data is a tape of executions, so the mid-quote is known only at the moments something traded.
 
 ## Build and test
@@ -231,6 +261,8 @@ dune test
 
 Requirements: OCaml, dune 3.0 or later, Menhir and ppx_expect. The generated Python and its tests need Python 3 with pandas. The real-data scripts also need pyarrow.
 
+A program can also be compiled with Python alone: `python3 -m hitherto examples/pipeline.hto` prints what `htoc examples/pipeline.hto` prints, and the same goes for `--tokens`, `--parse`, `--ast` and `--check`.
+
 After `dune build`:
 
 ```
@@ -240,7 +272,10 @@ python3 scripts/diff_lexer.py       # the lexer against its reference
 python3 scripts/diff_parser.py      # the parser against its reference
 python3 scripts/diff_check.py       # the type checker against its reference
 python3 scripts/diff_emit.py        # the generated Python: its values, and that it cannot see the future
-python3 scripts/planted_bugs.py     # deliberate bugs the tests must catch; about half an hour
+python3 scripts/diff_gen.py         # the code generator against its second implementation in Python
+python3 scripts/check_package.py    # the Python command line and functions, and a pip install with no OCaml
+python3 scripts/check_without_ocaml.py   # what works with no htoc at all; the only check that needs none
+python3 scripts/planted_bugs.py --first   # deliberate bugs the tests must catch; about half an hour
 python3 scripts/demo_synthetic.py   # the original target program on invented data
 ```
 
@@ -311,11 +346,16 @@ runtime/hto_rt.py     the small Python module the generated code imports
 test/                 expect tests
 examples/             four versions of the pipeline, two for many stocks and four leak programs
 docs/                 one prose walkthrough per build step
-scripts/lexer_ref.py, parser_ref.py, check_ref.py
-                      independent references for the lexer, parser and checker
+hitherto/             the compiler a second time, in Python: lexer.py, parser.py,
+                      checker.py and emit.py, with api.py and a command line around them
+pyproject.toml        what pip installs: that package and runtime/hto_rt.py
+scripts/diff_gen.py   the two generators against each other, character for character
+scripts/check_package.py  the Python command line, its functions, and a pip install with no OCaml
+scripts/check_without_ocaml.py  the leak programs, the examples and the demo, with no htoc
+.github/workflows/ci.yml  both compilers on every push, and a pip install on four versions with no OCaml
 scripts/eval_ref.py   reference interpreter, with no pandas in it
 scripts/diff_lexer.py, diff_parser.py, diff_check.py
-                      the compiler against those references on random programs
+                      the two compilers against each other on random programs
 scripts/diff_emit.py  the generated Python against the reference interpreter,
                       and the test that it cannot see the future
 scripts/planted_bugs.py  deliberate bugs, each on a temporary copy of the repo
@@ -366,6 +406,9 @@ LICENSE               MIT
 | `20-real-stocks.md` | Two hundred real stocks, a definition real data corrected, and what a whole-day list of stocks is worth |
 | `21-many-stocks-in-review.md` | Milestones 17 to 20 in one place: the idea, the arguments, what went wrong, and what can be claimed |
 | `22-a-fairer-baseline.md` | The hindsight number against looser honest lists: the plan written first, the gap that closed, and what was withdrawn |
+| `23-a-second-generator.md` | The code generator written a second time in Python, the test that holds the two together, and what writing it found |
+| `24-a-package.md` | The Python compiler as a package: `pip install`, `hitherto.compile`, a command line that matches `htoc`, and an install test with no OCaml |
+| `25-ci-and-no-ocaml.md` | Checks that run on every push, a check that needs no OCaml, and scripts that work with either compiler |
 
 ## Licence
 

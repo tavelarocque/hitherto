@@ -1,10 +1,9 @@
-#!/usr/bin/env python3
-"""An independent reference type checker for Hitherto.
+"""The type checker of the Python compiler.
 
-It is built on the reference parser and written directly from the rules,
-with Python's unbounded integers and explicit clamping where the real
-checker uses saturating 64-bit arithmetic. scripts/diff_check.py
-compares the two.
+It is built on the parser in this package and written directly from the
+rules, with Python's unbounded integers and explicit clamping where the
+checker of the OCaml compiler uses saturating 64-bit arithmetic.
+scripts/diff_check.py compares the two.
 
 Output matches `htoc --check`: one "keyword name : type" line per
 declaration. On the first error nothing is printed to stdout, the
@@ -53,10 +52,7 @@ prints them:
     combining two streams keeps the causes of the later one, or of both when equal
 """
 
-import sys
-
-import lexer_ref
-import parser_ref
+from . import lexer, parser
 
 INT64_MAX = 2**63 - 1
 INT64_MIN = -(2**63)
@@ -115,7 +111,7 @@ def lag_at_most(a, b):
 
 
 def lag_text(lag):
-    return FUTURE if lag == FUTURE else parser_ref.duration_text(lag)
+    return FUTURE if lag == FUTURE else parser.duration_text(lag)
 
 
 def signed_lag_text(lag):
@@ -123,12 +119,12 @@ def signed_lag_text(lag):
     if lag == FUTURE:
         return "`future`"
     if lag > 0:
-        return "+" + parser_ref.duration_text(lag)
-    return parser_ref.duration_text(lag)
+        return "+" + parser.duration_text(lag)
+    return parser.duration_text(lag)
 
 
 def grid_text(bar_ns):
-    return "event" if bar_ns is None else "bar " + parser_ref.duration_text(bar_ns)
+    return "event" if bar_ns is None else "bar " + parser.duration_text(bar_ns)
 
 
 def type_text(value):
@@ -250,7 +246,7 @@ def need_whole_bars(fname, what, node, bar_ns, amount):
         raise CheckProblem(
             node.start,
             "on grid `bar %s`, the %s in `%s` must be a whole number of bars, but %s is not"
-            % (parser_ref.duration_text(bar_ns), what, fname, parser_ref.duration_text(amount)),
+            % (parser.duration_text(bar_ns), what, fname, parser.duration_text(amount)),
         )
 
 
@@ -392,9 +388,9 @@ def check_moved(env, node, direction):
     need_whole_bars(fname, "amount", amount_node, stream[1], amount)
     causes = stream[3]
     if direction > 0:
-        text = "%s(..., %s)" % (fname, parser_ref.duration_text(amount))
+        text = "%s(..., %s)" % (fname, parser.duration_text(amount))
         hint = "shift the result back by %s, or make this a `label`" % (
-            parser_ref.duration_text(amount)
+            parser.duration_text(amount)
         )
         causes = with_raise(stream, amount, placed(node, text), hint)
     return (stream[0], stream[1], later(stream[2], direction * amount), causes)
@@ -427,8 +423,8 @@ def check_rolling(env, node):
         else:
             reach = stream[1] * ((window // 2) // stream[1])  # the last whole bar within half
         lag = later(lag, reach)
-        text = "rolling(..., %s, centred, ...)" % parser_ref.duration_text(window)
-        hint = "use `trailing`, or shift the input back by %s" % parser_ref.duration_text(reach)
+        text = "rolling(..., %s, centred, ...)" % parser.duration_text(window)
+        hint = "use `trailing`, or shift the input back by %s" % parser.duration_text(reach)
         causes = with_raise(stream, reach, placed(node, text), hint)
     return (stream[0], stream[1], lag, causes)
 
@@ -453,7 +449,7 @@ def check_bar(env, node):
             width_node.start,
             "rows on grid `bar %s` cannot be grouped into bars of %s: the new width must be a "
             "whole number of the old bars"
-            % (parser_ref.duration_text(old), parser_ref.duration_text(width)),
+            % (parser.duration_text(old), parser.duration_text(width)),
         )
     need_word(fname, "third", "an aggregation", AGGREGATIONS, how_node)
     lag = stream[2]
@@ -462,7 +458,7 @@ def check_bar(env, node):
         stamp = need_word(fname, "fourth", "a bar stamp", BAR_STAMPS, node.children[3])
         if stamp == "at_start":
             lag = later(lag, width)
-            text = "bar(..., %s, ..., at_start)" % parser_ref.duration_text(width)
+            text = "bar(..., %s, ..., at_start)" % parser.duration_text(width)
             hint = "stamp bars at their end time, which is the default here"
             causes = with_raise(stream, width, placed(node, text), hint)
     return (stream[0], width, lag, causes)
@@ -647,9 +643,11 @@ def check_annotation(name, decl, value):
     return (declared[0], declared[1], declared[2], causes)
 
 
-def check_program(decls):
+def checked_program(decls):
+    """Each declaration with its checked value, in source order, for a
+    program the checker accepts. Raises CheckProblem for one it does not."""
     env = {}  # name -> (value, (line, col) of the defining name)
-    lines = []
+    checked = []
     for decl in decls:
         name = decl["name"]
         name_at = decl["name_span"][0]
@@ -664,7 +662,7 @@ def check_program(decls):
             if value[0] in TIMED and not lag_at_most(value[2], 0):
                 hint = "shift `%s` back by %s or more" % (name, lag_text(value[2]))
                 if value[1] is not None:
-                    hint += ", in whole bars of %s" % parser_ref.duration_text(value[1])
+                    hint += ", in whole bars of %s" % parser.duration_text(value[1])
                 value = value[:3] + (
                     (
                         (
@@ -695,8 +693,15 @@ def check_program(decls):
                         % (name, signed_lag_text(value[2]), cause_text(value[3], hints=True)),
                     )
         env[name] = (value, name_at)
-        lines.append("%s %s : %s\n" % (word, name, type_text(value)))
-    return "".join(lines)
+        checked.append((decl, value))
+    return checked
+
+
+def check_program(decls):
+    """What `htoc --check` prints: one line for each declaration."""
+    return "".join(
+        "%s %s : %s\n" % (decl["word"], decl["name"], type_text(value)) for decl, value in checked_program(decls)
+    )
 
 
 def run(path):
@@ -704,17 +709,8 @@ def run(path):
     with open(path, "rb") as f:
         src = f.read().decode("latin-1")
     try:
-        decls = parser_ref.Parser(src).program()
+        decls = parser.Parser(src).program()
         return check_program(decls), "", 0
-    except (lexer_ref.LexError, parser_ref.SyntaxProblem, CheckProblem) as e:
+    except (lexer.LexError, parser.SyntaxProblem, CheckProblem) as e:
         return "", "%s:%d:%d: error: %s\n" % (path, e.line, e.col, e.message), 1
 
-
-if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.stderr.write("usage: check_ref.py <file.hto>\n")
-        sys.exit(2)
-    stdout_text, stderr_text, code = run(sys.argv[1])
-    sys.stdout.write(stdout_text)
-    sys.stderr.write(stderr_text)
-    sys.exit(code)

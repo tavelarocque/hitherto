@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Differential test: the real type checker against the Python reference.
 
-Runs `htoc --check` and scripts/check_ref.py on the example programs and
+Runs `htoc --check` and hitherto/checker.py on the example programs and
 on randomly generated programs, and fails on the first disagreement in
 reported types, error message, error position or exit code.
 
@@ -31,7 +31,8 @@ ROOT = os.path.dirname(HERE)
 HTOC = os.path.join(ROOT, "_build", "default", "bin", "htoc.exe")
 
 sys.path.insert(0, HERE)
-import check_ref  # noqa: E402
+sys.path.insert(0, ROOT)  # for the `hitherto` package
+from hitherto import checker as check_ref  # noqa: E402
 
 NAMES = ["a", "b", "c", "d", "e", "f", "g", "h", "mid", "flow", "x", "y", "w", "k", "ret_1s"]
 LAGS = ["0ms", "0ms", "0ms", "0ms", "0s", "0s", "-1ms", "-5ms", "-1s", "-1s", "-250ms", "-1min",
@@ -45,7 +46,7 @@ OPS = ["+", "-", "*", "/"]
 ACROSS_MODES = ["rank", "demean", "zscore", "mean", "sum", "count"]
 ONE_NUMBER_PER_BAR = ("mean", "sum", "count")
 
-UNIT_NS = dict(check_ref.parser_ref.UNITS)
+UNIT_NS = dict(check_ref.parser.UNITS)
 ANY = object()  # "a stream on any grid will do"
 UNSURE = "?"  # the generator has lost track of this stream's grid
 
@@ -56,7 +57,7 @@ def to_ns(text):
 
 
 def grid_words(grid):
-    return "event" if grid is None else "bar " + check_ref.parser_ref.duration_text(grid)
+    return "event" if grid is None else "bar " + check_ref.parser.duration_text(grid)
 
 
 class Scope:
@@ -139,7 +140,7 @@ class Scope:
             return name, grid
         name = self.pick_panel(None)
         if name and isinstance(grid, int):
-            return "bar(%s, %s, last)" % (name, check_ref.parser_ref.duration_text(grid)), grid
+            return "bar(%s, %s, last)" % (name, check_ref.parser.duration_text(grid)), grid
         return None
 
     def add_universe(self, name):
@@ -217,7 +218,7 @@ def duration_expr(rng, scope, literals):
 def bar_multiple(rng, grid, counts):
     """On a bar grid, usually a whole number of bars. None means: no preference."""
     if isinstance(grid, int) and grid > 0 and rng.random() < 0.88:
-        return check_ref.parser_ref.duration_text(grid * rng.choice(counts))
+        return check_ref.parser.duration_text(grid * rng.choice(counts))
     return None
 
 
@@ -301,8 +302,8 @@ def across_expr(rng, scope, grid=ANY):
     if isinstance(p_grid, int) and slip < 0.45:
         # A panel that is itself late, so the lag and the causes of both
         # sides are in play.
-        width = check_ref.parser_ref.duration_text(p_grid)
-        twice = check_ref.parser_ref.duration_text(2 * p_grid)
+        width = check_ref.parser.duration_text(p_grid)
+        twice = check_ref.parser.duration_text(2 * p_grid)
         panel = rng.choice([
             "lead(%s, %s)" % (panel, width),
             "lead(%s, %s)" % (panel, twice),
@@ -358,7 +359,7 @@ def stream_expr(rng, scope, depth, grid=ANY):
         if isinstance(g, int) and g > 0 and rng.random() < 0.85:
             # Regrouping bars: usually a whole number of the old ones.
             width_ns = g * rng.choice([1, 1, 2, 5, 60])
-            width = check_ref.parser_ref.duration_text(width_ns)
+            width = check_ref.parser.duration_text(width_ns)
         else:
             width, width_ns = duration_expr(rng, scope, WIDTHS)
         how = word(rng, AGGREGATIONS, ["median", "at_start", "2", name or "x"])
@@ -564,8 +565,8 @@ def late_across_feature(rng, scope, name):
     if made is None:
         return None
     panel, grid = made
-    width = check_ref.parser_ref.duration_text(grid)
-    twice = check_ref.parser_ref.duration_text(2 * grid)
+    width = check_ref.parser.duration_text(grid)
+    twice = check_ref.parser.duration_text(2 * grid)
     how = rng.choice(ACROSS_MODES)
     late = sorted(n for n in scope.late_universes if scope.grids.get(n) == grid)
     bodies = [

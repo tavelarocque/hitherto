@@ -102,8 +102,12 @@ row at all beyond the one that ends the sample.
 """
 
 import math
+import os
+import sys
 
-import parser_ref
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # for the `hitherto` package
+
+from hitherto import parser as parser_ref  # noqa: E402
 
 NAN = float("nan")
 

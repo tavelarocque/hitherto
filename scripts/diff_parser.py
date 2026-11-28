@@ -3,7 +3,7 @@
 
 For the example programs and for randomly generated programs it checks:
 
-  1. `htoc --parse` and `htoc --ast` against scripts/parser_ref.py. Any
+  1. `htoc --parse` and `htoc --ast` against hitherto/parser.py. Any
      difference in printed program, tree shape, source spans, error
      message or exit code is a failure.
   2. The round trip. A valid program is printed, the printed text is
@@ -28,7 +28,8 @@ ROOT = os.path.dirname(HERE)
 HTOC = os.path.join(ROOT, "_build", "default", "bin", "htoc.exe")
 
 sys.path.insert(0, HERE)
-import parser_ref  # noqa: E402
+sys.path.insert(0, ROOT)  # for the `hitherto` package
+from hitherto import parser as parser_ref  # noqa: E402
 
 NAMES = ["x", "y", "mid", "flow", "mid_1s", "_x", "a1", "barn", "lagged", "stream", "s", "ms"]
 FUNCTIONS = ["bar", "shift", "lead", "rolling", "asof", "zscore", "f"]

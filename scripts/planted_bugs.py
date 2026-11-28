@@ -2053,6 +2053,24 @@ BUGS = [
         '    return {k: f(one, stream) for k, one in panel.items()}',
         '    return {k: f(one, _since(stream, one)) for k, one in panel.items()}',
     ),
+    (
+        "bars run to the earliest of several moments, not the latest",
+        "runtime/hto_rt.py",
+        "    return max(known) if known else None",
+        "    return min(known) if known else None",
+    ),
+    (
+        "a stream that only reads something made from a panel is treated as made from it",
+        "lib/emit.ml",
+        '| ("asof" | "fill"), a :: _ :: _ -> from_panel env a',
+        '| ("asof" | "fill"), a :: b :: _ -> from_panel env a || from_panel env b',
+    ),
+    (
+        "the count in `top` keeps its leading zeros",
+        "lib/emit.ml",
+        'Printf.sprintf "hto_rt.top(%s, %s)" (expr_at env 0 p) (number n)',
+        'Printf.sprintf "hto_rt.top(%s, %s)" (expr_at env 0 p) n',
+    ),
 ]
 
 # Bugs in the scripts that only the real day can show. They are run when
@@ -2416,6 +2434,607 @@ BASELINE_BUGS = [
 ]
 BASELINE_FILES = {rel for _, rel, _, _ in BASELINE_BUGS}
 
+# Bugs in the Python code generator. Its output has to be the OCaml
+# generator's, character for character, so they are run against
+# scripts/diff_gen.py.
+GEN_BUGS = [
+    (
+        'the Python generator leaves a name that ends in an underscore as it is',
+        'hitherto/emit.py',
+        'if name in PYTHON_WORDS or name in GENERATED_WORDS or name.endswith("_"):',
+        'if name in PYTHON_WORDS or name in GENERATED_WORDS:',
+    ),
+    (
+        'the Python generator does not know `match` is a Python word',
+        'hitherto/emit.py',
+        '"try", "while", "with", "yield", "match", "case", "type",',
+        '"try", "while", "with", "yield", "case", "type",',
+    ),
+    (
+        'the Python generator keeps the leading zeros of a whole number',
+        'hitherto/emit.py',
+        '    return text[: len(text) - 1].lstrip("0") + text[-1]',
+        '    return text',
+    ),
+    (
+        'the Python generator sorts a moved reach before the end of the sample',
+        'hitherto/emit.py',
+        '    if reach[0] == "sample":\n        return (0,)\n    if reach[0] == "moved":\n        return (1, order(reach[1]), reach[2])',
+        '    if reach[0] == "sample":\n        return (1,)\n    if reach[0] == "moved":\n        return (0, order(reach[1]), reach[2])',
+    ),
+    (
+        'the Python generator sorts reaches by how far they moved before what moved',
+        'hitherto/emit.py',
+        '        return (1, order(reach[1]), reach[2])',
+        '        return (1, reach[2], order(reach[1]))',
+    ),
+    (
+        'the Python generator keeps a reach that was moved there and back as moved',
+        'hitherto/emit.py',
+        '            out.append(reach[1] if total == 0 else ("moved", reach[1], total))',
+        '            out.append(("moved", reach[1], total))',
+    ),
+    (
+        'the Python generator adds a second move on top of the first',
+        'hitherto/emit.py',
+        '            total = wrapped(reach[2] + by)\n            out.append(reach[1] if total == 0 else ("moved", reach[1], total))',
+        '            out.append(("moved", reach, by))',
+    ),
+    (
+        'the Python generator lists the same reach twice',
+        'hitherto/emit.py',
+        '    return sorted(set(a + b), key=order)',
+        '    return sorted(a + b, key=order)',
+    ),
+    (
+        'the Python generator does not sort reaches',
+        'hitherto/emit.py',
+        '    return sorted(set(a + b), key=order)',
+        '    return list(dict.fromkeys(a + b))',
+    ),
+    (
+        'the Python generator moves the reach of a lead later',
+        'hitherto/emit.py',
+        '        return moved(wrapped(-duration_value(env.known, args[1])), bound_of(env, args[0]))',
+        '        return moved(duration_value(env.known, args[1]), bound_of(env, args[0]))',
+    ),
+    (
+        'the Python generator forgets that bars were stamped at their start when it works out a reach',
+        'hitherto/emit.py',
+        '        at_start = len(args) == 4 and word(args[3]) == "at_start"\n        width = duration_value(env.known, args[1])\n        return [("barred"',
+        '        at_start = False\n        width = duration_value(env.known, args[1])\n        return [("barred"',
+    ),
+    (
+        'the Python generator takes the reach of an as-of from the series it reads',
+        'hitherto/emit.py',
+        '    if f in ("asof", "fill") and len(args) >= 2:\n        return bound_of(env, args[0])',
+        '    if f in ("asof", "fill") and len(args) >= 2:\n        return bound_of(env, args[1])',
+    ),
+    (
+        'the Python generator takes the reach of two series from the first alone',
+        'hitherto/emit.py',
+        '        return latest(bound_of(env, node.children[0]), bound_of(env, node.children[1]))',
+        '        return bound_of(env, node.children[0])',
+    ),
+    (
+        'the Python generator says a stream that only reads a panel comes from it',
+        'hitherto/emit.py',
+        '    if f in ("asof", "fill") and len(args) >= 2:\n        return from_panel(env, args[0])',
+        '    if f in ("asof", "fill") and len(args) >= 2:\n        return from_panel(env, args[0]) or from_panel(env, args[1])',
+    ),
+    (
+        'the Python generator forgets that a stream made by `across` comes from a panel',
+        'hitherto/emit.py',
+        '    if f in ("shift", "lead", "rolling", "zscore", "bar", "across") and len(args) >= 1:\n        return from_panel(env, args[0])',
+        '    if f in ("shift", "lead", "rolling", "zscore", "bar") and len(args) >= 1:\n        return from_panel(env, args[0])',
+    ),
+    (
+        'the Python generator writes a reach moved earlier as moved later',
+        'hitherto/emit.py',
+        '        return "hto_rt.later(%s, -%s)" % (reach_text(reach[1]), timedelta(wrapped(-by)))',
+        '        return "hto_rt.later(%s, %s)" % (reach_text(reach[1]), timedelta(wrapped(-by)))',
+    ),
+    (
+        'the Python generator does not put a negated sum in parentheses',
+        'hitherto/emit.py',
+        'NEG_STRENGTH = 3',
+        'NEG_STRENGTH = 1',
+    ),
+    (
+        'the Python generator groups a - (b - c) as a - b - c',
+        'hitherto/emit.py',
+        'lambda x, y: "%s %s %s" % (x(strength), node.text, y(strength + 1)))',
+        'lambda x, y: "%s %s %s" % (x(strength), node.text, y(strength)))',
+    ),
+    (
+        'the Python generator calls a method on a sum without parentheses',
+        'hitherto/emit.py',
+        'RECEIVER_STRENGTH = 4',
+        'RECEIVER_STRENGTH = 0',
+    ),
+    (
+        'the Python generator cuts a stream that a panel only reads',
+        'hitherto/emit.py',
+        '    if ka == PANEL and kb == STREAM and reads:',
+        '    if ka == PANEL and kb == STREAM and reads and False:',
+    ),
+    (
+        'the Python generator hands every stream beside a panel over whole',
+        'hitherto/emit.py',
+        '    if ka == PANEL and kb == STREAM and reads:',
+        '    if ka == PANEL and kb == STREAM:',
+    ),
+    (
+        'the Python generator swaps a number and a panel',
+        'hitherto/emit.py',
+        'ONE, body(plain(a), named(ONE)))',
+        'ONE, body(named(ONE), plain(a)))',
+    ),
+    (
+        'the Python generator writes a lead as a shift',
+        'hitherto/emit.py',
+        '        by = ("" if f == "shift" else "-") + timedelta(duration_value(known, args[1]))',
+        '        by = timedelta(duration_value(known, args[1]))',
+    ),
+    (
+        'the Python generator moves a universe as if it were a series',
+        'hitherto/emit.py',
+        '        if kind_of(env, args[0]) == UNIVERSE:',
+        '        if kind_of(env, args[0]) == UNIVERSE and False:',
+    ),
+    (
+        'the Python generator never centres a window',
+        'hitherto/emit.py',
+        '        centre = "center=True, " if word(args[2]) == "centred" else ""',
+        '        centre = "center=True, " if word(args[2]) == "centered" else ""',
+    ),
+    (
+        'the Python generator drops a minimum count',
+        'hitherto/emit.py',
+        '        least = number(args[4].text) if len(args) == 5 and args[4].kind == "number" else None',
+        '        least = None',
+    ),
+    (
+        'the Python generator holds a count to a minimum number of rows',
+        'hitherto/emit.py',
+        '                return "hto_rt.rolling_count(%s, %s)" % (window(False), least)',
+        '                return "hto_rt.rolling_count(%s, %s)" % (window(True), least)',
+    ),
+    (
+        'the Python generator leaves a standard deviation to pandas',
+        'hitherto/emit.py',
+        '            if how == "std":\n                return "hto_rt.rolling_std(%s)" % window(True)\n',
+        '',
+    ),
+    (
+        "the Python generator takes the last value of a window as pandas' own",
+        'hitherto/emit.py',
+        '    if how == "last":\n        return ".apply(hto_rt.last_valid, raw=True)"',
+        '    if how == "last":\n        return ".apply(hto_rt.first_valid, raw=True)"',
+    ),
+    (
+        'the Python generator lets the bars of a stream made from a panel stop at its last row',
+        'hitherto/emit.py',
+        '        if from_panel(env, args[0]):\n            env.uses_end = True\n            until = ", until=" + bound_text(bound_of(env, args[0]))',
+        '        if False:\n            env.uses_end = True\n            until = ", until=" + bound_text(bound_of(env, args[0]))',
+    ),
+    (
+        'the Python generator stamps every bar at its end',
+        'hitherto/emit.py',
+        '        stamp = \', stamp="at_start"\' if len(args) == 4 and word(args[3]) == "at_start" else ""',
+        '        stamp = ""',
+    ),
+    (
+        "the Python generator uses the panel's bars for a single stream",
+        'hitherto/emit.py',
+        "        if kind_of(env, args[0]) == PANEL:\n            env.uses_end = True\n            return 'hto_rt.bar_panel(",
+        "        if kind_of(env, args[0]) in (PANEL, STREAM):\n            env.uses_end = True\n            return 'hto_rt.bar_panel(",
+    ),
+    (
+        'the Python generator reads every as-of backward',
+        'hitherto/emit.py',
+        '        direction = \', direction="forward"\' if len(args) == 3 and word(args[2]) == "forward" else ""',
+        '        direction = ""',
+    ),
+    (
+        'the Python generator fills from a sum without parentheses around what is filled',
+        'hitherto/emit.py',
+        'lambda s, x: "%s.fillna(%s)" % (s(RECEIVER_STRENGTH), x(0)), reads=True)',
+        'lambda s, x: "%s.fillna(%s)" % (s(0), x(0)), reads=True)',
+    ),
+    (
+        'the Python generator passes `across` its universe first',
+        'hitherto/emit.py',
+        '(expr_at(env, 0, args[0]), expr_at(env, 0, args[1]), word(args[2]))',
+        '(expr_at(env, 0, args[1]), expr_at(env, 0, args[0]), word(args[2]))',
+    ),
+    (
+        'the Python generator writes `ever` as `present`',
+        'hitherto/emit.py',
+        '        return "hto_rt.%s(%s)" % (f, expr_at(env, 0, args[0]))',
+        '        return "hto_rt.present(%s)" % expr_at(env, 0, args[0])',
+    ),
+    (
+        'the Python generator keeps the leading zeros of the count in `top`',
+        'hitherto/emit.py',
+        '        return "hto_rt.top(%s, %s)" % (expr_at(env, 0, args[0]), number(args[1].text))',
+        '        return "hto_rt.top(%s, %s)" % (expr_at(env, 0, args[0]), args[1].text)',
+    ),
+    (
+        'the Python generator calls a mean across stocks a panel',
+        'hitherto/emit.py',
+        'COLLAPSING = ("mean", "sum", "count")',
+        'COLLAPSING = ("sum", "count")',
+    ),
+    (
+        'the Python generator does not check a universe input',
+        'hitherto/emit.py',
+        '            if value[0] in (STREAM, PANEL, UNIVERSE):\n                bar = ',
+        '            if value[0] in (STREAM, PANEL):\n                bar = ',
+    ),
+    (
+        'the Python generator checks a bar-grid input as if it were on the event grid',
+        'hitherto/emit.py',
+        '                bar = "None" if value[1] is None else timedelta(value[1])',
+        '                bar = "None"',
+    ),
+    (
+        'the Python generator reads the end of the sample off universes too',
+        'hitherto/emit.py',
+        '            if value[0] in (STREAM, PANEL):\n                series_params.append(param)',
+        '            if value[0] in (STREAM, PANEL, UNIVERSE):\n                series_params.append(param)',
+    ),
+    (
+        'the Python generator works out the end of the sample in every program',
+        'hitherto/emit.py',
+        '    if env.uses_end:\n        lines.append(',
+        '    if True:\n        lines.append(',
+    ),
+    (
+        'the Python generator works out the end of the sample after the inputs are checked',
+        'hitherto/emit.py',
+        '    lines += checks + body\n',
+        '    lines += checks\n    if env.uses_end:\n        lines.append(lines.pop(len(lines) - len(checks) - 1))\n    lines += body\n',
+    ),
+    (
+        'the Python generator does not follow a duration named through another name',
+        'hitherto/emit.py',
+        '            elif node.kind == "var" and node.text in env.known:\n                env.known[name] = env.known[node.text]\n',
+        '',
+    ),
+    (
+        'the Python generator calls an input panel a plain stream when it asks where rows come from',
+        'hitherto/emit.py',
+        'bind(name, value, [("sample",)] if value[0] in (STREAM, PANEL) else [], value[0] == PANEL)',
+        'bind(name, value, [("sample",)] if value[0] in (STREAM, PANEL) else [], False)',
+    ),
+    (
+        'the Python generator returns the labels among the features',
+        'hitherto/emit.py',
+        '        if decl["word"] == "feature":\n            features.append(name)\n        elif decl["word"] == "label":\n            labels.append(name)',
+        '        if decl["word"] in ("feature", "label"):\n            features.append(name)',
+    ),
+    (
+        'the Python generator returns a let among the labels',
+        'hitherto/emit.py',
+        '        elif decl["word"] == "label":\n            labels.append(name)',
+        '        else:\n            labels.append(name)',
+    ),
+    (
+        'the Python generator returns outputs under their Python names',
+        'hitherto/emit.py',
+        '        return "{" + ", ".join(\'"%s": %s\' % (n, py_name(n)) for n in names) + "}"',
+        '        return "{" + ", ".join(\'"%s": %s\' % (py_name(n), py_name(n)) for n in names) + "}"',
+    ),
+    (
+        'the Python generator names another version in its first line',
+        'hitherto/version.py',
+        'VERSION = "0.0.1"',
+        'VERSION = "0.0.2"',
+    ),
+    (
+        'the Python generator does not wrap a 64-bit sum',
+        'hitherto/emit.py',
+        '    return (n + 2**63) % 2**64 - 2**63',
+        '    return n',
+    ),
+    (
+        'the Python generator names the file by its whole path',
+        'hitherto/emit.py',
+        '        return compile_text(src, os.path.basename(path)), "", 0',
+        '        return compile_text(src, path), "", 0',
+    ),
+]
+GEN_FILES = {rel for _, rel, _, _ in GEN_BUGS}
+
+# Bugs in the tokenizer, parser and type checker of the Python compiler.
+# They are run against every check, like the bugs in the OCaml compiler:
+# the two are compared with each other, so a bug in either shows.
+PY_BUGS = [
+    (
+        'the Python tokenizer does not know `label` is a keyword',
+        'hitherto/lexer.py',
+        '    "label": "LABEL",\n',
+        '',
+    ),
+    (
+        'the Python tokenizer reads a millisecond as a microsecond',
+        'hitherto/lexer.py',
+        '    "ms": 10**6,',
+        '    "ms": 10**3,',
+    ),
+    (
+        'the Python tokenizer counts a tab as eight columns',
+        'hitherto/lexer.py',
+        '        if ch in " \\t\\r":\n            i += 1\n            col += 1\n',
+        '        if ch in " \\t\\r":\n            i += 1\n            col += 8 if ch == "\\t" else 1\n',
+    ),
+    (
+        'the Python tokenizer starts a comment at a semicolon',
+        'hitherto/lexer.py',
+        '        if ch == "#":',
+        '        if ch == ";":',
+    ),
+    (
+        'the Python tokenizer allows a duration one nanosecond too large',
+        'hitherto/lexer.py',
+        '                if value > INT64_MAX:',
+        '                if value > INT64_MAX + 1:',
+    ),
+    (
+        'the Python tokenizer takes 1.5s for a duration',
+        'hitherto/lexer.py',
+        '                if fractional:\n                    raise LexError(',
+        '                if False:\n                    raise LexError(',
+    ),
+    (
+        'the Python parser gives + the strength of *',
+        'hitherto/parser.py',
+        'BINARY = {"PLUS": ("+", 1),',
+        'BINARY = {"PLUS": ("+", 2),',
+    ),
+    (
+        'the Python parser groups a - b - c to the right',
+        'hitherto/parser.py',
+        '            right = self.expr(strength + 1)  # +1 makes operators group to the left',
+        '            right = self.expr(strength)',
+    ),
+    (
+        'the Python parser lets a leading minus take in a whole product',
+        'hitherto/parser.py',
+        '            operand = self.unary()\n',
+        '            operand = self.expr(2)\n',
+    ),
+    (
+        'the Python parser does not widen an expression over its parentheses',
+        'hitherto/parser.py',
+        '            inner.start, inner.stop = start, self.last_stop  # widen over the parentheses\n',
+        '',
+    ),
+    (
+        'the Python parser drops the minus of a declared lag',
+        'hitherto/parser.py',
+        '            return -self.duration()',
+        '            return self.duration()',
+    ),
+    (
+        'the Python parser never writes a duration in minutes',
+        'hitherto/parser.py',
+        'UNITS = [("min", 60 * 10**9), ("s", 10**9),',
+        'UNITS = [("s", 10**9),',
+    ),
+    (
+        'the Python parser words the end of a file its own way',
+        'hitherto/parser.py',
+        '"syntax error: unexpected end of file"',
+        '"syntax error: unexpected end of input"',
+    ),
+    (
+        'the Python checker adds the amount of a shift to the lag',
+        'hitherto/checker.py',
+        'later(stream[2], direction * amount), causes)',
+        'later(stream[2], amount), causes)',
+    ),
+    (
+        'the Python checker does not hold a lag to 64 bits at the low end',
+        'hitherto/checker.py',
+        '    return max(lag, INT64_MIN)',
+        '    return lag',
+    ),
+    (
+        'the Python checker lets a feature have any lag',
+        'hitherto/checker.py',
+        '                if word == "feature" and not lag_at_most(value[2], 0):',
+        '                if word == "feature" and False:',
+    ),
+    (
+        'the Python checker gives a forward as-of the lag of its first series',
+        'hitherto/checker.py',
+        'return (together(left, right), left[1], FUTURE, causes + ((line, hint),))',
+        'return (together(left, right), left[1], left[2], causes + ((line, hint),))',
+    ),
+    (
+        'the Python checker gives `ever` the lag of its panel',
+        'hitherto/checker.py',
+        'return ("universe", panel[1], FUTURE, panel[3] + ((line, hint),))',
+        'return ("universe", panel[1], panel[2], panel[3] + ((line, hint),))',
+    ),
+    (
+        'the Python checker calls two streams together a panel',
+        'hitherto/checker.py',
+        '    return "panel" if "panel" in (a[0], b[0]) else "stream"',
+        '    return "panel"',
+    ),
+    (
+        'the Python checker lets a name be defined twice',
+        'hitherto/checker.py',
+        '        if name in env:\n            first = env[name][1]',
+        '        if False:\n            first = env[name][1]',
+    ),
+    (
+        'the Python checker gives a full-sample z-score the lag of its stream',
+        'hitherto/checker.py',
+        'return (stream[0], stream[1], FUTURE, stream[3] + ((line, "use `expanding`"),))',
+        'return (stream[0], stream[1], stream[2], stream[3] + ((line, "use `expanding`"),))',
+    ),
+    (
+        'the Python checker wants a lag strictly below the one it is held to',
+        'hitherto/checker.py',
+        '    return a <= b\n',
+        '    return a < b\n',
+    ),
+]
+
+# Bugs in what is around the Python compiler: its functions, its command
+# line and what pip installs. They are run against scripts/check_package.py.
+PACKAGE_BUGS = [
+    (
+        'the functions read text one character to a byte',
+        'hitherto/api.py',
+        '        return source.encode("utf-8").decode("latin-1")',
+        '        return source',
+    ),
+    (
+        'an error from the functions leaves out the word error',
+        'hitherto/api.py',
+        'super().__init__("%s:%d:%d: error: %s" % (name, line, col, message))',
+        'super().__init__("%s:%d:%d: %s" % (name, line, col, message))',
+    ),
+    (
+        'an error from the functions gives the column as the line',
+        'hitherto/api.py',
+        '        self.col = col\n',
+        '        self.col = line\n',
+    ),
+    (
+        'compile_file calls the program by its file name alone',
+        'hitherto/api.py',
+        '        return compile(f.read(), name=str(path))',
+        '        return compile(f.read(), name=os.path.basename(str(path)))',
+    ),
+    (
+        'the generated code names the program by its whole path',
+        'hitherto/api.py',
+        '_emit.program(os.path.basename(name), checked))',
+        '_emit.program(name, checked))',
+    ),
+    (
+        'run hands inputs given by position to the wrong names',
+        'hitherto/api.py',
+        '        given = dict(zip(self.inputs, positional))',
+        '        given = dict(zip(reversed(self.inputs), positional))',
+    ),
+    (
+        'run lets a name override an input given by position',
+        'hitherto/api.py',
+        '            if name in given:\n                raise TypeError("the input `%s` was given twice" % name)\n',
+        '',
+    ),
+    (
+        'run does not notice a missing input',
+        'hitherto/api.py',
+        '        if missing:\n            raise TypeError(',
+        '        if False:\n            raise TypeError(',
+    ),
+    (
+        'run passes the inputs in order of name',
+        'hitherto/api.py',
+        '        return self._function(*[given[name] for name in self.inputs])',
+        '        return self._function(*[given[name] for name in sorted(self.inputs)])',
+    ),
+    (
+        'run takes an input the program does not have',
+        'hitherto/api.py',
+        '            if name not in self.inputs:\n                raise TypeError(',
+        '            if False:\n                raise TypeError(',
+    ),
+    (
+        'a program lists its labels among its features',
+        'hitherto/api.py',
+        'if decl["word"] == "feature"]',
+        'if decl["word"] in ("feature", "label")]',
+    ),
+    (
+        'check leaves out the inputs',
+        'hitherto/api.py',
+        'return [(decl["word"], decl["name"], _check.type_text(value)) for decl, value in _checked(source, name)]',
+        'return [(decl["word"], decl["name"], _check.type_text(value)) for decl, value in _checked(source, name) if decl["word"] != "input"]',
+    ),
+    (
+        'the runtime is looked for in the wrong folder of a copy of the repository',
+        'hitherto/api.py',
+        '"runtime")\n        if not os.path.exists',
+        '"rt")\n        if not os.path.exists',
+    ),
+    (
+        'the Python command line exits with 0 for a refused program',
+        'hitherto/__main__.py',
+        '    return code\n',
+        '    return 0\n',
+    ),
+    (
+        'the Python command line writes the output file for a refused program',
+        'hitherto/__main__.py',
+        '    if code == 0 and out_path is not None:',
+        '    if out_path is not None:',
+    ),
+    (
+        'the Python command line prints the plain form for --ast',
+        'hitherto/__main__.py',
+        '        "--ast": lambda path: parser.run(path, "ast"),',
+        '        "--ast": lambda path: parser.run(path, "parse"),',
+    ),
+    (
+        'the Python command line treats a missing file as a refused program',
+        'hitherto/__main__.py',
+        '        sys.stderr.write("hitherto: no such file: %s\\n" % path)\n        return 2',
+        '        sys.stderr.write("hitherto: no such file: %s\\n" % path)\n        return 1',
+    ),
+    (
+        'pip does not install the module the generated code imports',
+        'pyproject.toml',
+        'py-modules = ["hto_rt"]',
+        'py-modules = []',
+    ),
+    (
+        'pip does not install the command',
+        'pyproject.toml',
+        '[project.scripts]\nhitherto = "hitherto.__main__:main"\n',
+        '',
+    ),
+    (
+        'the package claims another version than the compiler',
+        'pyproject.toml',
+        'version = { attr = "hitherto.version.VERSION" }',
+        'version = { attr = "hitherto.version.OTHER" }',
+    ),
+    (
+        'the scripts use htoc even when the Python compiler is asked for',
+        'scripts/itch_inputs.py',
+        '    if choice != "python" and os.path.exists(HTOC):',
+        '    if os.path.exists(HTOC):',
+    ),
+    (
+        'asked for htoc where it is not built, the scripts quietly use the Python compiler',
+        'scripts/itch_inputs.py',
+        '    if choice == "htoc":\n        raise SystemExit("htoc is not built. Run `dune build` first.")\n',
+        '',
+    ),
+    (
+        'any word is taken for a choice of compiler',
+        'scripts/itch_inputs.py',
+        '    if choice not in ("", "htoc", "python"):',
+        '    if False:',
+    ),
+    (
+        'the Python compiler is started without being told where its package is',
+        'scripts/itch_inputs.py',
+        '    return [sys.executable, "-m", "hitherto"], env',
+        '    return [sys.executable, "-m", "hitherto"], None',
+    ),
+]
+PACKAGE_FILES = {rel for _, rel, _, _ in PACKAGE_BUGS}
+
 # Bugs in the demo, which prints numbers people will read. They are run
 # against scripts/check_demo.py, which reaches the same numbers by a
 # second route. It works on invented data, so these can always be run.
@@ -2449,6 +3068,8 @@ DEMO_CHECK = ("demo check", [sys.executable, "scripts/check_demo.py"])
 REAL_DATA_CHECK = ("real data", [sys.executable, "scripts/diff_itch.py", "--quick", "--require-tape"])
 PANEL_CHECK = ("many real stocks", [sys.executable, "scripts/diff_panel.py", "--quick", "--require-tape"])
 BASELINE_CHECK = ("a fairer baseline", [sys.executable, "scripts/fair_baseline.py"])
+GEN_CHECK = ("generator differential", [sys.executable, "scripts/diff_gen.py", "1000", "0"])
+PACKAGE_CHECK = ("the package", [sys.executable, "scripts/check_package.py"])
 
 # Whether this pandas leaves anything behind in the spread of a window of
 # identical values. Version 3.0.5 does and 2.3.3 does not. Where it does
@@ -2470,6 +3091,7 @@ CHECKS = [
     ("parser differential", [sys.executable, "scripts/diff_parser.py", "1000", "0"]),
     ("checker differential", [sys.executable, "scripts/diff_check.py", "1000", "0"]),
     ("generated code", [sys.executable, "scripts/diff_emit.py", "300", "0"]),
+    ("generator differential", [sys.executable, "scripts/diff_gen.py", "1000", "0"]),
 ]
 
 
@@ -2479,6 +3101,10 @@ CHECKS = [
 CHECK_SECONDS = 1800
 TIMED_OUT = "timed out"
 ONE_AT_A_TIME = threading.Lock()
+# Set by --first: stop at the first check that catches a bug. The run is
+# several times shorter and still says of every bug whether some check
+# catches it. It no longer says which other checks would have.
+FIRST_ONLY = False
 
 
 def run(cmd, cwd):
@@ -2513,18 +3139,38 @@ def try_bug(work, bug):
             checks = [PANEL_CHECK]
         elif rel in BASELINE_FILES:
             checks = [BASELINE_CHECK]
+        elif rel in GEN_FILES:
+            checks = [GEN_CHECK]
+        elif rel in PACKAGE_FILES:
+            checks = [PACKAGE_CHECK]
         elif rel == "scripts/demo.py":
             checks = [DEMO_CHECK]
         else:
             checks = CHECKS
+        def run_checks():
+            codes = []
+            for name, cmd in checks:
+                code = run(cmd, work)[0]
+                codes.append((name, code))
+                # With --first, one check that catches the bug is enough,
+                # and the checks after it are not run. A check that did
+                # not finish, or was stopped by a signal, has caught
+                # nothing, so the ones after it still get their turn.
+                if FIRST_ONLY and code != TIMED_OUT and isinstance(code, int) and code > 0:
+                    break
+            return codes
+
         if checks == [PANEL_CHECK]:
             # This check holds a whole day of 200 stocks in memory, several
             # times over. Two of them at once can run a small machine out
             # of memory, so they take turns.
             with ONE_AT_A_TIME:
-                codes = [(name, run(cmd, work)[0]) for name, cmd in checks]
+                codes = run_checks()
         else:
-            codes = [(name, run(cmd, work)[0]) for name, cmd in checks]
+            codes = run_checks()
+        caught_first = FIRST_ONLY and [name for name, code in codes if code != TIMED_OUT and isinstance(code, int) and code > 0]
+        if caught_first:
+            return True, "caught  %-50s by %s" % (description, caught_first[0])
         stalled = [name for name, code in codes if code == TIMED_OUT]
         if stalled:
             # No verdict: a check that never finished says nothing about the bug.
@@ -2545,12 +3191,16 @@ def try_bug(work, bug):
 
 
 def main():
+    global FIRST_ONLY
     jobs = min(4, os.cpu_count() or 1)
     args = sys.argv[1:]
+    if "--first" in args:
+        FIRST_ONLY = True
+        args.remove("--first")
     if args[:1] == ["--jobs"] and len(args) == 2 and args[1].isdigit() and int(args[1]) > 0:
         jobs = int(args[1])
     elif args:
-        print("usage: planted_bugs.py [--jobs N]")
+        print("usage: planted_bugs.py [--first] [--jobs N]")
         return 2
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -2565,12 +3215,12 @@ def main():
         if code != 0:
             print("the unmodified copy does not build:\n" + out)
             return 2
-        for name, cmd in CHECKS + [DEMO_CHECK]:
+        for name, cmd in CHECKS + [DEMO_CHECK, PACKAGE_CHECK]:
             if run(cmd, works[0])[0] != 0:
                 print("the unmodified copy fails its own %s" % name)
                 return 2
 
-        bugs, skipped = list(BUGS) + DEMO_BUGS, []
+        bugs, skipped = list(BUGS) + DEMO_BUGS + GEN_BUGS + PY_BUGS + PACKAGE_BUGS, []
         if run([sys.executable, "-c", RESIDUE_PROBE], works[0])[0] != 0:
             bugs = [bug for bug in bugs if bug[0] != RESIDUE_BUG]
             skipped.append("%s (this pandas already gives exactly zero there)" % RESIDUE_BUG)

@@ -30,7 +30,8 @@ ROOT = os.path.dirname(HERE)
 HTOC = os.path.join(ROOT, "_build", "default", "bin", "htoc.exe")
 
 sys.path.insert(0, HERE)
-import check_ref  # noqa: E402
+sys.path.insert(0, ROOT)  # for the `hitherto` package
+from hitherto import checker as check_ref  # noqa: E402
 
 PRELUDE = """\
 input x : Stream[event, lag 0ms]
@@ -179,13 +180,13 @@ def part_reference(tmp, verbose):
         got = run_htoc(src, tmp)
         want = run_reference(src, tmp)
         if "unknown function `diff`" in want[1]:
-            print("  FAIL: scripts/check_ref.py does not know diff yet")
+            print("  FAIL: hitherto/checker.py does not know diff yet")
             return False
         if got != want:
-            print("  FAIL: htoc and scripts/check_ref.py disagree on:")
+            print("  FAIL: htoc and hitherto/checker.py disagree on:")
             print("    " + src[len(PRELUDE):].strip())
             show("htoc", got)
-            show("check_ref.py", want)
+            show("checker.py", want)
             return False
     print("  the reference checker agrees on %d programs" % len(programs))
     return True

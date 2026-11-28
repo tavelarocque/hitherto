@@ -1,0 +1,136 @@
+"""What a program that uses the compiler calls: `compile`, `check` and
+the `Program` that `compile` returns."""
+
+import builtins
+import os
+import sys
+
+from . import checker as _check
+from . import emit as _emit
+from . import lexer as _lexer
+from . import parser as _parser
+
+
+class CompileError(Exception):
+    """A program the compiler refuses. Its text is what the command line
+    prints: `name:line:col: error: message`, with the cause and the hint
+    on the lines after it when there are any.
+
+    `line` and `col` count from one, as the command line's do."""
+
+    def __init__(self, name, line, col, message):
+        super().__init__("%s:%d:%d: error: %s" % (name, line, col, message))
+        self.name = name
+        self.line = line
+        self.col = col
+        self.message = message
+
+
+def _as_bytes_seen(source):
+    """The program as the compiler reads it: one character for each byte.
+    The OCaml compiler reads a file as bytes, and positions in its
+    messages count bytes. Text is taken as UTF-8."""
+    if isinstance(source, bytes):
+        return source.decode("latin-1")
+    if isinstance(source, str):
+        return source.encode("utf-8").decode("latin-1")
+    raise TypeError("a program is text or bytes, and this is a %s" % type(source).__name__)
+
+
+def _checked(source, name):
+    try:
+        return _check.checked_program(_parser.Parser(_as_bytes_seen(source)).program())
+    except (_lexer.LexError, _parser.SyntaxProblem, _check.CheckProblem) as problem:
+        raise CompileError(name, problem.line, problem.col, problem.message) from None
+
+
+def check(source, name="<program>"):
+    """Type check a program without generating anything. Returns one
+    (keyword, name, type) for each declaration, the type as text, such as
+    ("feature", "ret", "Stream[bar 1s, lag 0ms]"). Raises CompileError
+    for a program that is refused."""
+    return [(decl["word"], decl["name"], _check.type_text(value)) for decl, value in _checked(source, name)]
+
+
+def compile(source, name="<program>"):  # noqa: A001
+    """Compile a program given as text. Returns a `Program`. Raises
+    CompileError for a program that is refused, and then nothing has been
+    generated. `name` is what messages and the generated code call the
+    program."""
+    checked = _checked(source, name)
+    return Program(name, checked, _emit.program(os.path.basename(name), checked))
+
+
+def compile_file(path):
+    """Compile the program in a file."""
+    with open(path, "rb") as f:
+        return compile(f.read(), name=str(path))
+
+
+def _find_the_runtime():
+    """The generated code imports `hto_rt`. Installed with pip it is on
+    the path already. Run from a copy of the repository it is in the
+    folder `runtime` beside this package, and that folder is added."""
+    try:
+        import hto_rt  # noqa: F401
+    except ModuleNotFoundError as missing:
+        if missing.name != "hto_rt":
+            raise  # hto_rt was found, and something it needs was not: pandas, most likely
+        beside = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime")
+        if not os.path.exists(os.path.join(beside, "hto_rt.py")):
+            raise
+        sys.path.insert(0, beside)
+
+
+class Program:
+    """A compiled program.
+
+    python    the generated module, as text
+    inputs    the names of its inputs, in the order they were declared
+    features  the names of its features, in order
+    labels    the names of its labels, in order
+    types     the checked type of every name, as text
+
+    `run` runs it on pandas data and needs pandas. Everything else,
+    compiling included, does not."""
+
+    def __init__(self, name, checked, python):
+        self.name = name
+        self.python = python
+        self.inputs = [decl["name"] for decl, _ in checked if decl["word"] == "input"]
+        self.features = [decl["name"] for decl, _ in checked if decl["word"] == "feature"]
+        self.labels = [decl["name"] for decl, _ in checked if decl["word"] == "label"]
+        self.types = {decl["name"]: _check.type_text(value) for decl, value in checked}
+        self._function = None
+
+    def __repr__(self):
+        return "<hitherto.Program %s: %d inputs, %d features, %d labels>" % (
+            self.name, len(self.inputs), len(self.features), len(self.labels))
+
+    def run(self, *positional, **named):
+        """Run the program. Inputs are given by position, in the order
+        they were declared, or by the names they have in the program. A
+        stream is a pandas Series indexed by timestamps, a panel a dict
+        from symbol to such a Series, and a universe a dict from symbol
+        to a DatetimeIndex. Returns {"features": {...}, "labels": {...}}."""
+        if len(positional) > len(self.inputs):
+            raise TypeError("%s takes %d inputs (%s) and was given %d"
+                            % (self.name, len(self.inputs), ", ".join(self.inputs), len(positional)))
+        given = dict(zip(self.inputs, positional))
+        for name, value in named.items():
+            if name not in self.inputs:
+                raise TypeError("%s has no input called `%s`. Its inputs are: %s"
+                                % (self.name, name, ", ".join(self.inputs) or "none"))
+            if name in given:
+                raise TypeError("the input `%s` was given twice" % name)
+            given[name] = value
+        missing = [name for name in self.inputs if name not in given]
+        if missing:
+            raise TypeError("%s was not given its input%s %s"
+                            % (self.name, "" if len(missing) == 1 else "s", ", ".join("`%s`" % m for m in missing)))
+        if self._function is None:
+            _find_the_runtime()
+            namespace = {}
+            exec(builtins.compile(self.python, "<hitherto: %s>" % self.name, "exec"), namespace)
+            self._function = namespace["run"]
+        return self._function(*[given[name] for name in self.inputs])

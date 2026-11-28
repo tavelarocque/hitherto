@@ -42,14 +42,16 @@ import re
 import subprocess
 import sys
 import tempfile
+import warnings
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 HTOC = os.path.join(ROOT, "_build", "default", "bin", "htoc.exe")
 
 sys.path.insert(0, HERE)
+sys.path.insert(0, ROOT)  # for the `hitherto` package
 sys.path.insert(0, os.path.join(ROOT, "runtime"))
-import check_ref  # noqa: E402
+from hitherto import checker as check_ref  # noqa: E402
 import diff_check  # noqa: E402
 import eval_ref  # noqa: E402
 
@@ -72,6 +74,7 @@ BASE = 1_767_623_400 * 10**9  # 2026-01-05 14:30:00 UTC, in nanoseconds
 SPAN = 1200 * 10**9
 UNIT_NS = diff_check.UNIT_NS
 TOO_MANY_ROWS = 600  # the reference interpreter is quadratic, so long streams are skipped
+TRIES_FOR_FIXED = 400  # data sets a fixed program may be given before one is short enough
 
 
 def lag_from_text(text):
@@ -331,6 +334,21 @@ feature b = across(p, shift(busy, 1s), demean)
 feature c = across(rolling(p, 2s, trailing, mean), present(p), zscore)
 label d = across(p, present(lead(p, 1s)), count)
 label e = across(p, top(rolling(p, 4s, centred, mean), 1), sum)
+""",
+    # Bars over a series whose parts reach different moments, so that the
+    # bars have to run to the latest of several. No random program in
+    # three seeds of 300 wrote one, which scripts/diff_gen.py found by
+    # counting the forms of generated code that came up. And `reads`: a
+    # plain stream that looks something up in a stream made from a
+    # panel. Its rows are its own, so its bars stop at its own last row.
+    """input p : Panel[event, lag 0ms]
+input q : Panel[event, lag 0ms]
+input s : Stream[event, lag 0ms]
+feature reads = bar(asof(s, across(bar(p, 5s, sum), present(bar(p, 5s, count)), mean)), 10s, last)
+feature three = bar(shift(p, 2s) + shift(q, 1s) + p, 5s, sum)
+label mixed = bar(lead(q, 3s) + shift(p, 500ms) + lead(p, 3s), 5s, count, at_start)
+label bars = bar(bar(lead(p, 1s), 5s, sum) + shift(bar(q, 5s, count), 10s), 10s, sum)
+label one = bar(across(bar(q, 5s, sum), present(bar(p, 5s, count)), mean) + shift(across(bar(p, 5s, sum), present(bar(p, 5s, count)), sum), 15s), 10s, max)
 """,
 ]
 with open(os.path.join(ROOT, "examples", "many_stocks.hto"), encoding="utf-8") as _f:
@@ -1403,7 +1421,13 @@ def run_programs(rng, tmp, seed, fixed_programs, count, panels):
     """Both questions for each fixed program on five data sets and then
     for `count` random programs. With `panels` the random programs are
     the ones that hold a panel. Returns the totals, or None after
-    printing the first failure."""
+    printing the first failure.
+
+    A data set that gives an output too long for the reference is set
+    aside. For a random program the program goes with it. A fixed program
+    is given another data set, and another, until it has been through
+    five: it was written to test something, and a draw of data must not
+    be able to leave that untested."""
     t = dict(count=0, value_rows=0, cut_rows=0, outputs_moved=0, outputs_checked=0,
              late_total=0, late_caught=0, skipped_long=0)
     done = 0
@@ -1411,9 +1435,15 @@ def run_programs(rng, tmp, seed, fixed_programs, count, panels):
     fixed = [src for src in fixed_programs for _ in range(5)]
     count += len(fixed)
     t["count"] = count
+    set_aside = 0  # data sets drawn for the fixed program in hand that were too long
     while done < count:
-        if fixed:
-            src = fixed.pop()
+        from_fixed = bool(fixed)
+        if from_fixed:
+            src = fixed[-1]
+            if set_aside > TRIES_FOR_FIXED:
+                print("a fixed program gives too many rows for the reference on %d data sets in a row:\n%s"
+                      % (set_aside, src))
+                return None
         else:
             src = diff_check.random_program(rng, panels=panels)
             if panels and "Panel[" not in src:
@@ -1425,6 +1455,9 @@ def run_programs(rng, tmp, seed, fixed_programs, count, panels):
                 continue  # the type checker rejects it: nothing to run
         decls = eval_ref.parse(src)
         if not any(d["word"] in ("feature", "label") for d in decls):
+            if from_fixed:
+                print("a fixed program has no feature and no label:\n%s" % src)
+                return None
             continue
         code, message = compile_program(src, tmp)
         if code is None:
@@ -1433,14 +1466,17 @@ def run_programs(rng, tmp, seed, fixed_programs, count, panels):
         cut = random_cut(rng)
         data = random_inputs(rng, decls, cut)
         try:
-            if too_long(run_generated(code, decls, data)[0]):
-                t["skipped_long"] += 1
-                continue
+            long = too_long(run_generated(code, decls, data)[0])
         except hto_rt.TooManyBars:
+            long = True
+        except ZeroDivisionError:
+            long = False  # a constant divided by zero: the value check below handles it
+        if long and from_fixed:
+            set_aside += 1
+            continue
+        if long:
             t["skipped_long"] += 1
             continue
-        except ZeroDivisionError:
-            pass  # a constant divided by zero: the value check below handles it
         try:
             ok, got, rows = check_values(src, code, decls, data, panels)
             if ok and got is not None:
@@ -1464,10 +1500,18 @@ def run_programs(rng, tmp, seed, fixed_programs, count, panels):
             print("--- generated Python:\n%s" % code)
             return None
         done += 1
+        if from_fixed:
+            fixed.pop()
+            set_aside = 0
     return t
 
 
 def main():
+    # Where the data divides by zero, a mean across stocks can meet plus
+    # and minus infinity together, and numpy says so on every such bar.
+    # Those data sets are found and set aside by `check_values`, so the
+    # warning adds nothing here.
+    warnings.filterwarnings("ignore", message="invalid value encountered in reduce", category=RuntimeWarning)
     count = int(sys.argv[1]) if len(sys.argv) > 1 else 300
     seed = int(sys.argv[2]) if len(sys.argv) > 2 else 0
     if not os.path.exists(HTOC):

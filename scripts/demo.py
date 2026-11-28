@@ -29,7 +29,6 @@ after `dune build`:
 """
 
 import os
-import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -82,10 +81,9 @@ def source_of(file_name):
 
 
 def refusal(file_name):
-    """What htoc prints for one of the example programs, run from examples/."""
-    done = subprocess.run([itch_inputs.HTOC, file_name], capture_output=True, text=True,
-                          cwd=os.path.join(ROOT, "examples"))
-    return done.returncode, (done.stderr or done.stdout).rstrip("\n")
+    """What the compiler prints for one of the example programs, run from examples/."""
+    code, python, complaint = itch_inputs.run_compiler([file_name], cwd=os.path.join(ROOT, "examples"))
+    return code, (complaint or python).rstrip("\n")
 
 
 def as_label(src, feature):
@@ -233,9 +231,7 @@ def accepted(mid, flow, seed=1):
 
 
 def main():
-    if not os.path.exists(itch_inputs.HTOC):
-        print("htoc is not built. Run `dune build` first.")
-        return 2
+    itch_inputs.compiler()  # stops here, with the reason, if there is none to use
     description, real, mid, flow = data(invented="--invented" in sys.argv[1:])
 
     print("1. Three programs the compiler refuses")

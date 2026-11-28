@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Differential test: the real lexer against the Python reference.
 
-Runs `htoc --tokens` and scripts/lexer_ref.py on every example program and
+Runs `htoc --tokens` and hitherto/lexer.py on every example program and
 on randomly generated programs, and fails on the first disagreement in
 tokens, positions, error message or exit code.
 
@@ -22,7 +22,8 @@ ROOT = os.path.dirname(HERE)
 HTOC = os.path.join(ROOT, "_build", "default", "bin", "htoc.exe")
 
 sys.path.insert(0, HERE)
-import lexer_ref  # noqa: E402
+sys.path.insert(0, ROOT)  # for the `hitherto` package
+from hitherto import lexer as lexer_ref  # noqa: E402
 
 WORDS = [
     "input", "let", "feature", "label", "Stream", "Num", "Duration", "event", "bar", "lag",

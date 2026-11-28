@@ -10,11 +10,7 @@ readme = "WRITEUP.md"
 license = { text = "MIT" }
 authors = [{ name = "Tave La Rocque" }]
 requires-python = ">=3.11"
-# Below 3.1 until the runtime's sums stop following pandas' own. In 3.1.1 a
-# grouped sum is added up one way when the series has no missing value
-# anywhere and another way when it has one, so a missing value later in
-# the day can change the last digit of an earlier bar. docs/26 has it.
-dependencies = ["pandas>=2.3,<3.1"]
+dependencies = ["pandas>=2.3"]
 
 [project.urls]
 Homepage = "https://github.com/tavelarocque/hitherto"

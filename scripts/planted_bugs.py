@@ -37,6 +37,7 @@ import threading
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 RESIDUE_BUG = "a constant window's spread is left to pandas"
+GROUPED_SUM_BUG = "a bar's sum is left to pandas"
 
 # (description, file, text to find exactly once, replacement)
 BUGS = [
@@ -1142,12 +1143,6 @@ BUGS = [
         'origin="start"',
     ),
     (
-        "an empty bar sums to zero",
-        "runtime/hto_rt.py",
-        "        return bars.sum(min_count=1)",
-        "        return bars.sum()",
-    ),
-    (
         "a backward asof reads the next row",
         "runtime/hto_rt.py",
         'method="ffill" if direction == "backward" else "bfill"',
@@ -1208,10 +1203,10 @@ BUGS = [
         "    constant = windows.max() == windows.min()",
     ),
     (
-        "a constant bar's mean is left to pandas",
+        "a constant bar's mean is left to rounding",
         "runtime/hto_rt.py",
-        "        return bars.mean().mask(highest == bars.min(), highest)",
-        "        return bars.mean()",
+        "        return result.mask(highest == bars.min(), highest)",
+        "        return result",
     ),
     (
         'fill makes a late stream available at once',
@@ -2167,6 +2162,121 @@ BUGS = [
         "runtime/hto_rt.py",
         "    return (series - low) / (high - low)",
         "    return ((series - low) / (high - low)).where(high - low != 0, series * 0)",
+    ),
+    # --- bars added up by the runtime ---
+    (
+        "a bar's sum is left to pandas",  # the same text as GROUPED_SUM_BUG
+        "runtime/hto_rt.py",
+        '    if how in ("sum", "mean", "std") and len(series):',
+        '    if how in ("mean", "std") and len(series):',
+    ),
+    (
+        "a bar's mean is left to pandas",
+        "runtime/hto_rt.py",
+        '    if how in ("sum", "mean", "std") and len(series):',
+        '    if how in ("sum", "std") and len(series):',
+    ),
+    (
+        "the quick sum adds on what rounding lost, where it should take it off",
+        "runtime/hto_rt.py",
+        "        y = values[starts[:m] + k] - lost[:m]",
+        "        y = values[starts[:m] + k] + lost[:m]",
+    ),
+    (
+        "the plain sum forgets what rounding lost",
+        "runtime/hto_rt.py",
+        "                y = x - gone\n",
+        "                y = x\n",
+    ),
+    (
+        "the plain sum starts a bar again from nothing",
+        "runtime/hto_rt.py",
+        "            so_far, gone = float(total[b]), float(lost[b])",
+        "            so_far, gone = 0.0, 0.0",
+    ),
+    (
+        "after an infinite total every later sum in the quick way is missing",
+        "runtime/hto_rt.py",
+        "        gone[gone != gone] = 0.0  # an infinite total loses nothing more\n",
+        "",
+    ),
+    (
+        "after an infinite total every later sum in the plain way is missing",
+        "runtime/hto_rt.py",
+        "                if gone != gone:\n                    gone = 0.0\n",
+        "",
+    ),
+    (
+        "the bars are not put in order of how full they are",
+        "runtime/hto_rt.py",
+        '    order = np.argsort(-counts, kind="stable")  # the fullest bars first',
+        "    order = np.arange(len(counts))",
+    ),
+    (
+        "the sums are handed back to the wrong bars",
+        "runtime/hto_rt.py",
+        "            result = np.empty(len(counts))\n            result[order] = totals",
+        "            result = totals[order]",
+    ),
+    (
+        "a bar's mean is its sum",
+        "runtime/hto_rt.py",
+        '            if how == "mean":\n                result = result / counts\n',
+        "",
+    ),
+    (
+        "an empty bar has a sum of zero",
+        "runtime/hto_rt.py",
+        "            result = np.where(counts > 0, result, np.nan)\n",
+        "",
+    ),
+    (
+        "a bar's spread divides by the number of values, not one less",
+        "runtime/hto_rt.py",
+        "np.sqrt(result / (counts - 1))",
+        "np.sqrt(result / counts)",
+    ),
+    (
+        "the quick spread squares the distance from the mean before the move",
+        "runtime/hto_rt.py",
+        "        squares[:m] += (x - after) * (x - before)",
+        "        squares[:m] += (x - before) * (x - before)",
+    ),
+    (
+        "the plain spread squares the distance from the mean before the move",
+        "runtime/hto_rt.py",
+        "                so_far += (x - mu) * (x - before)",
+        "                so_far += (x - before) * (x - before)",
+    ),
+    (
+        "the plain spread counts a bar's values again from nothing",
+        "runtime/hto_rt.py",
+        "            mu, so_far, n = float(mean[b]), float(squares[b]), k",
+        "            mu, so_far, n = float(mean[b]), float(squares[b]), 0",
+    ),
+    (
+        "the quick spread moves the mean by one value too few",
+        "runtime/hto_rt.py",
+        "        after = before + (x - before) / (k + 1)",
+        "        after = before + (x - before) / (k + 2)",
+    ),
+    (
+        "a bar with exactly k values is still being added to at step k",
+        "runtime/hto_rt.py",
+        '    return int(np.searchsorted(-counts, -k, side="left"))',
+        '    return int(np.searchsorted(-counts, -k, side="right"))',
+    ),
+    (
+        "a row on a bar's edge is added to the next bar",
+        "runtime/hto_rt.py",
+        '    ends = -(-series.index.as_unit("ns").asi8 // step)  # which bar each row is in',
+        '    ends = series.index.as_unit("ns").asi8 // step',
+    ),
+    (
+        "a missing value is added up with the rest",
+        "runtime/hto_rt.py",
+        "    there = values == values\n",
+        "    there = np.ones(len(values), dtype=bool)\n",
     ),
 ]
 
@@ -3346,6 +3456,17 @@ tail = pd.Series(values, index=index).rolling(pd.Timedelta("5s"), closed="right"
 raise SystemExit(0 if (tail != 0).any() else 1)
 """
 
+# Up to pandas 3.0 a grouped sum is added up the way the runtime adds up a
+# bar, so leaving a bar's sum to pandas changes no digit and the bug named
+# GROUPED_SUM_BUG cannot be caught. From 3.1 it can. The probe is the ten
+# rows of scripts/diff_emit.py.
+GROUPED_SUM_PROBE = """
+import pandas as pd
+rows = [-1.533, 7.881, -3.354, -6.015, -8.62, -1.021, 3.899, 0.404, 0.42, 6.616]
+total = float(pd.Series(rows + [1.0]).groupby([0] * 10 + [1]).sum()[0])
+raise SystemExit(0 if total != -1.3229999999999986 else 1)
+"""
+
 # Every check is run for every bug, so the output shows which ones can see it.
 CHECKS = [
     ("expect tests", ["dune", "test"]),
@@ -3488,6 +3609,9 @@ def main():
         if run([sys.executable, "-c", RESIDUE_PROBE], works[0])[0] != 0:
             bugs = [bug for bug in bugs if bug[0] != RESIDUE_BUG]
             skipped.append("%s (this pandas already gives exactly zero there)" % RESIDUE_BUG)
+        if run([sys.executable, "-c", GROUPED_SUM_PROBE], works[0])[0] != 0:
+            bugs = [bug for bug in bugs if bug[0] != GROUPED_SUM_BUG]
+            skipped.append("%s (this pandas adds a group up as the runtime does)" % GROUPED_SUM_BUG)
         if run(REAL_DATA_CHECK[1], works[0])[0] == 0:
             bugs += REAL_DATA_BUGS
         else:

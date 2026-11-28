@@ -1303,6 +1303,181 @@ def check_minmax_by_hand(tmp):
     return not problems
 
 
+TEN_ROWS = [-1.533, 7.881, -3.354, -6.015, -8.62, -1.021, 3.899, 0.404, 0.42, 6.616]
+TEN_ROWS_SUM = -1.3229999999999986  # carried left to right; the exactly rounded sum ends in 88
+
+
+def check_bars_are_added_up_here():
+    """The sum, mean and standard deviation of a bar are worked out by the
+    runtime and not by pandas. Returns a sentence saying what was found,
+    or None after printing what is wrong.
+
+    Three things are required. The runtime has a quick way and a plain
+    way of adding a bar up, and the two must give the same digits. The
+    result must be within rounding of what pandas makes of the same
+    bars, and on a pandas before 3.1, where pandas adds a group up the
+    same way, identical to it. And ten rows that pandas 3.1.1 adds up
+    two ways, according to whether a value somewhere else in the series
+    is missing, must come to one sum here.
+    """
+    import numpy as np
+
+    old_pandas = tuple(int(part) for part in pd.__version__.split(".")[:2]) < (3, 1)
+    rng = random.Random(27)
+    problems, bars, differ = [], 0, 0
+    kept = hto_rt.ONE_AT_A_TIME_BELOW
+    try:
+        for trial in range(150):
+            n = rng.randint(1, 500)
+            stamps = sorted(rng.sample(range(1, 200_000), n))
+            scale, digits = 10.0 ** rng.randint(-3, 5), rng.randint(0, 5)
+            values = [round(rng.gauss(0, 1) * scale, digits) for _ in stamps]
+            if trial % 5 == 4:
+                values = [values[0]] * n
+            if trial % 3 == 0:
+                values = [eval_ref.NAN if rng.random() < 0.2 else v for v in values]
+            if trial % 11 == 10:
+                values[rng.randrange(n)] = math.inf
+                values[rng.randrange(n)] = -math.inf if trial % 2 else math.inf
+            series = to_series([(BASE + ms * 10**6, v) for ms, v in zip(stamps, values)])
+            width = pd.Timedelta(("1s", "2s", "7s", "1min")[trial % 4])
+            stamp = "at_start" if trial % 2 else "at_end"
+            own = series.resample(width, closed="right", label="right" if stamp == "at_end" else "left", origin="epoch")
+            largest = max([abs(v) for v in values if v == v and not math.isinf(v)] + [1.0])
+            for how in ("sum", "mean", "std"):
+                results = []
+                for below in (0, kept, 10**9):
+                    hto_rt.ONE_AT_A_TIME_BELOW = below
+                    results.append(hto_rt.bar(series, width, how, stamp))
+                for other in results[1:]:
+                    if not (other.index.equals(results[0].index) and np.array_equal(other.to_numpy(), results[0].to_numpy(), equal_nan=True)):
+                        problems.append("the quick way and the plain way of adding up a bar give different digits for `%s`" % how)
+                if how == "sum":
+                    theirs = own.sum(min_count=1)
+                elif how == "mean":
+                    theirs = own.mean().mask(own.max() == own.min(), own.max())
+                else:
+                    theirs = own.std()
+                ours = results[1]
+                if not ours.index.equals(theirs.index):
+                    problems.append("the bars of `%s` are not the bars pandas makes" % how)
+                    continue
+                a, b = ours.to_numpy(), theirs.to_numpy()
+                same = (a == b) | ((a != a) & (b != b))
+                with np.errstate(all="ignore"):
+                    near = same | (np.abs(a - b) <= 1e-9 * largest)
+                bars += len(a)
+                differ += int((~same).sum())
+                if not near.all():
+                    problems.append("a `%s` of a bar is %r here and %r in pandas" % (how, float(a[~near][0]), float(b[~near][0])))
+                elif old_pandas and not same.all():
+                    problems.append("a `%s` of a bar is %r here and %r in pandas %s, which adds up as the runtime does"
+                                    % (how, float(a[~same][0]), float(b[~same][0]), pd.__version__))
+    finally:
+        hto_rt.ONE_AT_A_TIME_BELOW = kept
+    rows = [(BASE + (k + 1) * 10**6, v) for k, v in enumerate(TEN_ROWS)]
+    for later in (1.0, eval_ref.NAN):
+        got = float(hto_rt.bar(to_series(rows + [(BASE + 5 * 10**9, later)]), pd.Timedelta("2s"), "sum").iloc[0])
+        if got != TEN_ROWS_SUM:
+            problems.append("ten rows come to %r with a later value of %r, and should come to %r" % (got, later, TEN_ROWS_SUM))
+    for problem in problems[:10]:
+        print("bars added up here: " + problem)
+    if problems:
+        return None
+    if differ:
+        return ("the runtime adds up %d bars by itself, the same digits by its quick way and its plain way; pandas %s makes "
+                "%d of them differ in their last digits, which is why" % (bars, pd.__version__, differ))
+    return ("the runtime adds up %d bars by itself, the same digits by its quick way and its plain way, and the same digits "
+            "as pandas %s" % (bars, pd.__version__))
+
+
+GAP_LATER = """input a : Stream[event, lag 0ms]
+input b : Stream[bar 1s, lag 0ms]
+input p : Panel[event, lag 0ms]
+feature bar_sum = bar(a, 2s, sum)
+feature bar_mean = bar(a, 2s, mean)
+feature bar_std = bar(a, 2s, std)
+feature bar_rest = bar(a, 2s, max) + bar(a, 2s, min) + bar(a, 2s, first) + bar(a, 2s, last) + bar(a, 2s, count)
+feature roll_sum = rolling(a, 3s, trailing, sum)
+feature roll_mean = rolling(a, 3s, trailing, mean)
+feature roll_std = rolling(a, 3s, trailing, std)
+feature z = zscore(a, expanding)
+feature scaled = minmax(a, expanding)
+feature joined = asof(b, a)
+feature filled = fill(b, 0) + fill(rolling(b, 5s, trailing, mean, 2), 0)
+let q = bar(p, 1s, sum)
+feature each_sum = bar(p, 2s, sum)
+feature each_mean = bar(p, 2s, mean)
+feature each_std = bar(p, 2s, std)
+feature each_roll = rolling(p, 3s, trailing, mean)
+feature group_sum = across(q, present(q), sum)
+feature group_mean = across(q, present(q), mean)
+feature group_z = across(q, present(q), zscore)
+feature group_demean = across(q, present(q), demean)
+feature group_rank = across(q, present(q), rank)
+"""
+
+
+def check_a_gap_later_changes_nothing(tmp):
+    """A missing value after the cut, in data that has none before it.
+
+    The random programs change the data after a cut, and a missing value
+    is among the changes. But their data usually has a missing value
+    before the cut as well, and then this case never comes up: a library
+    that takes one road when a column has no missing value anywhere and
+    another when it has one. pandas 3.1.1 does that in a grouped sum, and
+    the two roads round differently. Here the first data set has no
+    missing value at all, the second differs only in having some after
+    the cut, and every row of every feature at or before the cut must be
+    the same to the last digit.
+    """
+    code, message = compile_program(GAP_LATER, tmp)
+    if code is None:
+        print("htoc refused a program it should compile:\n%s\n%s" % (GAP_LATER, message))
+        return False
+    decls = eval_ref.parse(GAP_LATER)
+    cut = BASE + 30 * 10**9
+    for seed in range(12):
+        rng = random.Random(1000 + seed)
+
+        def events(count):
+            stamps = sorted(rng.sample(range(1, 60_000), count))
+            return [(BASE + ms * 10**6, round(rng.gauss(0, 1) * 10.0 ** rng.randint(-2, 3), 3)) for ms in stamps]
+
+        data = {
+            "a": events(600),
+            "b": [(BASE + k * 10**9, round(rng.gauss(0, 5), 2)) for k in range(1, 61)],
+            "p": eval_ref.Panel(**{name: events(rng.randint(150, 400)) for name in ("A", "B", "C", "D", "E")}),
+        }
+
+        def with_gaps(rows):
+            # The last row keeps its value, so that every series ends where it did.
+            return [(t, eval_ref.NAN if t > cut and k < len(rows) - 1 and rng.random() < 0.3 else v)
+                    for k, (t, v) in enumerate(rows)]
+
+        other = {
+            "a": with_gaps(data["a"]),
+            "b": with_gaps(data["b"]),
+            "p": eval_ref.Panel(**{name: with_gaps(rows) for name, rows in data["p"].items()}),
+        }
+        first, second = run_generated(code, decls, data)[0], run_generated(code, decls, other)[0]
+        changed = 0
+        for name in sorted(set(first) | set(second)):
+            rows_a = [(t, v) for t, v in first.get(name, []) if t <= cut]
+            rows_b = [(t, v) for t, v in second.get(name, []) if t <= cut]
+            if not same_stream(rows_a, rows_b, exact=True):
+                moved = [(t, x, y) for (t, x), (_, y) in zip(rows_a, rows_b) if not (x == y or (x != x and y != y))]
+                print("THE FUTURE LEAKED into `%s` through a missing value after the cut, in data with none before it" % name)
+                if moved:
+                    print("  at %d ns it is %r without the later gaps and %r with them" % moved[0])
+                return False
+            changed += not same_stream(first.get(name, []), second.get(name, []), exact=True)
+        if not changed:
+            print("the gaps after the cut changed no output at all, so this test shows nothing")
+            return False
+    return True
+
+
 def check_level_stocks(tmp):
     """Stocks that are level with one another, compared exactly.
 
@@ -1581,6 +1756,9 @@ def main():
 
     if not check_runtime():
         return 1
+    added_up = check_bars_are_added_up_here()
+    if added_up is None:
+        return 1
 
     requested = count
     with tempfile.TemporaryDirectory() as tmp:
@@ -1603,6 +1781,8 @@ def main():
         if not check_a_panel_reads_a_stream(tmp):
             return 1
         if not check_minmax_by_hand(tmp):
+            return 1
+        if not check_a_gap_later_changes_nothing(tmp):
             return 1
         # One stream at a time, exactly as before many stocks existed: the
         # same generator settings and the same random numbers.
@@ -1631,6 +1811,7 @@ def main():
     if late_total >= 20 and late_caught == 0:
         print("no late output ever showed its leak, so the leak detector is not working")
         return 1
+    print(added_up)
     return 0
 
 

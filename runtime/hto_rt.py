@@ -292,16 +292,138 @@ def bar(series, width, how, stamp="at_end", until=None):
     bars = series.resample(
         width, closed="right", label="right" if stamp == "at_end" else "left", origin="epoch"
     )
-    if how == "sum":
-        return bars.sum(min_count=1)
     if how == "count":
         return bars.count().astype("float64")
+    if how in ("sum", "mean", "std") and len(series):
+        return _added_up(series, width, how, bars)
+    return getattr(bars, how)()  # with no rows there are no bars, whatever is asked for
+
+
+# With fewer bars than this still being added to, they are finished one
+# value at a time in plain Python. That is the same arithmetic and gives
+# the same digits. It is only quicker when a few bars are very long.
+ONE_AT_A_TIME_BELOW = 64
+
+
+def _added_up(series, width, how, bars):
+    """The sum, mean or standard deviation of each bar, added up here.
+
+    These are the three aggregations that round, and how pandas adds a
+    group up is its own business. In pandas 3.1 a grouped sum goes one
+    way when the series has no missing value anywhere and another way
+    when it has one, and the two round differently, so a missing value
+    late in a day could move the last digit of a bar early in it. A bar
+    here is added up from its own rows, in their order, and from nothing
+    else. The method is the one pandas used up to 3.0, so the digits are
+    the same as they were there: a sum that carries its rounding error
+    forward, and a spread kept as a running mean and a running sum of
+    squares.
+    """
+    counted = bars.count()
+    step = pd.Timedelta(width).value
+    ends = -(-series.index.as_unit("ns").asi8 // step)  # which bar each row is in
+    values = series.to_numpy(dtype="float64")
+    there = values == values
+    values, bar_of = values[there], (ends - ends[0])[there]
+    counts = np.bincount(bar_of, minlength=len(counted))
+    if len(counts) != len(counted) or not np.array_equal(counts, counted.to_numpy()):
+        raise ValueError(
+            "the bars counted here and the bars pandas made do not match: "
+            "this is a fault in hto_rt, not in the data"
+        )
+    starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
+    order = np.argsort(-counts, kind="stable")  # the fullest bars first
+    with np.errstate(all="ignore"):
+        if how == "std":
+            squares = _squares(values, starts[order], counts[order])
+            result = np.full(len(counts), np.nan)
+            result[order] = squares
+            result = np.where(counts > 1, np.sqrt(result / (counts - 1)), np.nan)
+        else:
+            totals = _totals(values, starts[order], counts[order])
+            result = np.empty(len(counts))
+            result[order] = totals
+            if how == "mean":
+                result = result / counts
+            result = np.where(counts > 0, result, np.nan)
+    result = pd.Series(result, index=counted.index)
     if how == "mean":
         # A bar whose values are all the same has exactly that value as its
         # mean. A sum divided by a count can land one rounding step away.
         highest = bars.max()
-        return bars.mean().mask(highest == bars.min(), highest)
-    return getattr(bars, how)()
+        return result.mask(highest == bars.min(), highest)
+    return result
+
+
+def _still_adding(counts, k):
+    """How many bars have more than k values. `counts` runs from the
+    fullest bar down."""
+    return int(np.searchsorted(-counts, -k, side="left"))
+
+
+def _totals(values, starts, counts):
+    """The sum of each bar, its values taken in order. `starts` and
+    `counts` say where each bar's values are, fullest bar first.
+
+    This is Kahan's sum. Beside the total it keeps what the last
+    addition lost to rounding, and takes that off the next value before
+    adding it.
+    """
+    total, lost = np.zeros(len(counts)), np.zeros(len(counts))
+    longest = int(counts[0]) if len(counts) else 0
+    k = 0
+    while k < longest:
+        m = _still_adding(counts, k)
+        if m < ONE_AT_A_TIME_BELOW:
+            break
+        y = values[starts[:m] + k] - lost[:m]
+        t = total[:m] + y
+        gone = t - total[:m] - y
+        gone[gone != gone] = 0.0  # an infinite total loses nothing more
+        lost[:m], total[:m] = gone, t
+        k += 1
+    if k < longest:
+        for b in range(_still_adding(counts, k)):
+            so_far, gone = float(total[b]), float(lost[b])
+            for x in values[starts[b] + k : starts[b] + counts[b]].tolist():
+                y = x - gone
+                t = so_far + y
+                gone = t - so_far - y
+                if gone != gone:
+                    gone = 0.0
+                so_far = t
+            total[b] = so_far
+    return total
+
+
+def _squares(values, starts, counts):
+    """For each bar, the sum of the squared distances of its values from
+    their mean, the values taken in order. This is Welford's method: the
+    mean is moved by each value, and the value's distance from the mean
+    before the move times its distance after it is added on."""
+    mean, squares = np.zeros(len(counts)), np.zeros(len(counts))
+    longest = int(counts[0]) if len(counts) else 0
+    k = 0
+    while k < longest:
+        m = _still_adding(counts, k)
+        if m < ONE_AT_A_TIME_BELOW:
+            break
+        x = values[starts[:m] + k]
+        before = mean[:m].copy()
+        after = before + (x - before) / (k + 1)
+        squares[:m] += (x - after) * (x - before)
+        mean[:m] = after
+        k += 1
+    if k < longest:
+        for b in range(_still_adding(counts, k)):
+            mu, so_far, n = float(mean[b]), float(squares[b]), k
+            for x in values[starts[b] + k : starts[b] + counts[b]].tolist():
+                n += 1
+                before = mu
+                mu = before + (x - before) / n
+                so_far += (x - mu) * (x - before)
+            squares[b] = so_far
+    return squares
 
 
 def bar_panel(panel, width, how, until, stamp="at_end"):

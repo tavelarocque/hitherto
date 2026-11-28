@@ -137,7 +137,7 @@ The first run of this measurement failed its own check, and the reason was a sec
 pip install git+https://github.com/tavelarocque/hitherto
 ```
 
-That installs the compiler written in Python, the command `hitherto`, and the one small module the generated code imports. It needs Python 3.11 or later and pandas from 2.3 up to but not including 3.1, and no OCaml. pandas 3.1 is held back on purpose: on 3.1.1 one test of the generated code fails, and `docs/26-minmax-and-a-shipped-leak.md` says why.
+That installs the compiler written in Python, the command `hitherto`, and the one small module the generated code imports. It needs Python 3.11 or later and pandas 2.3 or later, and no OCaml.
 
 ```python
 import hitherto
@@ -251,13 +251,15 @@ The compiler was built in twenty steps, and each step had to pass the same four 
 
 **The promise itself.** The generated Python is compared with a reference interpreter that uses no pandas. Then every program is run twice, on two data sets that agree on everything available by a cut time and differ after it, and every output row the type checker says was known by then must be identical. To show that test can fail, outputs that are late by design are also treated as features, and their leak must show. For programs with many stocks, the second data set also changes which stocks there are after the cut: a stock may stop, carry on, come back or appear for the first time, and a whole panel may stop.
 
-**Planted bugs.** 534 deliberate bugs, each applied to a copy of the repository: in both compilers, the runtime, the package, the real-data scripts, the demo and the two measurements. Every one must be caught by at least one check. All 534 are.
+**Planted bugs.** 552 deliberate bugs, each applied to a copy of the repository: in both compilers, the runtime, the package, the real-data scripts, the demo and the two measurements. Every one must be caught by at least one check. All 552 are, one of them only on pandas 3.1 or later, where it changes anything.
 
 It has also been run on real data: three symbol-days from NASDAQ TotalView-ITCH, from Apple down to the median stock by trading activity. On each, the compiled output was compared with a hand-written pandas version and with the reference interpreter on every row. Real data found things invented data had not, and `docs/12-one-real-day.md` and `docs/13-thin-stocks.md` describe them.
 
 The program for many stocks has been run on one real day of 200 NASDAQ stocks, chosen by a fixed rule to run from the least traded to the most. A hand-written version on one table agrees on all 31,363,813 output rows, the reference interpreter agrees on short stretches, and with the day changed after each of ten cut times, stocks stopping and vanishing among the changes, every row known by the cut stayed identical. `docs/20-real-stocks.md` has it, with a measurement of what a list of stocks made with hindsight knows.
 
-All of this was measured on one Linux machine with OCaml 4.14.1 and pandas 3.0.5. The tests of the generated code, on invented and real data, were repeated on pandas 2.3.3, and the ones on invented data on 3.0.6. On pandas 3.1.1 they fail: a bar's sum there depends, in its last digit, on whether the series has a missing value anywhere, including later. The package does not install with 3.1 for that reason.
+All of this was measured on one Linux machine with OCaml 4.14.1 and pandas 3.0.5. The tests of the generated code, on invented and real data, were repeated on pandas 2.3.3 and 3.1.1.
+
+The sum, the mean and the standard deviation of a bar are added up by the runtime and not by pandas. In pandas 3.1 a grouped sum depends, in its last digit, on whether the series has a missing value anywhere, including later, and with the sums left to pandas the test above failed there. `docs/27-sums-of-its-own.md` has the account. The runtime's method is the one pandas used up to 3.0, so on those versions every digit is what it was.
 
 The project was built with an AI coding assistant, which wrote most of the code, the tests and the walkthroughs. The checks above are the reason to believe it works.
 
@@ -276,6 +278,8 @@ A feature free of look-ahead is not a good feature. On a thinly traded stock the
 Programs with many stocks have run on one real day of 200 stocks and nothing larger. That run takes about eight seconds and its check about 3 GB of memory, and all 2,301 stocks of the day were not tried. The 200 are themselves chosen with hindsight, since a stock is a candidate only if it trades that day, and that choice is made in a script where the checker cannot see it. The argument that the rows of a panel do not leak is on paper, and the first drafts of those definitions were wrong six times before the tests and the real day agreed.
 
 A universe built from the whole sample is refused in a feature. That is the only kind of survivorship caught. Which symbols a panel holds comes from the data and is outside the checker: a file of survivors gives a panel of survivors, and a universe input with a false declared lag is believed.
+
+Adding a bar up in the runtime costs time. On two million rows that step takes 0.2 to 0.4 seconds where pandas alone takes 0.03, and the day of 200 stocks runs in 8.3 seconds where it ran in 6.9. Rolling windows are still pandas' own. Those were tested for the same fault on pandas 3.1.1 and did not show it, which is not a promise about the next version.
 
 How far a series reaches is worked out in 64-bit arithmetic that wraps round, in both generators. Two shifts of 292 years each would give a wrong moment. No run can reach it, since pandas refuses the first of those shifts with an overflow error.
 
@@ -383,7 +387,7 @@ pyproject.toml        what pip installs: that package and runtime/hto_rt.py
 scripts/diff_gen.py   the two generators against each other, character for character
 scripts/check_package.py  the Python command line, its functions, and a pip install with no OCaml
 scripts/check_without_ocaml.py  the leak programs, the examples and the demo, with no htoc
-.github/workflows/ci.yml  both compilers on every push, and a pip install on four versions with no OCaml
+.github/workflows/ci.yml  both compilers on four versions of pandas on every push, and a pip install with no OCaml on five
 scripts/eval_ref.py   reference interpreter, with no pandas in it
 scripts/diff_lexer.py, diff_parser.py, diff_check.py
                       the two compilers against each other on random programs
@@ -442,6 +446,7 @@ LICENSE               MIT
 | `24-a-package.md` | The Python compiler as a package: `pip install`, `hitherto.compile`, a command line that matches `htoc`, and an install test with no OCaml |
 | `25-ci-and-no-ocaml.md` | Checks that run on every push, a check that needs no OCaml, and scripts that work with either compiler |
 | `26-minmax-and-a-shipped-leak.md` | `minmax`, a leak from four published strategies, and a measurement whose own average looked ahead |
+| `27-sums-of-its-own.md` | A newer pandas that rounds a bar's sum by what comes later, and a runtime that adds bars up itself |
 
 ## Licence
 

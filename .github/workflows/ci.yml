@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# The jobs run in the public repository only. A private copy of the same
+# tree would spend its owner's minutes to learn the same thing.
+jobs:
+  # The OCaml compiler, the Python compiler, and the two held to each
+  # other. The toolchain is the one the project was built with: the
+  # packages of Ubuntu 24.04, which are OCaml 4.14.1, dune 3.14.0,
+  # Menhir 20231231 and ppx_expect v0.16.0.
+  both-compilers:
+    name: both compilers, against each other
+    if: github.repository == 'tavelarocque/hitherto'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: OCaml, dune, Menhir and ppx_expect
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ocaml ocaml-dune menhir libmenhir-ocaml-dev \
+            libppx-expect-ocaml-dev libppx-base-ocaml-dev libppx-cold-ocaml-dev \
+            libppx-enumerate-ocaml-dev libppx-hash-ocaml-dev libppx-optcomp-ocaml-dev \
+            libjane-street-headers-ocaml-dev
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: python -m pip install pandas==3.0.5 setuptools wheel
+      - run: dune build
+      - name: expect tests
+        run: dune test
+      - name: the two tokenizers
+        run: python scripts/diff_lexer.py 1000 0
+      - name: the two parsers
+        run: python scripts/diff_parser.py 1000 0
+      - name: the two type checkers
+        run: python scripts/diff_check.py 1000 0
+      - name: the two code generators
+        run: python scripts/diff_gen.py 1000 0
+      - name: the generated code, and that it cannot see the future
+        run: python scripts/diff_emit.py 300 0
+      - name: the demo's numbers, by a second route
+        run: python scripts/check_demo.py
+      - name: the command line, the functions and a pip install
+        run: python scripts/check_package.py
+
+  # What someone without OCaml gets: pip install, then compile and run.
+  python-only:
+    name: pip install, no OCaml (Python ${{ matrix.python }}, pandas ${{ matrix.pandas }})
+    if: github.repository == 'tavelarocque/hitherto'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.11", pandas: "2.3.3" }
+          - { python: "3.12", pandas: "3.0.5" }
+          - { python: "3.13", pandas: "2.3.3" }
+          - { python: "3.13", pandas: "3.0.5" }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install pandas==${{ matrix.pandas }}
+      - run: python -m pip install .
+      - name: compile and run with no OCaml
+        run: python scripts/check_without_ocaml.py --installed

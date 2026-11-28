@@ -173,6 +173,16 @@ label z_of_bars = zscore(bar(a, 1s, sum), expanding)
 """,
     """input a : Stream[event, lag 0ms]
 input b : Stream[bar 1s, lag 0ms]
+feature ma = minmax(a, expanding)
+feature mb = minmax(b, expanding)
+label whole_a = minmax(a, full_sample)
+label whole_b = minmax(b, full_sample)
+feature f = minmax(rolling(a, 3s, trailing, mean), expanding) - minmax(a, expanding)
+label of_bars = minmax(bar(a, 1s, sum), full_sample)
+feature twice = minmax(minmax(a, expanding), expanding)
+""",
+    """input a : Stream[event, lag 0ms]
+input b : Stream[bar 1s, lag 0ms]
 label bars = fill(bar(a, 1s, sum), 0)
 label means = fill(bar(a, 1s, mean), -1 / 2)
 feature spread = fill(rolling(b, 3s, trailing, std), 0)
@@ -232,6 +242,8 @@ feature e = zscore(p, expanding)
 feature g = fill(p, 0)
 label h = rolling(p, 4s, centred, sum, 2)
 label i = zscore(p, full_sample)
+feature m = minmax(p, expanding)
+label n = minmax(p, full_sample)
 feature j = rolling(p, 3s, trailing, std)
 feature k = rolling(p, 3s, trailing, count, 2)
 """,
@@ -341,10 +353,14 @@ label e = across(p, top(rolling(p, 4s, centred, mean), 1), sum)
     # counting the forms of generated code that came up. And `reads`: a
     # plain stream that looks something up in a stream made from a
     # panel. Its rows are its own, so its bars stop at its own last row.
+    # And `scaled`: a stream made from a panel and then put through
+    # `minmax`, which is still made from the panel, so its bars run to
+    # the panel's bound.
     """input p : Panel[event, lag 0ms]
 input q : Panel[event, lag 0ms]
 input s : Stream[event, lag 0ms]
 feature reads = bar(asof(s, across(bar(p, 5s, sum), present(bar(p, 5s, count)), mean)), 10s, last)
+feature scaled = bar(minmax(across(bar(p, 5s, sum), present(bar(p, 5s, count)), mean), expanding), 10s, last)
 feature three = bar(shift(p, 2s) + shift(q, 1s) + p, 5s, sum)
 label mixed = bar(lead(q, 3s) + shift(p, 500ms) + lead(p, 3s), 5s, count, at_start)
 label bars = bar(bar(lead(p, 1s), 5s, sum) + shift(bar(q, 5s, count), 10s), 10s, sum)
@@ -1242,6 +1258,51 @@ def check_a_panel_reads_a_stream(tmp):
     return not problems
 
 
+def check_minmax_by_hand(tmp):
+    """minmax against values worked out by hand.
+
+    The stream is 3, 1, missing, 5, 5, 2. So far, the range is nothing
+    at the first row, then 1 to 3, then 1 to 5. Over the whole sample it
+    is 1 to 5 at every row. A missing value stays missing and does not
+    count. A stream that never changes has no range, so every row of it
+    is missing, in both forms and for each stock of a panel.
+    """
+    src = ("input s : Stream[event, lag 0ms]\ninput flat : Stream[event, lag 0ms]\ninput p : Panel[event, lag 0ms]\n"
+           "feature so_far = minmax(s, expanding)\nlabel whole = minmax(s, full_sample)\n"
+           "feature flat_so_far = minmax(flat, expanding)\nlabel flat_whole = minmax(flat, full_sample)\n"
+           "feature each = minmax(p, expanding)\nlabel each_whole = minmax(p, full_sample)\n")
+    nan = eval_ref.NAN
+    rows = [(1, 3.0), (2, 1.0), (3, nan), (4, 5.0), (5, 5.0), (6, 2.0)]
+    data = {
+        "s": seconds(rows),
+        "flat": seconds([(1, 7.0), (2, 7.0), (3, 7.0)]),
+        "p": eval_ref.Panel(A=seconds(rows), B=seconds([(2, 4.0), (3, 4.0)]), C=seconds([(1, 10.0), (5, 20.0)])),
+    }
+    result = compiled_outputs(tmp, src, data)
+    if result is None:
+        return False
+    got = result[0]
+    so_far = seconds([(1, nan), (2, 0.0), (3, nan), (4, 1.0), (5, 1.0), (6, 0.25)])
+    whole = seconds([(1, 0.5), (2, 0.0), (3, nan), (4, 1.0), (5, 1.0), (6, 0.25)])
+    none = seconds([(1, nan), (2, nan), (3, nan)])
+    want = {
+        "so_far": so_far, "whole": whole, "flat_so_far": none, "flat_whole": none,
+        "each[A]": so_far, "each_whole[A]": whole,
+        "each[B]": seconds([(2, nan), (3, nan)]), "each_whole[B]": seconds([(2, nan), (3, nan)]),
+        "each[C]": seconds([(1, nan), (5, 1.0)]), "each_whole[C]": seconds([(1, 0.0), (5, 1.0)]),
+    }
+    groups = eval_ref.run(eval_ref.parse(src), data)
+    reference = flatten(dict(groups["features"], **groups["labels"]))
+    problems = []
+    for name, rows in want.items():
+        for who, found in (("the generated code", got), ("the reference", reference)):
+            if not same_stream(found.get(name, []), rows, exact=True):
+                problems.append("from %s `%s` is %s and should be %s" % (who, name, show(found.get(name, [])), show(rows)))
+    for problem in problems:
+        print("minmax by hand: " + problem)
+    return not problems
+
+
 def check_level_stocks(tmp):
     """Stocks that are level with one another, compared exactly.
 
@@ -1540,6 +1601,8 @@ def main():
         if not check_level_stocks(tmp):
             return 1
         if not check_a_panel_reads_a_stream(tmp):
+            return 1
+        if not check_minmax_by_hand(tmp):
             return 1
         # One stream at a time, exactly as before many stocks existed: the
         # same generator settings and the same random numbers.

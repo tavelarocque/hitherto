@@ -29,6 +29,8 @@ Rules covered so far:
     on a bar grid, a shift, a lead and a window must be a whole number of bars
     zscore(s, expanding)         lag unchanged
     zscore(s, full_sample)       lag future
+    minmax(s, expanding)         lag unchanged
+    minmax(s, full_sample)       lag future
     fill(s, x)                   s a stream and x a number: grid, lag and causes of s
     fill(s, b)                   two streams on one grid: the later lag, as for a sum
     across(p, u, mode)           a panel and a universe on one bar grid: the later lag;
@@ -329,8 +331,8 @@ def check_expr(env, node):
         return check_bar(env, node)
     if name == "asof":
         return check_asof(env, node)
-    if name == "zscore":
-        return check_zscore(env, node)
+    if name in ("zscore", "minmax"):
+        return check_scaled(env, node)
     if name == "fill":
         return check_fill(env, node)
     if name == "across":
@@ -342,8 +344,8 @@ def check_expr(env, node):
     raise CheckProblem(
         node.name_span[0],
         "unknown function `%s`\n"
-        "  hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, `fill`, "
-        "`across`, `present`, `top` and `ever`" % name,
+        "  hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, `minmax`, "
+        "`fill`, `across`, `present`, `top` and `ever`" % name,
     )
 
 
@@ -489,21 +491,23 @@ def check_asof(env, node):
     return (together(left, right), left[1], lag, causes)
 
 
-def check_zscore(env, node):
-    fname = "zscore"
+def check_scaled(env, node):
+    """zscore and minmax. Both measure each value against the rows so far
+    or against every row of the sample, and the second is the future."""
+    fname = node.text
     if len(node.children) != 2:
         raise CheckProblem(
             node.start,
-            "`zscore` takes 2 arguments (a stream and a zscore mode), but got %d"
-            % len(node.children),
+            "`%s` takes 2 arguments (a stream and a %s mode), but got %d"
+            % (fname, fname, len(node.children)),
         )
     stream_node, mode_node = node.children
     stream = check_expr(env, stream_node)
     need_series(fname, "first", stream_node, stream)
-    mode = need_word(fname, "second", "a zscore mode", ZSCORE_MODES, mode_node)
+    mode = need_word(fname, "second", "a %s mode" % fname, ZSCORE_MODES, mode_node)
     if mode == "expanding":
         return stream
-    line = placed(node, "zscore(..., full_sample)") + " uses the whole sample"
+    line = placed(node, "%s(..., full_sample)" % fname) + " uses the whole sample"
     return (stream[0], stream[1], FUTURE, stream[3] + ((line, "use `expanding`"),))
 
 

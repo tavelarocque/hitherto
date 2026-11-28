@@ -302,7 +302,12 @@ def check_install(tmp):
                        capture_output=True, text=True)
     if p.returncode != 0:
         return ["pip could not install the package:\n%s%s" % (p.stdout, p.stderr)], None
-    installed = sorted(name for name in os.listdir(target) if not name.endswith(".dist-info"))
+    # pip compiles what it installs unless told not to, and the compiled
+    # runtime module goes into a `__pycache__` beside it. That folder is
+    # pip's and not the package's. The machine this was written on has
+    # pip set not to compile, so the first run anywhere else, which was
+    # the first run on GitHub, failed here on a correct install.
+    installed = sorted(name for name in os.listdir(target) if not name.endswith(".dist-info") and name != "__pycache__")
     if installed != ["bin", "hitherto", "hto_rt.py"]:
         return ["pip installed %r, and it should be the package, the runtime module and the command" % installed], None
     pipeline = os.path.join(ROOT, "examples", "pipeline.hto")

@@ -750,9 +750,9 @@ BUGS = [
         "a full-sample zscore forgets the earlier causes",
         "lib/check.ml",
         "            s_info.causes\n            @ [\n                {\n"
-        '                  line = cause_line f.loc "zscore(..., full_sample)"',
+        '                  line = cause_line f.loc (fname ^ "(..., full_sample)")',
         "            [\n                {\n"
-        '                  line = cause_line f.loc "zscore(..., full_sample)"',
+        '                  line = cause_line f.loc (fname ^ "(..., full_sample)")',
     ),
     (
         "lead is not recorded as a cause",
@@ -1162,8 +1162,8 @@ BUGS = [
     (
         "an expanding zscore uses the whole sample",
         "runtime/hto_rt.py",
-        '    if mode == "expanding":',
-        '    if mode == "expanding" and False:',
+        '    if mode == "expanding":\n        so_far = series.expanding(min_periods=1)\n        return',
+        '    if mode == "expanding" and False:\n        so_far = series.expanding(min_periods=1)\n        return',
     ),
     (
         "a constant series gets a z-score made of rounding noise",
@@ -1732,8 +1732,8 @@ BUGS = [
     (
         'across is missing from the list of functions in the hint',
         'lib/check.ml',
-        '             `fill`, `across`, `present`, `top` and `ever`"',
-        '             `fill`, `present`, `top` and `ever`"',
+        '             `minmax`, `fill`, `across`, `present`, `top` and `ever`"',
+        '             `minmax`, `fill`, `present`, `top` and `ever`"',
     ),
     (
         'a number on the left of a panel is put on its right',
@@ -2002,8 +2002,8 @@ BUGS = [
     (
         'a stream made by across is not taken to come from a panel',
         'lib/emit.ml',
-        '| ("shift" | "lead" | "rolling" | "zscore" | "bar" | "across"), s :: _ -> from_panel env s',
-        '| ("shift" | "lead" | "rolling" | "zscore" | "bar"), s :: _ -> from_panel env s',
+        '| ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "bar" | "across"), s :: _ -> from_panel env s',
+        '| ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "bar"), s :: _ -> from_panel env s',
     ),
     (
         'the end of the sample is read from the streams alone',
@@ -2070,6 +2070,103 @@ BUGS = [
         "lib/emit.ml",
         'Printf.sprintf "hto_rt.top(%s, %s)" (expr_at env 0 p) (number n)',
         'Printf.sprintf "hto_rt.top(%s, %s)" (expr_at env 0 p) n',
+    ),
+    # --- minmax ---
+    (
+        "minmax is checked under the name zscore",
+        "lib/check.ml",
+        '| "minmax" -> scaled "minmax" env e f args',
+        '| "minmax" -> scaled "zscore" env e f args',
+    ),
+    (
+        "zscore is checked under the name minmax",
+        "lib/check.ml",
+        '| "zscore" -> scaled "zscore" env e f args',
+        '| "zscore" -> scaled "minmax" env e f args',
+    ),
+    (
+        "the cause of a full-sample minmax names zscore",
+        "lib/check.ml",
+        'cause_line f.loc (fname ^ "(..., full_sample)")',
+        'cause_line f.loc ("zscore" ^ "(..., full_sample)")',
+    ),
+    (
+        "minmax is missing from the list of functions in the hint",
+        "lib/check.ml",
+        "`zscore`, \\\n             `minmax`, `fill`,",
+        "`zscore`, \\\n             `fill`,",
+    ),
+    (
+        "a minmax of a panel is generated as if it were of a stream",
+        "lib/emit.ml",
+        '| ("shift" | "lead" | "rolling" | "bar" | "zscore" | "minmax"), s :: _ -> kind_of env s',
+        '| ("shift" | "lead" | "rolling" | "bar" | "zscore"), s :: _ -> kind_of env s',
+    ),
+    (
+        "a minmax forgets where the bars under it end",
+        "lib/emit.ml",
+        '| ("rolling" | "zscore" | "minmax"), s :: _ -> bound_of env s',
+        '| ("rolling" | "zscore"), s :: _ -> bound_of env s',
+    ),
+    (
+        "a stream that reads a minmax of a panel is not taken to come from the panel",
+        "lib/emit.ml",
+        '| ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "bar" | "across"), s :: _ -> from_panel env s',
+        '| ("shift" | "lead" | "rolling" | "zscore" | "bar" | "across"), s :: _ -> from_panel env s',
+    ),
+    (
+        "every minmax is generated as a zscore",
+        "lib/emit.ml",
+        'Printf.sprintf "hto_rt.%s(%s, \\"%s\\")" f (s 0) (word mode))',
+        'Printf.sprintf "hto_rt.%s(%s, \\"%s\\")" (ignore f; "zscore") (s 0) (word mode))',
+    ),
+    (
+        "every zscore is generated as a minmax",
+        "lib/emit.ml",
+        'Printf.sprintf "hto_rt.%s(%s, \\"%s\\")" f (s 0) (word mode))',
+        'Printf.sprintf "hto_rt.%s(%s, \\"%s\\")" (ignore f; "minmax") (s 0) (word mode))',
+    ),
+    (
+        "an expanding minmax uses the whole sample",
+        "runtime/hto_rt.py",
+        '    if mode == "expanding":\n        so_far = series.expanding(min_periods=1)\n        low, high',
+        '    if mode == "expanding" and False:\n        so_far = series.expanding(min_periods=1)\n        low, high',
+    ),
+    (
+        "a full-sample minmax uses the rows so far",
+        "runtime/hto_rt.py",
+        '    if mode == "expanding":\n        so_far = series.expanding(min_periods=1)\n        low, high',
+        '    if True:\n        so_far = series.expanding(min_periods=1)\n        low, high',
+    ),
+    (
+        "an expanding minmax takes its smallest value from the whole sample",
+        "runtime/hto_rt.py",
+        "low, high = so_far.min(), so_far.max()",
+        "low, high = series.min(), so_far.max()",
+    ),
+    (
+        "an expanding minmax takes its largest value from the whole sample",
+        "runtime/hto_rt.py",
+        "low, high = so_far.min(), so_far.max()",
+        "low, high = so_far.min(), series.max()",
+    ),
+    (
+        "a minmax is not divided by its range",
+        "runtime/hto_rt.py",
+        "    return (series - low) / (high - low)",
+        "    return series - low",
+    ),
+    (
+        "a minmax measures down from the largest value",
+        "runtime/hto_rt.py",
+        "    return (series - low) / (high - low)",
+        "    return (high - series) / (high - low)",
+    ),
+    (
+        "a minmax with no range is zero and not missing",
+        "runtime/hto_rt.py",
+        "    return (series - low) / (high - low)",
+        "    return ((series - low) / (high - low)).where(high - low != 0, series * 0)",
     ),
 ]
 
@@ -2437,6 +2534,114 @@ BASELINE_FILES = {rel for _, rel, _, _ in BASELINE_BUGS}
 # Bugs in the Python code generator. Its output has to be the OCaml
 # generator's, character for character, so they are run against
 # scripts/diff_gen.py.
+# Bugs in the script that measures the leak of the published strategies.
+# They are run against that script alone, since no other check reads it.
+LEAK_BUGS = [
+    (
+        "the second route scales the honest level by the whole day",
+        "scripts/shipped_leak.py",
+        "            honest[k] = (base[k] - lowest) / (highest - lowest)",
+        "            honest[k] = (base[k] - known.min()) / (known.max() - known.min())",
+    ),
+    (
+        "the second route scales the leaking level by the rows so far",
+        "scripts/shipped_leak.py",
+        "            leaking[k] = (base[k] - known.min()) / (known.max() - known.min())",
+        "            leaking[k] = (base[k] - lowest) / (highest - lowest) if highest > lowest else np.nan",
+    ),
+    (
+        "the second route puts a row on the minute into the next bar",
+        "scripts/shipped_leak.py",
+        '    bar_of = -(-np.asarray(stamps, dtype="int64") // BAR)',
+        '    bar_of = np.asarray(stamps, dtype="int64") // BAR + 1',
+    ),
+    (
+        "the second route's baseline looks back 27 bars",
+        "scripts/shipped_leak.py",
+        "        highs, lows = high[k - WINDOW + 1 : k + 1], low[k - WINDOW + 1 : k + 1]",
+        "        highs, lows = high[max(k - WINDOW, 0) : k + 1], low[max(k - WINDOW, 0) : k + 1]",
+    ),
+    (
+        "the second route's baseline is the middle of the highs alone",
+        "scripts/shipped_leak.py",
+        "            base[k] = (highs.max() + lows.min()) / 2",
+        "            base[k] = (highs.max() + highs.min()) / 2",
+    ),
+    (
+        "the second route's outcome is the return the wrong way round",
+        "scripts/shipped_leak.py",
+        "    ahead[: count - AHEAD] = close[AHEAD:] / close[: count - AHEAD] - 1",
+        "    ahead[: count - AHEAD] = close[: count - AHEAD] / close[AHEAD:] - 1",
+    ),
+    (
+        "the program's baseline looks back 25 minutes",
+        "scripts/shipped_leak.py",
+        "rolling(high, 26min, trailing, max, 26) + rolling(low, 26min, trailing, min, 26)",
+        "rolling(high, 25min, trailing, max, 25) + rolling(low, 25min, trailing, min, 25)",
+    ),
+    (
+        "the program's outcome looks 29 minutes ahead",
+        "scripts/shipped_leak.py",
+        "label ahead    = lead(close, 30min) / close - 1",
+        "label ahead    = lead(close, 29min) / close - 1",
+    ),
+    (
+        "the program's honest level is a z-score",
+        "scripts/shipped_leak.py",
+        "feature honest = minmax(base, expanding)",
+        "feature honest = zscore(base, expanding)",
+    ),
+    (
+        "an entry is counted where the outcome is not known",
+        "scripts/shipped_leak.py",
+        "    return ahead[(level < threshold) & ~np.isnan(ahead)]",
+        "    return ahead[level < threshold]",
+    ),
+    (
+        "an entry is where the level is above the threshold",
+        "scripts/shipped_leak.py",
+        "    return ahead[(level < threshold) & ~np.isnan(ahead)]",
+        "    return ahead[(level > threshold) & ~np.isnan(ahead)]",
+    ),
+    (
+        "the honest test is of the days' means and not their totals",
+        "scripts/shipped_leak.py",
+        "    totals = np.array([returns.sum() for returns in found])",
+        "    totals = np.array([returns.mean() if len(returns) else 0.0 for returns in found])",
+    ),
+    (
+        "the invented price drifts upward",
+        "scripts/shipped_leak.py",
+        "np.random.RandomState(seed).normal(0.0, STEP, steps)",
+        "np.random.RandomState(seed).normal(0.0002, STEP, steps)",
+    ),
+    (
+        "the changed future is compared at every bar of the day",
+        "scripts/shipped_leak.py",
+        "        known = bars <= stamps[cut - 1]  # the bars that had ended by the last row left alone",
+        "        known = bars <= stamps[-1]",
+    ),
+    (
+        "the changed future counts a bar that the changed rows are in",
+        "scripts/shipped_leak.py",
+        "        known = bars <= stamps[cut - 1]  # the bars that had ended by the last row left alone",
+        "        known = bars <= stamps[cut - 1] + BAR - SECOND",
+    ),
+    (
+        "the changed day is the same day",
+        "scripts/shipped_leak.py",
+        "        changed[cut:] = walk(1000 + j, STEPS - cut, start=prices[cut - 1])",
+        "        changed[cut:] = prices[cut:]",
+    ),
+    (
+        "the leaking level as a feature is not tried",
+        "scripts/shipped_leak.py",
+        'PROGRAM.replace("label leaking  = minmax(base, full_sample)\\n", LEAK)',
+        'PROGRAM.replace("label leaking = minmax(base, full_sample)\\n", LEAK)',
+    ),
+]
+LEAK_FILES = {rel for _, rel, _, _ in LEAK_BUGS}
+
 GEN_BUGS = [
     (
         'the Python generator leaves a name that ends in an underscore as it is',
@@ -2525,8 +2730,8 @@ GEN_BUGS = [
     (
         'the Python generator forgets that a stream made by `across` comes from a panel',
         'hitherto/emit.py',
-        '    if f in ("shift", "lead", "rolling", "zscore", "bar", "across") and len(args) >= 1:\n        return from_panel(env, args[0])',
-        '    if f in ("shift", "lead", "rolling", "zscore", "bar") and len(args) >= 1:\n        return from_panel(env, args[0])',
+        '    if f in ("shift", "lead", "rolling", "zscore", "minmax", "bar", "across") and len(args) >= 1:\n        return from_panel(env, args[0])',
+        '    if f in ("shift", "lead", "rolling", "zscore", "minmax", "bar") and len(args) >= 1:\n        return from_panel(env, args[0])',
     ),
     (
         'the Python generator writes a reach moved earlier as moved later',
@@ -2744,6 +2949,37 @@ GEN_BUGS = [
         '        return compile_text(src, os.path.basename(path)), "", 0',
         '        return compile_text(src, path), "", 0',
     ),
+    # --- minmax ---
+    (
+        "the Python generator takes a minmax of a panel for one of a stream",
+        "hitherto/emit.py",
+        'if f in ("shift", "lead", "rolling", "bar", "zscore", "minmax") and len(args) >= 1:',
+        'if f in ("shift", "lead", "rolling", "bar", "zscore") and len(args) >= 1:',
+    ),
+    (
+        "the Python generator's minmax forgets where the bars under it end",
+        "hitherto/emit.py",
+        'if f in ("rolling", "zscore", "minmax") and len(args) >= 1:',
+        'if f in ("rolling", "zscore") and len(args) >= 1:',
+    ),
+    (
+        "the Python generator forgets that a stream reading a minmax of a panel comes from the panel",
+        "hitherto/emit.py",
+        'if f in ("shift", "lead", "rolling", "zscore", "minmax", "bar", "across") and len(args) >= 1:',
+        'if f in ("shift", "lead", "rolling", "zscore", "bar", "across") and len(args) >= 1:',
+    ),
+    (
+        "the Python generator writes every minmax as a zscore",
+        "hitherto/emit.py",
+        """lambda s: 'hto_rt.%s(%s, "%s")' % (f, s(0), word(args[1])))""",
+        """lambda s: 'hto_rt.%s(%s, "%s")' % ("zscore", s(0), word(args[1])))""",
+    ),
+    (
+        "the Python generator does not know minmax",
+        "hitherto/emit.py",
+        'if f in ("zscore", "minmax") and len(args) == 2:',
+        'if f in ("zscore",) and len(args) == 2:',
+    ),
 ]
 GEN_FILES = {rel for _, rel, _, _ in GEN_BUGS}
 
@@ -2882,6 +3118,31 @@ PY_BUGS = [
         'hitherto/checker.py',
         '    return a <= b\n',
         '    return a < b\n',
+    ),
+    # --- minmax ---
+    (
+        "the Python checker does not know minmax",
+        "hitherto/checker.py",
+        'if name in ("zscore", "minmax"):',
+        'if name in ("zscore",):',
+    ),
+    (
+        "the Python checker names zscore in what it says of minmax",
+        "hitherto/checker.py",
+        '    fname = node.text\n    if len(node.children) != 2:\n        raise CheckProblem(\n            node.start,\n            "`%s` takes 2 arguments (a stream and a %s mode)',
+        '    fname = "zscore"\n    if len(node.children) != 2:\n        raise CheckProblem(\n            node.start,\n            "`%s` takes 2 arguments (a stream and a %s mode)',
+    ),
+    (
+        "the Python checker leaves minmax out of the list of functions in the hint",
+        "hitherto/checker.py",
+        "`asof`, `zscore`, `minmax`, \"",
+        "`asof`, `zscore`, \"",
+    ),
+    (
+        "the Python checker lets a full-sample minmax keep its lag",
+        "hitherto/checker.py",
+        '    return (stream[0], stream[1], FUTURE, stream[3] + ((line, "use `expanding`"),))',
+        '    return (stream[0], stream[1], FUTURE if fname == "zscore" else stream[2], stream[3] + ((line, "use `expanding`"),))',
     ),
 ]
 
@@ -3070,6 +3331,7 @@ PANEL_CHECK = ("many real stocks", [sys.executable, "scripts/diff_panel.py", "--
 BASELINE_CHECK = ("a fairer baseline", [sys.executable, "scripts/fair_baseline.py"])
 GEN_CHECK = ("generator differential", [sys.executable, "scripts/diff_gen.py", "1000", "0"])
 PACKAGE_CHECK = ("the package", [sys.executable, "scripts/check_package.py"])
+LEAK_CHECK = ("a leak that shipped", [sys.executable, "scripts/shipped_leak.py"])
 
 # Whether this pandas leaves anything behind in the spread of a window of
 # identical values. Version 3.0.5 does and 2.3.3 does not. Where it does
@@ -3141,6 +3403,8 @@ def try_bug(work, bug):
             checks = [BASELINE_CHECK]
         elif rel in GEN_FILES:
             checks = [GEN_CHECK]
+        elif rel in LEAK_FILES:
+            checks = [LEAK_CHECK]
         elif rel in PACKAGE_FILES:
             checks = [PACKAGE_CHECK]
         elif rel == "scripts/demo.py":
@@ -3215,12 +3479,12 @@ def main():
         if code != 0:
             print("the unmodified copy does not build:\n" + out)
             return 2
-        for name, cmd in CHECKS + [DEMO_CHECK, PACKAGE_CHECK]:
+        for name, cmd in CHECKS + [DEMO_CHECK, PACKAGE_CHECK, LEAK_CHECK]:
             if run(cmd, works[0])[0] != 0:
                 print("the unmodified copy fails its own %s" % name)
                 return 2
 
-        bugs, skipped = list(BUGS) + DEMO_BUGS + GEN_BUGS + PY_BUGS + PACKAGE_BUGS, []
+        bugs, skipped = list(BUGS) + DEMO_BUGS + GEN_BUGS + PY_BUGS + PACKAGE_BUGS + LEAK_BUGS, []
         if run([sys.executable, "-c", RESIDUE_PROBE], works[0])[0] != 0:
             bugs = [bug for bug in bugs if bug[0] != RESIDUE_BUG]
             skipped.append("%s (this pandas already gives exactly zero there)" % RESIDUE_BUG)

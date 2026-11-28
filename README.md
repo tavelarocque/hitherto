@@ -105,13 +105,39 @@ So the comparison that was fixed in advance shows no advantage for hindsight. He
 
 This is one day and 200 stocks, about the size of a move and not its direction, and not a profit. The reason to refuse a whole-day list is that it cannot be computed live, and that holds whatever it scores. And the checker only sees a list that is built in the program. The 200 stocks themselves were chosen by a script from those that traded that day, which is the same kind of list, made where the checker cannot see it.
 
+## A leak that shipped
+
+The public collection of example strategies for the freqtrade trading bot keeps a folder, [`lookahead_bias`](https://github.com/freqtrade/freqtrade-strategies/tree/main/user_data/strategies/lookahead_bias), of four strategies that its maintainers mark as reading the future. All four make the same mistake. They put an indicator on a scale from 0 to 1 using its smallest and largest value over the whole table of prices, and trade on where it sits. One of them buys when a baseline of the price is below 0.0128 on that scale, which is to say within about one percent of the lowest it will be anywhere in the data.
+
+The compiler did not find that leak, since the maintainers had already marked it and Hitherto does not read Python. `examples/leak_minmax.hto` writes the feature in Hitherto, and the compiler refuses it:
+
+```
+leak_minmax.hto:20:17: error: feature reads the future
+  feature `level` has lag `future`, and a feature needs a lag of zero or less
+  cause : minmax(..., full_sample) at 20:17 uses the whole sample
+  hint  : use `expanding`
+```
+
+`python3 scripts/shipped_leak.py` measures what the pattern is worth where the truth is known: 200 invented days of a price that nothing can predict, one-minute bars, entering where the scaled baseline is below a threshold and holding 30 bars. An honest rule must average zero there.
+
+| Threshold | Scale taken over | Entries | Return per entry | Standard error |
+| --- | --- | --- | --- | --- |
+| 0.05 | Rows so far | 16,722 | -0.009% | 0.017% |
+| 0.05 | Whole sample, the leak | 3,545 | +0.359% | 0.018% |
+| 0.0128, the published value | Rows so far | 14,321 | -0.013% | 0.018% |
+| 0.0128, the published value | Whole sample, the leak | 1,266 | +0.391% | 0.023% |
+
+A 30-minute move of that price has a standard deviation of about 0.42%, so the leaking rule collects most of one typical move per trade from a price with nothing in it. These numbers are for the pattern on an invented price. They are not a backtest of the published strategy and say nothing about its results.
+
+The first run of this measurement failed its own check, and the reason was a second look-ahead, in the evaluation. The plan averaged each day's mean return, and by that average the honest rule made +0.15% per trade, almost seven standard errors from zero. A day's mean divides by the number of entries in the day, which is not known until the day is over, and a day that keeps falling has more of them. `docs/26-minmax-and-a-shipped-leak.md` has the plan as it was written, the failure, a two-entry example that shows the bias by hand, and the statistic that replaced it. No type in this language would have caught that one: it is not in a feature.
+
 ## Install
 
 ```
 pip install git+https://github.com/tavelarocque/hitherto
 ```
 
-That installs the compiler written in Python, the command `hitherto`, and the one small module the generated code imports. It needs Python 3.11 or later and pandas 2.3 or later, and no OCaml.
+That installs the compiler written in Python, the command `hitherto`, and the one small module the generated code imports. It needs Python 3.11 or later and pandas from 2.3 up to but not including 3.1, and no OCaml. pandas 3.1 is held back on purpose: on 3.1.1 one test of the generated code fails, and `docs/26-minmax-and-a-shipped-leak.md` says why.
 
 ```python
 import hitherto
@@ -159,6 +185,8 @@ Every stream carries an availability lag in its type: how long after a row's tim
 | `asof(a, b, forward)` | `future`, which no shift can repair |
 | `zscore(s, expanding)` | Unchanged |
 | `zscore(s, full_sample)` | `future` |
+| `minmax(s, expanding)` | Unchanged |
+| `minmax(s, full_sample)` | `future` |
 | `fill(s, x)`, x a number | Unchanged |
 | `fill(s, b)`, b a stream (same grid) | The larger of the two lags |
 | Any of the above on a `Panel` | The same rule, for each symbol |
@@ -202,6 +230,7 @@ Expressions are numbers, names, `+ - * /`, a leading minus, brackets, and calls 
 | `bar(s, d, AGG)` | One row per bar of width d, stamped at its end. A fourth argument `at_start` stamps the start |
 | `asof(a, b)` | At each row of a, the latest value of b at or before it. A third argument `forward` reads the next one |
 | `zscore(s, MODE)` | Each value less the mean, over the spread. MODE is `expanding` or `full_sample` |
+| `minmax(s, MODE)` | Each value on a scale from 0 at the smallest to 1 at the largest. MODE is `expanding` or `full_sample`. Missing where the smallest and largest are the same |
 | `fill(s, x)` | s with x wherever its value is missing. x is a number, or a second stream on the same grid, read at the same timestamp |
 | `across(p, u, MODE)` | At each bar, the values of panel p compared over the members of universe u that have a value there. `demean` is the value less the group's mean, `zscore` that over the group's spread, and `rank` runs from 0 for the smallest to 1 for the largest: each gives a panel with the rows of p, missing for a symbol outside the group. `mean`, `sum` and `count` give one number for the group, so a stream |
 | `present(p)` | The universe of symbols for which p has a value at each bar |
@@ -216,19 +245,19 @@ A duration is not a number. `5s * 2` is an error, and a negative shift is writte
 
 The compiler was built in twenty steps, and each step had to pass the same four kinds of check before the next began.
 
-**Expect tests.** 189 of them, recording the exact output for small programs, including every error message.
+**Expect tests.** 197 of them, recording the exact output for small programs, including every error message.
 
 **Independent references.** The lexer, the parser and the type checker each have a second implementation in Python, written separately. The two are compared on thousands of random programs, valid and invalid, down to the position and text of every error. The code generator has a second implementation in Python too. That one is a port and not an independent design, and it has to write the same Python as the OCaml one, character for character, on every program.
 
 **The promise itself.** The generated Python is compared with a reference interpreter that uses no pandas. Then every program is run twice, on two data sets that agree on everything available by a cut time and differ after it, and every output row the type checker says was known by then must be identical. To show that test can fail, outputs that are late by design are also treated as features, and their leak must show. For programs with many stocks, the second data set also changes which stocks there are after the cut: a stock may stop, carry on, come back or appear for the first time, and a whole panel may stop.
 
-**Planted bugs.** 492 deliberate bugs, each applied to a copy of the repository: in both compilers, the runtime, the package, the real-data scripts, the demo and the measurement of the whole-day list. Every one must be caught by at least one check. All 492 are.
+**Planted bugs.** 534 deliberate bugs, each applied to a copy of the repository: in both compilers, the runtime, the package, the real-data scripts, the demo and the two measurements. Every one must be caught by at least one check. All 534 are.
 
 It has also been run on real data: three symbol-days from NASDAQ TotalView-ITCH, from Apple down to the median stock by trading activity. On each, the compiled output was compared with a hand-written pandas version and with the reference interpreter on every row. Real data found things invented data had not, and `docs/12-one-real-day.md` and `docs/13-thin-stocks.md` describe them.
 
 The program for many stocks has been run on one real day of 200 NASDAQ stocks, chosen by a fixed rule to run from the least traded to the most. A hand-written version on one table agrees on all 31,363,813 output rows, the reference interpreter agrees on short stretches, and with the day changed after each of ten cut times, stocks stopping and vanishing among the changes, every row known by the cut stayed identical. `docs/20-real-stocks.md` has it, with a measurement of what a list of stocks made with hindsight knows.
 
-All of this was measured on one Linux machine with OCaml 4.14.1 and pandas 3.0.5. The tests of the generated code, on invented and real data, were repeated on pandas 2.3.3.
+All of this was measured on one Linux machine with OCaml 4.14.1 and pandas 3.0.5. The tests of the generated code, on invented and real data, were repeated on pandas 2.3.3, and the ones on invented data on 3.0.6. On pandas 3.1.1 they fail: a bar's sum there depends, in its last digit, on whether the series has a missing value anywhere, including later. The package does not install with 3.1 for that reason.
 
 The project was built with an AI coding assistant, which wrote most of the code, the tests and the walkthroughs. The checks above are the reason to believe it works.
 
@@ -289,6 +318,7 @@ python3 scripts/export_panel.py     # write demo/data/panels/: 200 stocks of one
 python3 scripts/diff_panel.py       # the many-stocks program on those 200, checked five ways
 python3 scripts/demo_universe.py    # what a list of stocks made with hindsight knows
 python3 scripts/fair_baseline.py    # the same against looser honest lists, with a second route
+python3 scripts/shipped_leak.py     # the leak of four published strategies, on invented days (no tape needed)
 ```
 
 ## Command line
@@ -326,6 +356,7 @@ Each `leak_*.hto` file is a small program with one look-ahead leak in it. The fi
 | `leak_bar.hto` | A bar's closing value stamped with the bar's opening time |
 | `leak_zscore.hto` | A z-score computed with the mean and spread of the whole sample |
 | `leak_universe.hto` | Stocks compared over the list of those that trade at some point in the sample |
+| `leak_minmax.hto` | A baseline of the price scaled by its smallest and largest value over the whole sample, as in four published strategies |
 
 ## Layout
 
@@ -344,7 +375,7 @@ lib/check.ml          the type checker
 lib/emit.ml           the code generator
 runtime/hto_rt.py     the small Python module the generated code imports
 test/                 expect tests
-examples/             four versions of the pipeline, two for many stocks and four leak programs
+examples/             four versions of the pipeline, two for many stocks and five leak programs
 docs/                 one prose walkthrough per build step
 hitherto/             the compiler a second time, in Python: lexer.py, parser.py,
                       checker.py and emit.py, with api.py and a command line around them
@@ -373,6 +404,7 @@ scripts/many_by_hand.py  the many-stocks program written by hand on one table
 scripts/diff_panel.py  the many-stocks program on real stocks, checked five ways
 scripts/demo_universe.py  what a list of stocks made with hindsight knows
 scripts/fair_baseline.py  the same at looser tests, with a second route and an interval
+scripts/shipped_leak.py  the leak of four published strategies, measured on invented days
 scripts/exercise_diff.py, docs/exercise-diff.md
                       an exercise: add a `diff` operator, with a script that checks the attempt
 WRITEUP.md            the project on one page
@@ -409,6 +441,7 @@ LICENSE               MIT
 | `23-a-second-generator.md` | The code generator written a second time in Python, the test that holds the two together, and what writing it found |
 | `24-a-package.md` | The Python compiler as a package: `pip install`, `hitherto.compile`, a command line that matches `htoc`, and an install test with no OCaml |
 | `25-ci-and-no-ocaml.md` | Checks that run on every push, a check that needs no OCaml, and scripts that work with either compiler |
+| `26-minmax-and-a-shipped-leak.md` | `minmax`, a leak from four published strategies, and a measurement whose own average looked ahead |
 
 ## Licence
 

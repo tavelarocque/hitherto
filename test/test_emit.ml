@@ -850,3 +850,60 @@ let%expect_test "the program for many stocks, compiled" =
             "labels": {"fwd_ret": fwd_ret},
         }
     |}]
+
+(* --- minmax --- *)
+
+let%expect_test "minmax goes through the runtime, for a stream and for a panel" =
+  body
+    ("input a : Stream[event, lag 0ms]\ninput b : Stream[event, lag 0ms]\ninput p : Panel[event, lag 0ms]\n"
+   ^ "label c = minmax(a, expanding)\nlabel d = minmax(a, full_sample)\n\
+      label e = minmax(a - b, expanding) * 2\nlabel f = shift(minmax(a, expanding), 1s)\n\
+      label g = minmax(p, expanding)\nlabel h = bar(minmax(p, full_sample), 1s, last)\n\
+      label i = -minmax(p + a, expanding)");
+  [%expect {|
+    def run(a, b, p):
+        end_ = hto_rt.end_of_sample(a, b, p)
+        a = hto_rt.as_stream("a", a, bar=None)
+        b = hto_rt.as_stream("b", b, bar=None)
+        p = hto_rt.as_panel("p", p, bar=None)
+        c = hto_rt.minmax(a, "expanding")
+        d = hto_rt.minmax(a, "full_sample")
+        e = hto_rt.minmax(a - b, "expanding") * 2
+        f = hto_rt.minmax(a, "expanding").shift(freq=pd.Timedelta("1s"))
+        g = hto_rt.each(p, lambda s_: hto_rt.minmax(s_, "expanding"))
+        h = hto_rt.bar_panel(hto_rt.each(p, lambda s_: hto_rt.minmax(s_, "full_sample")), pd.Timedelta("1s"), "last", until=end_)
+        i = hto_rt.each(hto_rt.each(hto_rt.pair(p, a, lambda a_, b_: a_ + b_), lambda s_: hto_rt.minmax(s_, "expanding")), lambda s_: -s_)
+        return {
+            "features": {},
+            "labels": {"c": c, "d": d, "e": e, "f": f, "g": g, "h": h, "i": i},
+        }
+    |}]
+
+let%expect_test "the leak of the published strategies does not compile" =
+  body (read_file "../examples/leak_minmax.hto");
+  [%expect {|
+    t.hto:20:17: error: feature reads the future
+      feature `level` has lag `future`, and a feature needs a lag of zero or less
+      cause : minmax(..., full_sample) at 20:17 uses the whole sample
+      hint  : use `expanding`
+    |}]
+
+let%expect_test "bars of a minmax of a stream made from a panel run to the panel's bound" =
+  body
+    "input p : Panel[event, lag 0ms]\ninput s : Stream[event, lag 0ms]\n\
+     label a = bar(minmax(across(bar(p, 5s, sum), present(bar(p, 5s, count)), mean), expanding), 10s, last)\n\
+     label b = bar(minmax(s, expanding), 10s, last)\n\
+     label c = bar(minmax(lead(across(bar(p, 5s, sum), present(bar(p, 5s, count)), mean), 5s), full_sample), 10s, last)";
+  [%expect {|
+    def run(p, s):
+        end_ = hto_rt.end_of_sample(p, s)
+        p = hto_rt.as_panel("p", p, bar=None)
+        s = hto_rt.as_stream("s", s, bar=None)
+        a = hto_rt.bar(hto_rt.minmax(hto_rt.across(hto_rt.bar_panel(p, pd.Timedelta("5s"), "sum", until=end_), hto_rt.present(hto_rt.bar_panel(p, pd.Timedelta("5s"), "count", until=end_)), "mean"), "expanding"), pd.Timedelta("10s"), "last", until=hto_rt.bar_end(end_, pd.Timedelta("5s")))
+        b = hto_rt.bar(hto_rt.minmax(s, "expanding"), pd.Timedelta("10s"), "last")
+        c = hto_rt.bar(hto_rt.minmax(hto_rt.across(hto_rt.bar_panel(p, pd.Timedelta("5s"), "sum", until=end_), hto_rt.present(hto_rt.bar_panel(p, pd.Timedelta("5s"), "count", until=end_)), "mean").shift(freq=-pd.Timedelta("5s")), "full_sample"), pd.Timedelta("10s"), "last", until=hto_rt.later(hto_rt.bar_end(end_, pd.Timedelta("5s")), -pd.Timedelta("5s")))
+        return {
+            "features": {},
+            "labels": {"a": a, "b": b, "c": c},
+        }
+    |}]

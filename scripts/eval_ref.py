@@ -26,6 +26,8 @@ Definitions, for a stream s:
     asof(a, b, forward)   at each row t of a, the value of the first row of b at or after t
     zscore(s, expanding)  at each row, (value - mean) / std over the rows up to and including it
     zscore(s, full_sample)   the same with the mean and std of every row
+    minmax(s, expanding)  at each row, (value - min) / (max - min) over the rows up to and including it
+    minmax(s, full_sample)   the same with the min and max of every row
     fill(s, x)            the rows of s, with x wherever the value is missing
     fill(s, b)            the rows of s; where the value is missing, the value b has at
                           that timestamp, and missing if b has no row there
@@ -311,6 +313,18 @@ def zscore(stream, mode):
     return out
 
 
+def minmax(stream, mode):
+    out = []
+    for i, (t, v) in enumerate(stream):
+        seen = stream if mode == "full_sample" else stream[: i + 1]
+        present = [x for _, x in seen if x == x]
+        if v != v or not present or min(present) == max(present):
+            out.append((t, NAN))
+        else:
+            out.append((t, (v - min(present)) / (max(present) - min(present))))
+    return out
+
+
 def fill(stream, other):
     if is_stream(other):
         there = dict(other)
@@ -478,6 +492,9 @@ def evaluate(env, durations, node, reaches=None, panels=frozenset()):
         if name == "zscore":
             value = evaluate(env, durations, args[0], reaches, panels)
             return each(value, lambda stream: zscore(stream, args[1].text))
+        if name == "minmax":
+            value = evaluate(env, durations, args[0], reaches, panels)
+            return each(value, lambda stream: minmax(stream, args[1].text))
         if name == "fill":
             return pair(
                 evaluate(env, durations, args[0], reaches, panels),

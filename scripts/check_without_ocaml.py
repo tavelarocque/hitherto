@@ -19,6 +19,9 @@ not come from it.
   3. The demo's numbers. scripts/check_demo.py reaches them by a second
      route written in plain pandas, on one invented hour. It is run here
      with the Python compiler doing the compiling.
+  4. The leak of the published strategies. scripts/shipped_leak.py
+     measures it on 200 invented days, again with a second route, and
+     is run here the same way.
 
 With --installed it also requires that the package and the runtime
 module were imported from where pip put them and not from this
@@ -169,8 +172,9 @@ def main():
           % (leaks, ran, rows, hitherto.__version__, os.path.dirname(os.path.abspath(hitherto.__file__))))
     sys.path.insert(0, HERE)
     import check_demo
+    import shipped_leak
 
-    return check_demo.main()
+    return check_demo.main() or shipped_leak.main()
 
 
 if __name__ == "__main__":

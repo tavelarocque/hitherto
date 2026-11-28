@@ -291,6 +291,7 @@ let%expect_test "every example gives the same tree after printing and parsing ag
       "leak_bar.hto";
       "leak_zscore.hto";
       "leak_universe.hto";
+      "leak_minmax.hto";
       "whole_day_universe.hto";
     ];
   [%expect {|
@@ -303,5 +304,6 @@ let%expect_test "every example gives the same tree after printing and parsing ag
     leak_bar.hto: 10 declarations, same after a round trip: true
     leak_zscore.hto: 9 declarations, same after a round trip: true
     leak_universe.hto: 5 declarations, same after a round trip: true
+    leak_minmax.hto: 4 declarations, same after a round trip: true
     whole_day_universe.hto: 14 declarations, same after a round trip: true
     |}]

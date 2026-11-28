@@ -443,6 +443,28 @@ def asof(a, b, direction="backward"):
     return b.reindex(a.index, method="ffill" if direction == "backward" else "bfill")
 
 
+def minmax(series, mode):
+    """Where each value sits between a smallest and a largest value: 0
+    at the smallest, 1 at the largest.
+
+    "expanding" uses the smallest and largest of the rows up to and
+    including each row. "full_sample" uses the smallest and largest of
+    every row, so each value depends on all the later ones.
+
+    Where the smallest and largest are the same the result is missing,
+    since there is no range to measure against. That includes the first
+    row of the expanding form. No line below says so: a value with no
+    range around it is the smallest itself, so the division is 0 / 0,
+    and pandas makes that a missing value.
+    """
+    if mode == "expanding":
+        so_far = series.expanding(min_periods=1)
+        low, high = so_far.min(), so_far.max()
+    else:
+        low, high = series.min(), series.max()
+    return (series - low) / (high - low)
+
+
 def zscore(series, mode):
     """Each value's distance from a mean, in standard deviations.
 

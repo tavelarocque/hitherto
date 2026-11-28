@@ -416,9 +416,13 @@ def stream_expr(rng, scope, depth, grid=ANY):
     if roll < 0.91:
         inner, g = stream_expr(rng, scope, depth - 1, grid)
         mode = word(rng, ["expanding", "expanding", "full_sample"], ["rolling", "full", "1"])
+        # zscore or minmax, which are typed alike. The choice is read
+        # off the argument and not drawn, so that adding minmax left
+        # every other draw of this generator where it was.
+        scale = "minmax" if len(inner) % 2 else "zscore"
         if rng.random() < 0.03:
-            return "zscore(%s)" % inner, g
-        return "zscore(%s, %s)" % (inner, mode), g
+            return "%s(%s)" % (scale, inner), g
+        return "%s(%s, %s)" % (scale, inner, mode), g
     if roll < 0.935:  # fill
         inner, g = stream_expr(rng, scope, depth - 1, grid)
         slip = rng.random()
@@ -438,7 +442,7 @@ def stream_expr(rng, scope, depth, grid=ANY):
 
     # Deliberate mistakes.
     other = name or "x"
-    return rng.choice([
+    mistake = rng.choice([
         "zscore(1, expanding)",
         "fill(1, 0)",
         "fill(5s, %s)" % other,
@@ -464,7 +468,12 @@ def stream_expr(rng, scope, depth, grid=ANY):
         "rolling(%s, 1s, trailing, sum, 2, 2)" % other,
         "fill(%s, %s, %s)" % (other, other, other),
         "bar(1s, 1s, sum)",
-    ]), UNSURE
+    ])
+    # The mistakes with zscore are made with minmax half the time, chosen
+    # without a draw, as above.
+    if len(other) % 2 == 0:
+        mistake = mistake.replace("zscore", "minmax")
+    return mistake, UNSURE
 
 
 def universe_decl(rng, scope, name):

@@ -1,0 +1,4 @@
+leak_minmax.hto:20:17: error: feature reads the future
+  feature `level` has lag `future`, and a feature needs a lag of zero or less
+  cause : minmax(..., full_sample) at 20:17 uses the whole sample
+  hint  : use `expanding`

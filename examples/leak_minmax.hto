@@ -1,0 +1,20 @@
+# The leak in four published trading strategies, written in Hitherto.
+#
+# The folder `lookahead_bias` in github.com/freqtrade/freqtrade-strategies
+# holds four strategies that the maintainers mark as reading the future.
+# All four do the same thing. They put an indicator on a scale from 0 to 1
+# using the smallest and the largest value in the whole table of prices,
+# and then trade on where it sits. One of them buys when a baseline of
+# the price is close to 0 on that scale. Close to 0 over the whole table
+# is close to the lowest the price will ever be, and nobody knows what
+# that is until the table ends.
+#
+# This is that feature. The baseline is the standard one: halfway between
+# the highest high and the lowest low of the last 26 bars.
+
+input high : Stream[bar 1min, lag 0ms]
+input low  : Stream[bar 1min, lag 0ms]
+
+let base = (rolling(high, 26min, trailing, max) + rolling(low, 26min, trailing, min)) / 2
+
+feature level = minmax(base, full_sample)

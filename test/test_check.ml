@@ -848,12 +848,12 @@ let%expect_test "an unknown function is reported at its name" =
   check (inputs ^ "let a = mystery(x)");
   [%expect {|
     t.hto:3:9: error: unknown function `mystery`
-      hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, `fill`, `across`, `present`, `top` and `ever`
+      hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, `minmax`, `fill`, `across`, `present`, `top` and `ever`
     |}];
   check (inputs ^ "let a = shift((mystery(x)), 1s)");
   [%expect {|
     t.hto:3:16: error: unknown function `mystery`
-      hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, `fill`, `across`, `present`, `top` and `ever`
+      hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, `minmax`, `fill`, `across`, `present`, `top` and `ever`
     |}]
 
 let%expect_test "each kind of step that raises a lag is named as a cause" =
@@ -2054,3 +2054,94 @@ let%expect_test "when two arguments are wrong, the first one written is the one 
   [%expect {| t.hto:9:13: error: the first argument of `top` must be a panel, but this is a stream |}];
   check (sections ^ "let a = top(nope, 0)");
   [%expect {| t.hto:9:13: error: unknown name `nope` |}]
+
+(* --- minmax --- *)
+
+let%expect_test "an expanding minmax keeps the lag and a full-sample one is future" =
+  check
+    (inputs
+   ^ "let a = minmax(x, expanding)\nlet b = minmax(late, expanding)\nlet c = minmax(x, full_sample)\n\
+      let d = minmax(late, full_sample)\nlet e = shift(c, 5min)\nfeature f = minmax(x, expanding)\n\
+      label g = minmax(x, full_sample)\nfeature h = minmax(zscore(x, expanding), expanding)");
+  [%expect {|
+    input x : Stream[event, lag 0s]
+    input late : Stream[bar 1s, lag 5ms]
+    let a : Stream[event, lag 0s]
+    let b : Stream[bar 1s, lag 5ms]
+    let c : Stream[event, lag future]
+    let d : Stream[bar 1s, lag future]
+    let e : Stream[event, lag future]
+    feature f : Stream[event, lag 0s]
+    label g : Stream[event, lag future]
+    feature h : Stream[event, lag 0s]
+    |}]
+
+let%expect_test "a full-sample minmax cannot be a feature, however it is wrapped" =
+  check (inputs ^ "feature f = minmax(x, full_sample)");
+  [%expect {|
+    t.hto:3:13: error: feature reads the future
+      feature `f` has lag `future`, and a feature needs a lag of zero or less
+      cause : minmax(..., full_sample) at 3:13 uses the whole sample
+      hint  : use `expanding`
+    |}];
+  check (inputs ^ "feature f = shift(minmax(x, full_sample), 5min) * 2");
+  [%expect {|
+    t.hto:3:13: error: feature reads the future
+      feature `f` has lag `future`, and a feature needs a lag of zero or less
+      cause : minmax(..., full_sample) at 3:19 uses the whole sample
+      hint  : use `expanding`
+    |}];
+  check (inputs ^ "feature f = rolling(minmax(x, full_sample), 1s, trailing, mean)");
+  [%expect {|
+    t.hto:3:13: error: feature reads the future
+      feature `f` has lag `future`, and a feature needs a lag of zero or less
+      cause : minmax(..., full_sample) at 3:21 uses the whole sample
+      hint  : use `expanding`
+    |}];
+  check (inputs ^ "feature f = minmax(lead(x, 5s), expanding)");
+  [%expect {|
+    t.hto:3:13: error: feature reads the future
+      feature `f` has lag +5s, and a feature needs a lag of zero or less
+      cause : lead(..., 5s) at 3:20 adds +5s
+      hint  : shift the result back by 5s, or make this a `label`
+    |}]
+
+let%expect_test "minmax checks its arguments" =
+  check (inputs ^ "let a = minmax(x)");
+  [%expect {| t.hto:3:9: error: `minmax` takes 2 arguments (a stream and a minmax mode), but got 1 |}];
+  check (inputs ^ "let a = minmax(x, expanding, 1)");
+  [%expect {| t.hto:3:9: error: `minmax` takes 2 arguments (a stream and a minmax mode), but got 3 |}];
+  check (inputs ^ "let a = minmax(1, expanding)");
+  [%expect {| t.hto:3:16: error: the first argument of `minmax` must be a stream or a panel, but this is a Num |}];
+  check (inputs ^ "let a = minmax(x, rolling)");
+  [%expect {| t.hto:3:19: error: `rolling` is not a minmax mode: use `expanding` or `full_sample` |}];
+  check (inputs ^ "let a = minmax(x, 30s)");
+  [%expect {| t.hto:3:19: error: the second argument of `minmax` must be a minmax mode: `expanding` or `full_sample` |}];
+  check (inputs ^ "let a = minmax(5s, expanding)");
+  [%expect {| t.hto:3:16: error: the first argument of `minmax` must be a stream or a panel, but this is a Duration |}]
+
+let%expect_test "minmax of a panel is a panel, and of a universe is refused" =
+  check
+    "input p : Panel[bar 1s, lag 0ms]\ninput u : Universe[bar 1s, lag 0ms]\n\
+     feature a = minmax(p, expanding)\nlabel b = minmax(p, full_sample)\n\
+     feature c = across(minmax(p, expanding), u, mean)";
+  [%expect {|
+    input p : Panel[bar 1s, lag 0s]
+    input u : Universe[bar 1s, lag 0s]
+    feature a : Panel[bar 1s, lag 0s]
+    label b : Panel[bar 1s, lag future]
+    feature c : Stream[bar 1s, lag 0s]
+    |}];
+  check "input u : Universe[bar 1s, lag 0ms]\nlet a = minmax(u, expanding)";
+  [%expect {| t.hto:2:16: error: the first argument of `minmax` must be a stream or a panel, but this is a universe |}];
+  check "input p : Panel[bar 1s, lag 0ms]\nfeature a = minmax(p, full_sample)";
+  [%expect {|
+    t.hto:2:13: error: feature reads the future
+      feature `a` has lag `future`, and a feature needs a lag of zero or less
+      cause : minmax(..., full_sample) at 2:13 uses the whole sample
+      hint  : use `expanding`
+    |}]
+
+let%expect_test "the leak of the published strategies is refused as its file says" =
+  against_expected "leak_minmax";
+  [%expect {| leak_minmax.hto is rejected exactly as leak_minmax.expected says |}]

@@ -218,6 +218,7 @@ let%expect_test "the example programs lex without error" =
       "leak_bar.hto";
       "leak_zscore.hto";
       "leak_universe.hto";
+      "leak_minmax.hto";
       "whole_day_universe.hto";
     ];
   [%expect {|
@@ -230,6 +231,7 @@ let%expect_test "the example programs lex without error" =
     leak_bar.hto: 123 tokens
     leak_zscore.hto: 106 tokens
     leak_universe.hto: 53 tokens
+    leak_minmax.hto: 60 tokens
     whole_day_universe.hto: 163 tokens
     |}]
 

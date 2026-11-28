@@ -172,7 +172,7 @@ let rec kind_of (env : env) (e : expr) : kind =
   | Binop (_, a, b) -> wider (kind_of env a) (kind_of env b)
   | Call (f, args) -> (
       match (f.v, args) with
-      | ("shift" | "lead" | "rolling" | "bar" | "zscore"), s :: _ -> kind_of env s
+      | ("shift" | "lead" | "rolling" | "bar" | "zscore" | "minmax"), s :: _ -> kind_of env s
       | ("asof" | "fill"), a :: b :: _ -> wider (kind_of env a) (kind_of env b)
       | "across", [ _; _; how ] -> if List.mem (word how) collapsing then KStream else KPanel
       | ("present" | "top" | "ever"), _ -> KUniverse
@@ -190,7 +190,7 @@ let rec bound_of (env : env) (e : expr) : bound =
       match (f.v, args) with
       | "shift", [ s; d ] -> moved (duration_value env.known d) (bound_of env s)
       | "lead", [ s; d ] -> moved (Int64.neg (duration_value env.known d)) (bound_of env s)
-      | ("rolling" | "zscore"), s :: _ -> bound_of env s
+      | ("rolling" | "zscore" | "minmax"), s :: _ -> bound_of env s
       | "bar", s :: d :: _ :: stamp ->
           let at_start = match stamp with [ st ] -> String.equal (word st) "at_start" | _ -> false in
           let width = duration_value env.known d in
@@ -215,7 +215,7 @@ let rec from_panel (env : env) (e : expr) : bool =
   | Binop (_, a, b) -> from_panel env a || from_panel env b
   | Call (f, args) -> (
       match (f.v, args) with
-      | ("shift" | "lead" | "rolling" | "zscore" | "bar" | "across"), s :: _ -> from_panel env s
+      | ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "bar" | "across"), s :: _ -> from_panel env s
       (* The result has the rows of the first series. *)
       | ("asof" | "fill"), a :: _ :: _ -> from_panel env a
       | _, _ -> false)
@@ -393,8 +393,8 @@ and call (env : env) (f : string located) (args : expr list) : string =
       in
       over2 ~reads:true env a b (fun a b ->
           Printf.sprintf "hto_rt.asof(%s, %s%s)" (a 0) (b 0) direction)
-  | "zscore", [ s; mode ] ->
-      over env s (fun s -> Printf.sprintf "hto_rt.zscore(%s, \"%s\")" (s 0) (word mode))
+  | (("zscore" | "minmax") as f), [ s; mode ] ->
+      over env s (fun s -> Printf.sprintf "hto_rt.%s(%s, \"%s\")" f (s 0) (word mode))
   (* A missing value is a NaN in pandas, and `fillna` replaces exactly
      those. Given a number it puts the number there. Given a second
      stream it puts that stream's value at the same timestamp there, and

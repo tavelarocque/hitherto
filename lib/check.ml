@@ -263,7 +263,8 @@ let rec expr (env : env) (e : expr) : info =
       | "rolling" -> rolling env e f args
       | "bar" -> bar env e f args
       | "asof" -> asof env e f args
-      | "zscore" -> zscore env e f args
+      | "zscore" -> scaled "zscore" env e f args
+      | "minmax" -> scaled "minmax" env e f args
       | "fill" -> fill env e args
       | "across" -> across env e args
       | "present" -> present env e args
@@ -273,7 +274,7 @@ let rec expr (env : env) (e : expr) : info =
           fail f.loc
             "unknown function `%s`\n\
             \  hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, \
-             `fill`, `across`, `present`, `top` and `ever`"
+             `minmax`, `fill`, `across`, `present`, `top` and `ever`"
             name)
 
 (* Arithmetic. A number is a constant, known at every time, so it never
@@ -503,14 +504,21 @@ and asof (env : env) (e : expr) (f : string located) (args : expr list) : info =
 
    zscore(s, full_sample): the mean and spread come from every row of
    the sample, including all the later ones. No finite lag is true, so
-   the result is `future`. *)
-and zscore (env : env) (e : expr) (f : string located) (args : expr list) : info =
-  let fname = "zscore" in
+   the result is `future`.
+
+   minmax(s, expanding) and minmax(s, full_sample) are the same with the
+   smallest and largest value in place of the mean and spread: where
+   each value sits between them, from 0 to 1. The smallest and largest
+   so far are read from rows up to t. The smallest and largest of the
+   whole sample are not known until the sample ends. *)
+and scaled (fname : string) (env : env) (e : expr) (f : string located) (args : expr list) : info =
   match args with
   | [ s; mode ] ->
       let s_info = expr env s in
       let shape, grid, lag = series_arg ~fname ~position:"first" s s_info in
-      let mode = word_arg ~fname ~position:"second" ~what:"a zscore mode" zscore_modes mode in
+      let mode =
+        word_arg ~fname ~position:"second" ~what:(Printf.sprintf "a %s mode" fname) zscore_modes mode
+      in
       if String.equal mode "full_sample" then
         {
           ty = shaped shape grid Types.Future;
@@ -519,14 +527,14 @@ and zscore (env : env) (e : expr) (f : string located) (args : expr list) : info
             s_info.causes
             @ [
                 {
-                  line = cause_line f.loc "zscore(..., full_sample)" "uses the whole sample";
+                  line = cause_line f.loc (fname ^ "(..., full_sample)") "uses the whole sample";
                   hint = "use `expanding`";
                 };
               ];
         }
       else { ty = shaped shape grid lag; known = None; causes = s_info.causes }
   | _ ->
-      fail e.loc "`zscore` takes 2 arguments (a stream and a zscore mode), but got %d"
+      fail e.loc "`%s` takes 2 arguments (a stream and a %s mode), but got %d" fname fname
         (List.length args)
 
 (* fill(s, x): the stream s with every missing value replaced by the

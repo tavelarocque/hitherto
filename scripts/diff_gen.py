@@ -52,7 +52,7 @@ FORMS = [
     ".sum()", ".mean()", ".min()", ".max()", ".count()", "hto_rt.first_valid", "hto_rt.last_valid",
     "hto_rt.bar(", "hto_rt.bar_panel(", 'stamp="at_start"', ", until=",
     "hto_rt.end_of_sample(", "hto_rt.later(", ", -pd.Timedelta(", "hto_rt.bar_end(", "hto_rt.latest(",
-    "hto_rt.asof(", 'direction="forward"', 'hto_rt.zscore(', '"full_sample")', ".fillna(",
+    "hto_rt.asof(", 'direction="forward"', 'hto_rt.zscore(', "hto_rt.minmax(", '"full_sample")', ".fillna(",
     "hto_rt.each(", "hto_rt.pair(", "hto_rt.beside(", "lambda s_: -s_",
     "hto_rt.across(", "hto_rt.present(", "hto_rt.top(", "hto_rt.ever(",
 ]  # fmt: skip

@@ -12,10 +12,14 @@ Every tracked expression has a row-availability lag:
 
 Each positive or `FUTURE` lag carries the causes (exact `line:col`,
 operation, and hint) that raised it, matching Hitherto's error format.
+Same-file helper functions and methods are evaluated at their call sites
+with caller arguments (bounded recursion), so lags propagate across
+helpers and in-place DataFrame column mutations.
 """
 
 import ast
 import dataclasses
+import os
 
 FUTURE = "future"
 
@@ -41,6 +45,14 @@ CAUSAL_WINDOW_METHODS = frozenset({"rolling", "expanding", "ewm"})
 
 # Methods that copy future observations backward into earlier gaps.
 BACKFILL_METHODS = frozenset({"bfill", "backfill"})
+
+# Directories skipped during recursive directory linting.
+SKIP_DIRS = frozenset({
+    ".git", "__pycache__", ".venv", "venv", "node_modules", "_build",
+    ".mypy_cache", ".pytest_cache", "dist", "build", ".tox", ".eggs",
+})
+
+MAX_CALL_DEPTH = 4
 
 
 @dataclasses.dataclass(frozen=True)
@@ -119,7 +131,6 @@ def _combine(vals):
 def _raise_lag(base, delta, cause, kind="series"):
     """Raise `base`'s lag by `delta` (an int > 0 or FUTURE) and record `cause`."""
     if base.lag == FUTURE:
-        # Already unbounded: keep existing future causes plus another future cause.
         if delta == FUTURE:
             return LagVal(FUTURE, _dedup_causes(base.causes + (cause,)), kind)
         return LagVal(FUTURE, base.causes, kind)
@@ -219,13 +230,34 @@ class Finding:
         return "\n".join(lines)
 
 
+def _param_names(fn_node, is_method=False):
+    names = [a.arg for a in fn_node.args.posonlyargs + fn_node.args.args]
+    if is_method and names and names[0] in ("self", "cls"):
+        names = names[1:]
+    return names
+
+
 class _Linter:
     def __init__(self, path):
         self.path = path
         self.findings = []
+        self.functions = {}  # name -> FunctionDef (top-level)
+        self.methods = {}  # (class_name, name) -> FunctionDef
+        self._current_class = None
+        self._call_stack = []
 
-    def _record(self, node, target, val):
-        if val.is_leaky:
+    def _collect_defs(self, stmts, cls_name=None):
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if cls_name is None:
+                    self.functions[stmt.name] = stmt
+                else:
+                    self.methods[(cls_name, stmt.name)] = stmt
+            elif isinstance(stmt, ast.ClassDef):
+                self._collect_defs(stmt.body, cls_name=stmt.name)
+
+    def _record(self, node, target, val, emit=True):
+        if emit and val.is_leaky:
             self.findings.append(
                 Finding(
                     path=self.path,
@@ -238,67 +270,123 @@ class _Linter:
             )
 
     def lint_module(self, tree):
-        self._lint_block(tree.body, env={}, top_level=True)
+        self._collect_defs(tree.body)
+        self._lint_block(tree.body, env={}, top_level=True, emit=True, returns=None)
         return self.findings
 
-    def _lint_block(self, stmts, env, top_level=False):
+    def _lint_block(self, stmts, env, top_level=False, emit=True, returns=None):
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if not emit:
+                    continue
                 fn_env = dict(env)
                 for arg in stmt.args.args + stmt.args.posonlyargs + stmt.args.kwonlyargs:
                     fn_env[arg.arg] = CLEAN
-                self._lint_block(stmt.body, fn_env, top_level=False)
+                self._lint_block(stmt.body, fn_env, top_level=False, emit=True, returns=None)
             elif isinstance(stmt, ast.ClassDef):
-                self._lint_block(stmt.body, dict(env), top_level=False)
+                if not emit:
+                    continue
+                prev_cls = self._current_class
+                self._current_class = stmt.name
+                self._lint_block(stmt.body, dict(env), top_level=False, emit=True, returns=None)
+                self._current_class = prev_cls
             elif isinstance(stmt, ast.Assign):
                 val = self._eval(stmt.value, env)
                 for target in stmt.targets:
-                    self._bind_target(stmt, target, val, env, top_level)
+                    self._bind_target(stmt, target, val, env, top_level, emit)
             elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
                 val = self._eval(stmt.value, env)
-                self._bind_target(stmt, stmt.target, val, env, top_level)
+                self._bind_target(stmt, stmt.target, val, env, top_level, emit)
             elif isinstance(stmt, ast.AugAssign):
                 lhs = self._eval(stmt.target, env)
                 rhs = self._eval(stmt.value, env)
                 val = _max_lag(lhs, rhs)
-                self._bind_target(stmt, stmt.target, val, env, top_level)
+                self._bind_target(stmt, stmt.target, val, env, top_level, emit)
             elif isinstance(stmt, ast.Return) and stmt.value is not None:
                 val = self._eval(stmt.value, env)
-                self._record(stmt, "return value", val)
+                if returns is not None:
+                    returns.append(val)
+                self._record(stmt, "return value", val, emit=emit)
+            elif isinstance(stmt, ast.Expr):
+                # Evaluate expression statements (e.g. in-place helper calls like `add_cols(df)`).
+                self._eval(stmt.value, env)
             elif isinstance(stmt, ast.If):
                 env_then = dict(env)
                 env_else = dict(env)
-                self._lint_block(stmt.body, env_then, top_level=top_level)
-                self._lint_block(stmt.orelse, env_else, top_level=top_level)
+                self._lint_block(stmt.body, env_then, top_level=top_level, emit=emit, returns=returns)
+                self._lint_block(stmt.orelse, env_else, top_level=top_level, emit=emit, returns=returns)
                 for k in set(env_then) | set(env_else):
                     a = env_then.get(k, env.get(k, CLEAN))
                     b = env_else.get(k, env.get(k, CLEAN))
                     env[k] = _max_lag(a, b) if a.kind == b.kind else (a if a.is_leaky else b)
             elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
-                self._lint_block(stmt.body, env, top_level=top_level)
+                self._lint_block(stmt.body, env, top_level=top_level, emit=emit, returns=returns)
                 if hasattr(stmt, "orelse") and stmt.orelse:
-                    self._lint_block(stmt.orelse, env, top_level=top_level)
+                    self._lint_block(stmt.orelse, env, top_level=top_level, emit=emit, returns=returns)
             elif isinstance(stmt, ast.Try):
-                self._lint_block(stmt.body, env, top_level=top_level)
+                self._lint_block(stmt.body, env, top_level=top_level, emit=emit, returns=returns)
                 for handler in stmt.handlers:
-                    self._lint_block(handler.body, dict(env), top_level=top_level)
-                self._lint_block(stmt.orelse, env, top_level=top_level)
-                self._lint_block(stmt.finalbody, env, top_level=top_level)
+                    self._lint_block(handler.body, dict(env), top_level=top_level, emit=emit, returns=returns)
+                self._lint_block(stmt.orelse, env, top_level=top_level, emit=emit, returns=returns)
+                self._lint_block(stmt.finalbody, env, top_level=top_level, emit=emit, returns=returns)
 
-    def _bind_target(self, stmt, target, val, env, top_level):
+    def _bind_target(self, stmt, target, val, env, top_level, emit):
         col_key = _col_key(target)
         if col_key is not None:
             env[col_key] = val
-            self._record(stmt, "%s[%r]" % col_key, val)
+            self._record(stmt, "%s[%r]" % col_key, val, emit=emit)
             return
         if isinstance(target, ast.Name):
             env[target.id] = val
             if top_level and val.is_leaky:
-                self._record(stmt, "variable `%s`" % target.id, val)
+                self._record(stmt, "variable `%s`" % target.id, val, emit=emit)
             return
         if isinstance(target, (ast.Tuple, ast.List)):
             for elt in target.elts:
-                self._bind_target(stmt, elt, val, env, top_level)
+                self._bind_target(stmt, elt, val, env, top_level, emit)
+
+    def _eval_helper(self, fn_key, fn_node, is_method, call, arg_vals, kw_vals, env):
+        """Evaluate a same-file helper function with the caller's actual
+        arguments, propagating both its return lag and any in-place
+        DataFrame column updates back to the caller."""
+        if fn_key in self._call_stack or len(self._call_stack) >= MAX_CALL_DEPTH:
+            return _combine(arg_vals + kw_vals)
+        params = _param_names(fn_node, is_method=is_method)
+        sub_env = {}
+        param_to_caller_var = {}
+        for idx, pname in enumerate(params):
+            if idx < len(arg_vals):
+                sub_env[pname] = arg_vals[idx]
+                if isinstance(call.args[idx], ast.Name):
+                    caller_var = call.args[idx].id
+                    param_to_caller_var[pname] = caller_var
+                    for k, v in env.items():
+                        if isinstance(k, tuple) and k[0] == caller_var:
+                            sub_env[(pname, k[1])] = v
+            else:
+                sub_env[pname] = CLEAN
+        for kw, kval in zip(call.keywords, kw_vals):
+            if kw.arg is not None:
+                sub_env[kw.arg] = kval
+                if isinstance(kw.value, ast.Name):
+                    caller_var = kw.value.id
+                    param_to_caller_var[kw.arg] = caller_var
+                    for k, v in env.items():
+                        if isinstance(k, tuple) and k[0] == caller_var:
+                            sub_env[(kw.arg, k[1])] = v
+        returns = []
+        self._call_stack.append(fn_key)
+        try:
+            self._lint_block(fn_node.body, sub_env, top_level=False, emit=False, returns=returns)
+        finally:
+            self._call_stack.pop()
+        # Propagate any DataFrame columns assigned inside the helper back to caller_var.
+        for k, v in sub_env.items():
+            if isinstance(k, tuple) and k[0] in param_to_caller_var:
+                env[(param_to_caller_var[k[0]], k[1])] = v
+        if not returns:
+            return CLEAN
+        return _combine(returns)
 
     def _eval(self, node, env):
         if isinstance(node, ast.Constant):
@@ -355,6 +443,16 @@ class _Linter:
         if isinstance(func, ast.Attribute):
             method = func.attr
             recv = self._eval(func.value, env)
+
+            # Same-class helper method: self.helper(...) or cls.helper(...)
+            if (
+                self._current_class is not None
+                and isinstance(func.value, ast.Name)
+                and func.value.id in ("self", "cls")
+                and (self._current_class, method) in self.methods
+            ):
+                m_key = (self._current_class, method)
+                return self._eval_helper(m_key, self.methods[m_key], True, call, arg_vals, kw_vals, env)
 
             # pd.merge_asof(..., direction="forward" | "nearest")
             if method == "merge_asof":
@@ -457,7 +555,7 @@ class _Linter:
                     return _raise_lag(recv, 1, cause, kind="window")
                 return LagVal(recv.lag, recv.causes, "window")
 
-            # s.groupby(...) -> treat as window so groupwise reductions aren't misflagged unless cross-time
+            # s.groupby(...)
             if method == "groupby":
                 return LagVal(recv.lag, recv.causes, "window")
 
@@ -480,7 +578,7 @@ class _Linter:
                         call.lineno,
                         call.col_offset + 1,
                         'fillna(method="%s")' % m_str,
-                        'use .ffill() or fillna(0) instead of backward fill',
+                        "use .ffill() or fillna(0) instead of backward fill",
                     )
                     return _raise_lag(recv, FUTURE, cause)
                 return _combine([recv] + arg_vals + kw_vals)
@@ -510,15 +608,18 @@ class _Linter:
                 )
                 return _raise_lag(recv, FUTURE, cause)
 
-            # Any other method on a window (e.g. .apply, .agg, .count, .first, .last) returns a Series
+            # Any other method on a window returns a Series
             if recv.kind == "window":
-                return LagVal(_combine([recv] + arg_vals + kw_vals).lag, _combine([recv] + arg_vals + kw_vals).causes, "series")
+                combined = _combine([recv] + arg_vals + kw_vals)
+                return LagVal(combined.lag, combined.causes, "series")
 
             # General method call: propagate any lag from receiver or arguments
             return _combine([recv] + arg_vals + kw_vals)
 
-        # Bare function call: e.g. merge_asof(...) or helper(x)
+        # Bare function call: same-file helper, merge_asof, or general function
         if isinstance(func, ast.Name):
+            if func.id in self.functions:
+                return self._eval_helper(func.id, self.functions[func.id], False, call, arg_vals, kw_vals, env)
             if func.id == "merge_asof":
                 base = _combine(arg_vals + kw_vals)
                 direction = _kw(call, "direction")
@@ -533,7 +634,6 @@ class _Linter:
                     return _raise_lag(base, FUTURE, cause)
                 return base
             if func.id in ("min", "max", "sum", "len", "abs", "round", "int", "float", "str", "bool"):
-                # Built-in scalar functions: propagate lag only if an argument is leaky
                 combined = _combine(arg_vals + kw_vals)
                 return combined if combined.is_leaky else SCALAR
             return _combine(arg_vals + kw_vals)
@@ -551,18 +651,59 @@ def lint(source, path="<python>"):
 
 
 def lint_file(path):
-    """Analyze a Python file for pandas look-ahead leaks."""
+    """Analyze a single Python file for pandas look-ahead leaks."""
     with open(path, encoding="utf-8") as f:
         return lint(f.read(), path=str(path))
 
 
+def _iter_python_files(root):
+    if os.path.isfile(root):
+        yield str(root)
+        return
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+        for fname in sorted(filenames):
+            if fname.endswith(".py"):
+                yield os.path.join(dirpath, fname)
+
+
+def lint_path(path):
+    """Analyze a Python file or recursively analyze all `.py` files under a
+    directory, skipping `.git`, `__pycache__`, `.venv`, `_build`, and other
+    hidden/build directories. Returns a list of `Finding` objects."""
+    findings = []
+    for fpath in _iter_python_files(str(path)):
+        findings.extend(lint_file(fpath))
+    return findings
+
+
 def run(path):
     """CLI entry point matching lexer/parser/checker/emit: returns
-    (stdout_text, stderr_text, exit_code)."""
+    (stdout_text, stderr_text, exit_code). Accepts a `.py` file or a
+    directory."""
+    path_str = str(path)
+    if os.path.isdir(path_str):
+        files = list(_iter_python_files(path_str))
+        findings = []
+        errors = []
+        for fpath in files:
+            try:
+                findings.extend(lint_file(fpath))
+            except SyntaxError as err:
+                errors.append(
+                    "%s:%d:%d: error: Python syntax error: %s"
+                    % (fpath, err.lineno or 1, err.offset or 1, err.msg)
+                )
+        if not findings and not errors:
+            return "%s: scanned %d Python file%s, no look-ahead leaks found\n" % (
+                path_str, len(files), "" if len(files) == 1 else "s"
+            ), "", 0
+        lines = errors + [f.format() for f in findings]
+        return "", "\n".join(lines) + "\n", 1
     try:
-        findings = lint_file(path)
+        findings = lint_file(path_str)
     except SyntaxError as err:
-        return "", "%s:%d:%d: error: Python syntax error: %s\n" % (path, err.lineno or 1, err.offset or 1, err.msg), 1
+        return "", "%s:%d:%d: error: Python syntax error: %s\n" % (path_str, err.lineno or 1, err.offset or 1, err.msg), 1
     if not findings:
-        return "%s: no look-ahead leaks found\n" % path, "", 0
+        return "%s: no look-ahead leaks found\n" % path_str, "", 0
     return "", "\n".join(f.format() for f in findings) + "\n", 1

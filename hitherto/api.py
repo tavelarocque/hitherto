@@ -14,6 +14,7 @@ from . import parser as _parser
 Finding = _lint.Finding
 lint = _lint.lint
 lint_file = _lint.lint_file
+lint_path = _lint.lint_path
 
 
 class CompileError(Exception):

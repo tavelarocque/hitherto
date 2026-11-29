@@ -172,6 +172,34 @@ MUST_CATCH = [
         1,
         ("shift(-1)",),
     ),
+    (
+        "interprocedural leaky helper",
+        'def normalize(s):\n    return (s - s.min()) / (s.max() - s.min())\n'
+        'def populate(df):\n    df["scaled"] = normalize(df["rsi"])\n',
+        "future",
+        ("whole-series .min()", "whole-series .max()"),
+    ),
+    (
+        "interprocedural method helper",
+        'class Strat:\n    def _scale(self, s):\n        return (s - s.mean()) / s.std()\n'
+        '    def run(self, df):\n        df["z"] = self._scale(df["close"])\n',
+        "future",
+        ("whole-series .mean()", "whole-series .std()"),
+    ),
+    (
+        "interprocedural pass-through helper propagates caller lag",
+        'def double(x):\n    return x * 2\n'
+        'def f(df):\n    a = df["close"].shift(-2)\n    df["out"] = double(a)\n',
+        2,
+        ("shift(-2)",),
+    ),
+    (
+        "interprocedural in-place DataFrame helper",
+        'def add_bad(frame):\n    frame["a"] = frame["close"].shift(-2)\n'
+        'def f(df):\n    add_bad(df)\n    df["b"] = df["a"].shift(1)\n',
+        1,
+        ("shift(-2)",),
+    ),
 ]
 
 MUST_ALLOW = [
@@ -223,6 +251,21 @@ MUST_ALLOW = [
     (
         "saved rolling window variable",
         'def f(df):\n    w = df["close"].rolling(14)\n    df["x"] = (df["close"] - w.min()) / (w.max() - w.min())\n',
+    ),
+    (
+        "interprocedural repair helper",
+        'def delay(x):\n    return x.shift(2)\n'
+        'def f(df):\n    a = df["close"].shift(-2)\n    df["ok"] = delay(a)\n',
+    ),
+    (
+        "interprocedural method repair helper",
+        'class Strat:\n    def _delay(self, x):\n        return x.shift(2)\n'
+        '    def run(self, df):\n        a = df["close"].shift(-2)\n        df["ok"] = self._delay(a)\n',
+    ),
+    (
+        "recursive helper terminates cleanly",
+        'def rec(x):\n    return rec(x)\n'
+        'def f(df):\n    df["ok"] = rec(df["close"])\n',
     ),
 ]
 
@@ -336,6 +379,30 @@ def run_cli_check():
                                 cwd=ROOT, capture_output=True, text=True)
         if p_miss.returncode != 2:
             return "CLI missing file failed: rc=%d" % p_miss.returncode
+
+        # Directory scanning: clean dir (with ignored .venv leak) -> exit 0; nested leak -> exit 1
+        clean_dir = os.path.join(tmp, "repo_clean")
+        os.makedirs(os.path.join(clean_dir, "pkg"), exist_ok=True)
+        os.makedirs(os.path.join(clean_dir, ".venv"), exist_ok=True)
+        with open(os.path.join(clean_dir, "pkg", "ok.py"), "w", encoding="utf-8") as f:
+            f.write(FINTA_STOCHRSI_FIXED)
+        with open(os.path.join(clean_dir, ".venv", "ignored.py"), "w", encoding="utf-8") as f:
+            f.write(FINTA_STOCHRSI_LEAK)
+        p_dir_ok = subprocess.run([sys.executable, "-m", "hitherto", "--lint", clean_dir],
+                                  cwd=ROOT, capture_output=True, text=True)
+        if p_dir_ok.returncode != 0 or "scanned 1 Python file, no look-ahead leaks found" not in p_dir_ok.stdout:
+            return "CLI clean dir failed: rc=%d out=%r err=%r" % (p_dir_ok.returncode, p_dir_ok.stdout, p_dir_ok.stderr)
+        if hitherto.lint_path(clean_dir):
+            return "lint_path returned findings on clean_dir"
+
+        with open(os.path.join(clean_dir, "pkg", "bad.py"), "w", encoding="utf-8") as f:
+            f.write(FINTA_STOCHRSI_LEAK)
+        p_dir_bad = subprocess.run([sys.executable, "-m", "hitherto", "--lint", clean_dir],
+                                   cwd=ROOT, capture_output=True, text=True)
+        if p_dir_bad.returncode != 1 or "whole-series .min()" not in p_dir_bad.stderr:
+            return "CLI leaky dir failed: rc=%d out=%r err=%r" % (p_dir_bad.returncode, p_dir_bad.stdout, p_dir_bad.stderr)
+        if not hitherto.lint_path(clean_dir):
+            return "lint_path missed nested leak in clean_dir"
     return None
 
 
@@ -359,6 +426,10 @@ PLANTED_BUGS = [
     ("fit_transform not flagged", "if method == \"fit_transform\":", "if False:"),
     ("numpy whole-series reductions not flagged", "and method in NUMPY_WHOLE_FUNCS", "and False"),
     ("DataFrame column propagation broken", "if col_key is not None and col_key in env:", "if False:"),
+    ("bare helper interprocedural lookup disabled", "if func.id in self.functions:", "if False:"),
+    ("class method interprocedural lookup disabled", "and (self._current_class, method) in self.methods", "and False"),
+    ("in-place DataFrame helper column propagation disabled", "if isinstance(k, tuple) and k[0] in param_to_caller_var:", "if False:"),
+    ("interprocedural repair helper return ignored", "if not returns:\n            return CLEAN", "if True:\n            return CLEAN"),
 ]
 
 

@@ -34,6 +34,12 @@ def main(arguments=None):
     out_path = None
     if len(arguments) == 2 and arguments[0] in modes:
         action, path = modes[arguments[0]], arguments[1]
+    elif len(arguments) == 3 and arguments[0] == "--lint" and "--ignore-labels" in arguments[1:]:
+        rest = [a for a in arguments[1:] if a != "--ignore-labels"]
+        if len(rest) != 1:
+            sys.stderr.write(USAGE)
+            return 2
+        action, path = (lambda p: linter.run(p, ignore_labels=True)), rest[0]
     elif len(arguments) == 1:
         action, path = emit.run, arguments[0]
     elif len(arguments) == 3 and arguments[1] == "-o":

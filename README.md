@@ -179,14 +179,15 @@ There are two compilers here and they are held to each other. `htoc` is written 
 
 ## Linting Python and pandas
 
-The Python package also includes a static look-ahead linter for existing Python and pandas code, built on the standard-library `ast` module with no extra dependencies. It applies the same row-availability lag model to pandas idioms (`shift(-k)`, `diff(-k)`, `pct_change(-k)`, `rolling(..., center=True)`, whole-series reductions such as `.min()`, `.max()`, `.mean()`, `.std()`, and `np.mean()`, `.bfill()`, `resample(..., label="left")`, `merge_asof(..., direction="forward" | "nearest")`, and `.fit_transform(...)`), while exempting causal windows (`rolling`, `expanding`, `ewm`) and cross-sectional `axis=1` operations. It tracks lags across local variables, DataFrame columns, and same-file helper functions and methods, and accepts a single file or a directory:
+The Python package also includes a static look-ahead linter for existing Python and pandas code, built on the standard-library `ast` module with no extra dependencies. It applies the same row-availability lag model to pandas idioms (`shift(-k)`, `diff(-k)`, `pct_change(-k)`, `rolling(..., center=True)`, whole-series reductions such as `.min()`, `.max()`, `.mean()`, `.std()`, and `np.mean()`, `.bfill()`, `resample(..., label="left")`, `merge_asof(..., direction="forward" | "nearest")`, and `.fit_transform(...)`), while exempting causal windows (`rolling`, `expanding`, `ewm`), scalar summary metrics, and cross-sectional `axis=1` operations. It tracks lags across local variables, DataFrame columns, and same-file helper functions and methods, and accepts a single file or a directory:
 
 ```
 hitherto --lint path/to/strategy.py
 hitherto --lint path/to/repo/
+hitherto --lint --ignore-labels path/to/repo/
 ```
 
-From Python, `hitherto.lint(source)`, `hitherto.lint_file(path)`, and `hitherto.lint_path(path)` return a list of `hitherto.Finding` objects with exact `line:col` causes and hints. `scripts/check_lint.py` checks 21 leaky cases (including finta's `STOCHRSI` and freqtrade's whole-table minmax), 14 honest cases, 16 dynamic changed-future pipelines, the CLI on files and directories, and 18 planted bugs. It is a same-file static analyzer over pandas idioms, so leaks hidden inside imported helpers or dynamic aliasing are not traced across modules.
+Add `# hitherto: ignore` on a line to suppress an intentional look-ahead (such as a back-adjusted roll or training target), or pass `--ignore-labels` (`ignore_labels=True` in Python) to skip assignments to label-named targets (`fwd_ret`, `target`, `label`, `y`, `future_*`) while still flagging any feature that reads them downstream. From Python, `hitherto.lint(source)`, `hitherto.lint_file(path)`, and `hitherto.lint_path(path)` return a list of `hitherto.Finding` objects with exact `line:col` causes and hints. `scripts/check_lint.py` checks 23 leaky cases (including finta's `STOCHRSI` and freqtrade's whole-table minmax), 18 honest cases, 16 dynamic changed-future pipelines, the CLI on files and directories, and 23 planted bugs. It is a same-file static analyzer over pandas idioms, so leaks hidden inside imported helpers or dynamic aliasing are not traced across modules.
 
 ## Try it
 

@@ -19,7 +19,10 @@ helpers and in-place DataFrame column mutations.
 
 import ast
 import dataclasses
+import io
 import os
+import re
+import tokenize
 
 FUTURE = "future"
 
@@ -53,6 +56,45 @@ SKIP_DIRS = frozenset({
 })
 
 MAX_CALL_DEPTH = 4
+
+_IGNORE_COMMENT_RE = re.compile(r"#\s*hitherto\s*:\s*ignore\b", re.IGNORECASE)
+_CAMEL_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+LABEL_EXACT_NAMES = frozenset({
+    "y", "target", "targets", "label", "labels", "outcome", "response",
+})
+LABEL_TOKENS = frozenset({
+    "target", "targets", "label", "labels", "fwd", "forward",
+    "future", "next", "horizon", "lead", "outcome",
+})
+
+
+def _ignored_lines(source):
+    """Return the set of 1-indexed line numbers containing `# hitherto: ignore`."""
+    lines = set()
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type == tokenize.COMMENT and _IGNORE_COMMENT_RE.search(tok.string):
+                lines.add(tok.start[0])
+    except tokenize.TokenError:
+        pass
+    return lines
+
+
+def _is_label_name(name):
+    """True when a column, variable, or function name follows common ML
+    training-label conventions (e.g. `y`, `target`, `fwd_ret`, `future_mid`)."""
+    if not name:
+        return False
+    low = name.lower()
+    if low in LABEL_EXACT_NAMES:
+        return True
+    parts = [p for p in _CAMEL_RE.sub("_", name).lower().split("_") if p]
+    if not parts:
+        return False
+    if parts[0] == "y" or parts[-1] == "y":
+        return True
+    return any(p in LABEL_TOKENS for p in parts)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -274,13 +316,25 @@ def _param_names(fn_node, is_method=False):
 
 
 class _Linter:
-    def __init__(self, path):
+    def __init__(self, path, ignored_lines=None, ignore_labels=False):
         self.path = path
+        self.ignored_lines = ignored_lines or set()
+        self.ignore_labels = ignore_labels
         self.findings = []
         self.functions = {}  # name -> FunctionDef (top-level)
         self.methods = {}  # (class_name, name) -> FunctionDef
         self._current_class = None
+        self._current_func = None
         self._call_stack = []
+
+    def _node_ignored(self, node):
+        if not self.ignored_lines:
+            return False
+        start = getattr(node, "lineno", None)
+        if start is None:
+            return False
+        end = getattr(node, "end_lineno", start) or start
+        return any(ln in self.ignored_lines for ln in range(start, end + 1))
 
     def _collect_defs(self, stmts, cls_name=None):
         for stmt in stmts:
@@ -292,18 +346,23 @@ class _Linter:
             elif isinstance(stmt, ast.ClassDef):
                 self._collect_defs(stmt.body, cls_name=stmt.name)
 
-    def _record(self, node, target, val, emit=True):
-        if emit and val.is_leaky:
-            self.findings.append(
-                Finding(
-                    path=self.path,
-                    line=node.lineno,
-                    col=node.col_offset + 1,
-                    target=target,
-                    lag=val.lag,
-                    causes=val.causes,
-                )
+    def _record(self, node, target, val, emit=True, label_name=None):
+        if not (emit and val.is_leaky):
+            return
+        if self._node_ignored(node):
+            return
+        if self.ignore_labels and label_name is not None and _is_label_name(label_name):
+            return
+        self.findings.append(
+            Finding(
+                path=self.path,
+                line=node.lineno,
+                col=node.col_offset + 1,
+                target=target,
+                lag=val.lag,
+                causes=val.causes,
             )
+        )
 
     def lint_module(self, tree):
         self._collect_defs(tree.body)
@@ -318,7 +377,10 @@ class _Linter:
                 fn_env = dict(env)
                 for arg in stmt.args.args + stmt.args.posonlyargs + stmt.args.kwonlyargs:
                     fn_env[arg.arg] = CLEAN
+                prev_fn = self._current_func
+                self._current_func = stmt.name
                 self._lint_block(stmt.body, fn_env, top_level=False, emit=True, returns=None)
+                self._current_func = prev_fn
             elif isinstance(stmt, ast.ClassDef):
                 if not emit:
                     continue
@@ -342,7 +404,7 @@ class _Linter:
                 val = self._eval(stmt.value, env)
                 if returns is not None:
                     returns.append(val)
-                self._record(stmt, "return value", val, emit=emit)
+                self._record(stmt, "return value", val, emit=emit, label_name=self._current_func)
             elif isinstance(stmt, ast.Expr):
                 # Evaluate expression statements (e.g. in-place helper calls like `add_cols(df)`).
                 self._eval(stmt.value, env)
@@ -371,12 +433,12 @@ class _Linter:
         if col_key is not None:
             val = _as_series(val)
             env[col_key] = val
-            self._record(stmt, "%s[%r]" % col_key, val, emit=emit)
+            self._record(stmt, "%s[%r]" % col_key, val, emit=emit, label_name=col_key[1])
             return
         if isinstance(target, ast.Name):
             env[target.id] = val
             if top_level and val.is_leaky:
-                self._record(stmt, "variable `%s`" % target.id, val, emit=emit)
+                self._record(stmt, "variable `%s`" % target.id, val, emit=emit, label_name=target.id)
             return
         if isinstance(target, (ast.Tuple, ast.List)):
             for elt in target.elts:
@@ -473,6 +535,11 @@ class _Linter:
             return self._eval_call(node, env)
         return CLEAN
 
+    def _raise_if_active(self, call, base, delta, cause, kind="series"):
+        if call.lineno in self.ignored_lines:
+            return LagVal(0, (), kind)
+        return _raise_lag(base, delta, cause, kind)
+
     def _eval_call(self, call, env):
         func = call.func
         arg_vals = [self._eval(a, env) for a in call.args]
@@ -505,7 +572,7 @@ class _Linter:
                         'merge_asof(..., direction="%s")' % dir_str,
                         'use direction="backward" so each row only sees observations at or before its timestamp',
                     )
-                    return _raise_lag(base, FUTURE, cause)
+                    return self._raise_if_active(call, base, FUTURE, cause)
                 return base
 
             # np.min(s), np.mean(s), etc.
@@ -524,7 +591,7 @@ class _Linter:
                         "whole-series %s.%s()" % (func.value.id, method),
                         "use a rolling or expanding %s instead of reducing over the whole series" % method,
                     )
-                    return _raise_lag(target, FUTURE, cause, kind="reduction")
+                    return self._raise_if_active(call, target, FUTURE, cause, kind="reduction")
                 return SCALAR
 
             # pd.Series(data, ...) / pd.DataFrame(data, ...)
@@ -544,7 +611,7 @@ class _Linter:
                         "shift(%d)" % k,
                         "use a positive shift, or compute this only as a training label",
                     )
-                    return _raise_lag(recv, -k, cause)
+                    return self._raise_if_active(call, recv, -k, cause)
                 if k > 0:
                     return _lower_lag(recv, k)
                 return recv
@@ -560,7 +627,7 @@ class _Linter:
                         "%s(%d)" % (method, k),
                         "use positive periods; negative periods compare against future rows",
                     )
-                    return _raise_lag(recv, -k, cause)
+                    return self._raise_if_active(call, recv, -k, cause)
                 return recv
 
             # s.rolling(w, ..., center=True) / expanding / ewm
@@ -577,7 +644,7 @@ class _Linter:
                             "rolling(..., center=True)",
                             "remove center=True for a trailing window, or shift the result forward",
                         )
-                        return _raise_lag(recv, ahead, cause, kind="window")
+                        return self._raise_if_active(call, recv, ahead, cause, kind="window")
                 return LagVal(recv.lag, recv.causes, "window")
 
             # s.resample(..., label="left")
@@ -591,7 +658,7 @@ class _Linter:
                         'resample(..., label="left")',
                         'use label="right" so each bar is stamped at its close, or shift forward by one bar',
                     )
-                    return _raise_lag(recv, 1, cause, kind="window")
+                    return self._raise_if_active(call, recv, 1, cause, kind="window")
                 return LagVal(recv.lag, recv.causes, "window")
 
             # s.groupby(...)
@@ -606,7 +673,7 @@ class _Linter:
                     ".%s()" % method,
                     "use .ffill() instead of backward fill, which copies future values into past gaps",
                 )
-                return _raise_lag(recv, FUTURE, cause)
+                return self._raise_if_active(call, recv, FUTURE, cause)
 
             # s.fillna(method="bfill" | "backfill")
             if method == "fillna":
@@ -619,7 +686,7 @@ class _Linter:
                         'fillna(method="%s")' % m_str,
                         "use .ffill() or fillna(0) instead of backward fill",
                     )
-                    return _raise_lag(recv, FUTURE, cause)
+                    return self._raise_if_active(call, recv, FUTURE, cause)
                 return _combine([recv] + arg_vals + kw_vals)
 
             # scaler.fit_transform(X)
@@ -630,7 +697,7 @@ class _Linter:
                     ".fit_transform(...)",
                     "fit on training data only and call .transform() out of sample, or use an expanding/rolling scaler",
                 )
-                return _raise_lag(_combine([recv] + arg_vals + kw_vals), FUTURE, cause)
+                return self._raise_if_active(call, _combine([recv] + arg_vals + kw_vals), FUTURE, cause)
 
             # Whole-series reductions on a Series/DataFrame (not on a Window, not axis=1)
             if method in WHOLE_SERIES_METHODS:
@@ -645,7 +712,7 @@ class _Linter:
                     "use .rolling(w).%s() or .expanding().%s() instead of .%s() over the whole series"
                     % (method, method, method),
                 )
-                return _raise_lag(recv, FUTURE, cause, kind="reduction")
+                return self._raise_if_active(call, recv, FUTURE, cause, kind="reduction")
 
             # Any other method on a window returns a Series
             if recv.kind == "window":
@@ -679,7 +746,7 @@ class _Linter:
                         'merge_asof(..., direction="%s")' % dir_str,
                         'use direction="backward" so each row only sees observations at or before its timestamp',
                     )
-                    return _raise_lag(base, FUTURE, cause)
+                    return self._raise_if_active(call, base, FUTURE, cause)
                 return base
             if func.id in ("min", "max", "sum", "len", "abs", "round", "int", "float", "str", "bool"):
                 combined = _combine(arg_vals + kw_vals)
@@ -689,19 +756,25 @@ class _Linter:
         return _combine(arg_vals + kw_vals)
 
 
-def lint(source, path="<python>"):
+def lint(source, path="<python>", ignore_labels=False):
     """Analyze Python source text for pandas look-ahead leaks.
-    Returns a list of `Finding` objects (empty when clean)."""
+    Returns a list of `Finding` objects (empty when clean).
+
+    Lines annotated with `# hitherto: ignore` are suppressed. When
+    `ignore_labels=True`, assignments to label-named columns/variables
+    (such as `fwd_ret`, `target`, `label`, `y`) are skipped, though
+    downstream feature use of those columns is still flagged."""
     if isinstance(source, bytes):
         source = source.decode("utf-8")
     tree = ast.parse(source, filename=path)
-    return _Linter(path).lint_module(tree)
+    ignored = _ignored_lines(source)
+    return _Linter(path, ignored_lines=ignored, ignore_labels=ignore_labels).lint_module(tree)
 
 
-def lint_file(path):
+def lint_file(path, ignore_labels=False):
     """Analyze a single Python file for pandas look-ahead leaks."""
     with open(path, encoding="utf-8") as f:
-        return lint(f.read(), path=str(path))
+        return lint(f.read(), path=str(path), ignore_labels=ignore_labels)
 
 
 def _iter_python_files(root):
@@ -715,17 +788,17 @@ def _iter_python_files(root):
                 yield os.path.join(dirpath, fname)
 
 
-def lint_path(path):
+def lint_path(path, ignore_labels=False):
     """Analyze a Python file or recursively analyze all `.py` files under a
     directory, skipping `.git`, `__pycache__`, `.venv`, `_build`, and other
     hidden/build directories. Returns a list of `Finding` objects."""
     findings = []
     for fpath in _iter_python_files(str(path)):
-        findings.extend(lint_file(fpath))
+        findings.extend(lint_file(fpath, ignore_labels=ignore_labels))
     return findings
 
 
-def run(path):
+def run(path, ignore_labels=False):
     """CLI entry point matching lexer/parser/checker/emit: returns
     (stdout_text, stderr_text, exit_code). Accepts a `.py` file or a
     directory."""
@@ -736,7 +809,7 @@ def run(path):
         errors = []
         for fpath in files:
             try:
-                findings.extend(lint_file(fpath))
+                findings.extend(lint_file(fpath, ignore_labels=ignore_labels))
             except SyntaxError as err:
                 errors.append(
                     "%s:%d:%d: error: Python syntax error: %s"
@@ -749,7 +822,7 @@ def run(path):
         lines = errors + [f.format() for f in findings]
         return "", "\n".join(lines) + "\n", 1
     try:
-        findings = lint_file(path_str)
+        findings = lint_file(path_str, ignore_labels=ignore_labels)
     except SyntaxError as err:
         return "", "%s:%d:%d: error: Python syntax error: %s\n" % (path_str, err.lineno or 1, err.offset or 1, err.msg), 1
     if not findings:

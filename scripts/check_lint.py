@@ -200,6 +200,18 @@ MUST_CATCH = [
         1,
         ("shift(-2)",),
     ),
+    (
+        "ignore comment inside string literal does not suppress",
+        'def f(df):\n    msg = "# hitherto: ignore"\n    df["y"] = df["close"].shift(-1)\n',
+        1,
+        ("shift(-1)",),
+    ),
+    (
+        "inline ignore on target assignment still catches downstream feature reuse",
+        'def f(df):\n    raw = df["close"].shift(-1)\n    df["y"] = raw  # hitherto: ignore\n    df["feat"] = df["y"] * 2\n',
+        1,
+        ("shift(-1)",),
+    ),
 ]
 
 MUST_ALLOW = [
@@ -271,6 +283,18 @@ MUST_ALLOW = [
         "summary metrics dict and Sharpe ratio",
         'import numpy as np\ndef stats(r):\n    sharpe = r.mean() / r.std() * np.sqrt(252)\n    return {"min": float(r.min()), "max": float(r.max()), "sharpe": float(sharpe)}\n',
     ),
+    (
+        "inline ignore on leaky column assignment",
+        'def f(df):\n    df["adj"] = df["close"].shift(-1)  # hitherto: ignore -- back-adjusted roll\n',
+    ),
+    (
+        "inline ignore on intermediate operation propagates clean",
+        'def f(df):\n    raw = df["close"].shift(-1)  # hitherto: ignore\n    df["adj"] = raw * 2\n',
+    ),
+    (
+        "inline ignore on multiline return statement",
+        'def f(s):\n    return (\n        (s - s.min()) / (s.max() - s.min())\n    )  # hitherto: ignore\n',
+    ),
 ]
 
 
@@ -290,6 +314,27 @@ def run_unit_cases(lint_fn):
         findings = lint_fn(src, path="<test>")
         if findings:
             return "false positive on %r:\n%s" % (label, "\n".join(f.format() for f in findings))
+    # ignore_labels=True skips label-named targets but still flags features using them
+    label_src = (
+        'def make_labels(df):\n'
+        '    df["fwd_ret"] = df["close"].shift(-1)\n'
+        '    df["target_1d"] = df["close"].pct_change(-1)\n'
+        '    df["y"] = df["close"].shift(-2)\n'
+        '    df["futureClose"] = df["close"].shift(-1)\n'
+        '    return df["close"].shift(-1)\n'
+    )
+    if not lint_fn(label_src, path="<test>"):
+        return "expected label_src to be flagged without ignore_labels"
+    if lint_fn(label_src, path="<test>", ignore_labels=True):
+        return "ignore_labels=True failed to suppress label-named targets"
+    label_reused_src = (
+        'def f(df):\n'
+        '    df["fwd_ret"] = df["close"].shift(-1)\n'
+        '    df["signal"] = df["fwd_ret"] * 2\n'
+    )
+    reused = lint_fn(label_reused_src, path="<test>", ignore_labels=True)
+    if len(reused) != 1 or reused[0].target != "df['signal']":
+        return "ignore_labels=True must still flag feature reusing a label: %r" % (reused,)
     return None
 
 
@@ -407,6 +452,19 @@ def run_cli_check():
             return "CLI leaky dir failed: rc=%d out=%r err=%r" % (p_dir_bad.returncode, p_dir_bad.stdout, p_dir_bad.stderr)
         if not hitherto.lint_path(clean_dir):
             return "lint_path missed nested leak in clean_dir"
+
+        label_path = os.path.join(tmp, "labels.py")
+        with open(label_path, "w", encoding="utf-8") as f:
+            f.write('def f(df):\n    df["fwd_ret"] = df["close"].shift(-1)\n')
+        p_lbl_default = subprocess.run([sys.executable, "-m", "hitherto", "--lint", label_path],
+                                       cwd=ROOT, capture_output=True, text=True)
+        if p_lbl_default.returncode != 1:
+            return "CLI label default failed: rc=%d" % p_lbl_default.returncode
+        for args in (["--lint", "--ignore-labels", label_path], ["--lint", label_path, "--ignore-labels"]):
+            p_lbl_ign = subprocess.run([sys.executable, "-m", "hitherto"] + args,
+                                       cwd=ROOT, capture_output=True, text=True)
+            if p_lbl_ign.returncode != 0:
+                return "CLI %r failed: rc=%d err=%r" % (args, p_lbl_ign.returncode, p_lbl_ign.stderr)
     return None
 
 
@@ -436,6 +494,9 @@ PLANTED_BUGS = [
     ("interprocedural repair helper return ignored", "if not returns:\n            return CLEAN", "if True:\n            return CLEAN"),
     ("summary reduction exemption broken", "return self.kind in (\"series\", \"window\") and (self.lag == FUTURE or self.lag > 0)", "return self.lag == FUTURE or self.lag > 0"),
     ("scalar math on np.sqrt treated as series", "and func.value.id in (\"np\", \"numpy\", \"math\")", "and False"),
+    ("inline ignore on statement broken", "if self._node_ignored(node):", "if False:"),
+    ("inline ignore on operation broken", "if call.lineno in self.ignored_lines:", "if False:"),
+    ("ignore_labels option broken", "if self.ignore_labels and label_name is not None and _is_label_name(label_name):", "if False:"),
 ]
 
 

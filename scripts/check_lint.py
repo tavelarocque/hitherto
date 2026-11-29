@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+"""Verification suite for hitherto/lint.py (static Python/pandas look-ahead linter).
+
+Checks four things:
+  1. Unit cases: finta STOCHRSI (leaky vs fixed), freqtrade minmax (leaky vs
+     expanding), every supported look-ahead operator, shift repair vs
+     irreparable `future`, multi-hop variable and DataFrame column tracking,
+     and causal operations that must produce zero false positives (rolling,
+     expanding, ewm, ffill, axis=1, scalar built-ins).
+  2. CLI (`python3 -m hitherto --lint`): exit codes and formatted output.
+  3. Dynamic changed-future cross-check: 16 executable pandas pipelines (8
+     honest, 8 leaky) checked statically by `hitherto.lint` and dynamically by
+     changing rows after a cut on synthetic DataFrames.
+  4. Planted bugs: 14 deliberate mutations of `hitherto/lint.py` run in memory;
+     all 14 must be caught by checks 1-3.
+
+Usage, from the repo root:
+    python3 scripts/check_lint.py
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, ROOT)
+
+import hitherto  # noqa: E402
+from hitherto import linter as lint_mod  # noqa: E402
+
+
+# --- 1. Static unit cases ---
+
+FINTA_STOCHRSI_LEAK = """
+import pandas as pd
+
+class TA:
+    @classmethod
+    def STOCHRSI(cls, ohlc, rsi_period=14, stoch_period=14):
+        rsi = cls.RSI(ohlc, rsi_period)
+        return pd.Series(
+            ((rsi - rsi.min()) / (rsi.max() - rsi.min())).rolling(window=stoch_period).mean(),
+            name="stochrsi",
+        )
+"""
+
+FINTA_STOCHRSI_FIXED = """
+import pandas as pd
+
+class TA:
+    @classmethod
+    def STOCHRSI(cls, ohlc, rsi_period=14, stoch_period=14):
+        rsi = cls.RSI(ohlc, rsi_period)
+        low = rsi.rolling(window=stoch_period).min()
+        high = rsi.rolling(window=stoch_period).max()
+        return pd.Series(
+            ((rsi - low) / (high - low)).rolling(window=stoch_period).mean(),
+            name="stochrsi",
+        )
+"""
+
+FREQTRADE_MINMAX_LEAK = """
+def populate_indicators(self, dataframe, metadata):
+    dataframe["rsi"] = ta.RSI(dataframe)
+    dataframe["scaled"] = (dataframe["rsi"] - dataframe["rsi"].min()) / (
+        dataframe["rsi"].max() - dataframe["rsi"].min()
+    )
+    return dataframe
+"""
+
+FREQTRADE_MINMAX_HONEST = """
+def populate_indicators(self, dataframe, metadata):
+    dataframe["rsi"] = ta.RSI(dataframe)
+    lo = dataframe["rsi"].expanding().min()
+    hi = dataframe["rsi"].expanding().max()
+    dataframe["scaled"] = (dataframe["rsi"] - lo) / (hi - lo)
+    return dataframe
+"""
+
+MUST_CATCH = [
+    ("finta STOCHRSI leak", FINTA_STOCHRSI_LEAK, "future", ("whole-series .min()", "whole-series .max()")),
+    ("freqtrade minmax leak", FREQTRADE_MINMAX_LEAK, "future", ("whole-series .min()", "whole-series .max()")),
+    (
+        "negative shift",
+        'def f(df):\n    df["y"] = df["close"].shift(-1)\n',
+        1,
+        ("shift(-1)",),
+    ),
+    (
+        "under-repaired shift",
+        'def f(df):\n    df["y"] = df["close"].shift(-3).shift(1)\n',
+        2,
+        ("shift(-3)",),
+    ),
+    (
+        "future cannot be repaired by shift",
+        'def f(df):\n    z = (df["c"] - df["c"].mean()) / df["c"].std()\n    df["z"] = z.shift(50)\n',
+        "future",
+        ("whole-series .mean()", "whole-series .std()"),
+    ),
+    (
+        "centred rolling window",
+        'def f(df):\n    df["ma"] = df["close"].rolling(10, center=True).mean()\n',
+        5,
+        ("rolling(..., center=True)",),
+    ),
+    (
+        "negative diff",
+        'def f(df):\n    df["d"] = df["close"].diff(-2)\n',
+        2,
+        ("diff(-2)",),
+    ),
+    (
+        "negative pct_change",
+        'def f(df):\n    df["r"] = df["close"].pct_change(-1)\n',
+        1,
+        ("pct_change(-1)",),
+    ),
+    (
+        "bfill",
+        'def f(df):\n    df["x"] = df["close"].bfill()\n',
+        "future",
+        (".bfill()",),
+    ),
+    (
+        "fillna method=bfill",
+        'def f(df):\n    df["x"] = df["close"].fillna(method="bfill")\n',
+        "future",
+        ('fillna(method="bfill")',),
+    ),
+    (
+        "resample label=left",
+        'def f(s):\n    return s.resample("1min", label="left").last()\n',
+        1,
+        ('resample(..., label="left")',),
+    ),
+    (
+        "merge_asof forward",
+        'import pandas as pd\ndef f(a, b):\n    return pd.merge_asof(a, b, on="ts", direction="forward")\n',
+        "future",
+        ('merge_asof(..., direction="forward")',),
+    ),
+    (
+        "sklearn fit_transform",
+        'def f(df, scaler):\n    df["x"] = scaler.fit_transform(df[["close"]])\n',
+        "future",
+        (".fit_transform(...)",),
+    ),
+    (
+        "numpy whole-series mean",
+        'import numpy as np\ndef f(df):\n    df["z"] = df["close"] - np.mean(df["close"])\n',
+        "future",
+        ("whole-series np.mean()",),
+    ),
+    (
+        "multi-hop variable and column propagation",
+        'def f(df):\n    df["a"] = df["close"].shift(-2)\n    tmp = df["a"] * 3\n    df["b"] = tmp + 1\n',
+        2,
+        ("shift(-2)",),
+    ),
+    (
+        "column propagation with partial shift repair",
+        'def f(df):\n    df["a"] = df["close"].shift(-2)\n    df["b"] = df["a"].shift(1)\n',
+        1,
+        ("shift(-2)",),
+    ),
+    (
+        "conditional branch leak",
+        'def f(df, flag):\n    x = df["close"]\n    if flag:\n        x = df["close"].shift(-1)\n    df["out"] = x\n',
+        1,
+        ("shift(-1)",),
+    ),
+]
+
+MUST_ALLOW = [
+    ("finta STOCHRSI fixed", FINTA_STOCHRSI_FIXED),
+    ("freqtrade minmax expanding", FREQTRADE_MINMAX_HONEST),
+    (
+        "repaired finite shift",
+        'def f(df):\n    df["x"] = df["close"].shift(-2).shift(2)\n',
+    ),
+    (
+        "repaired centred window",
+        'def f(df):\n    df["x"] = df["close"].rolling(10, center=True).mean().shift(5)\n',
+    ),
+    (
+        "repaired resample label=left",
+        'def f(s):\n    return s.resample("1min", label="left").last().shift(1)\n',
+    ),
+    (
+        "trailing rolling, expanding, ewm, ffill",
+        'def f(df):\n'
+        '    df["ma"] = df["close"].rolling(20).mean()\n'
+        '    df["lo"] = df["close"].expanding().min()\n'
+        '    df["ema"] = df["close"].ewm(span=10).mean()\n'
+        '    df["filled"] = df["close"].ffill().fillna(0)\n'
+        '    df["ret"] = df["close"].pct_change(1)\n'
+        '    df["d"] = df["close"].diff(1)\n'
+        '    return df\n',
+    ),
+    (
+        "cross-sectional axis=1 reduction",
+        'import numpy as np\ndef f(df):\n'
+        '    df["row_mean"] = df.mean(axis=1)\n'
+        '    df["row_max"] = df.max(axis="columns")\n'
+        '    df["np_row"] = np.mean(df, axis=1)\n'
+        '    return df\n',
+    ),
+    (
+        "backward merge_asof",
+        'import pandas as pd\ndef f(a, b):\n    return pd.merge_asof(a, b, on="ts", direction="backward")\n',
+    ),
+    (
+        "pre-fitted transform",
+        'def f(df, scaler):\n    df["x"] = scaler.transform(df[["close"]])\n',
+    ),
+    (
+        "scalar built-ins and literals",
+        'def f(df):\n    n = max(1, 2) + min(3, 4)\n    k = [1, 2, 3]\n    df["x"] = df["close"].shift(n)\n',
+    ),
+    (
+        "saved rolling window variable",
+        'def f(df):\n    w = df["close"].rolling(14)\n    df["x"] = (df["close"] - w.min()) / (w.max() - w.min())\n',
+    ),
+]
+
+
+def run_unit_cases(lint_fn):
+    for label, src, want_lag, want_causes in MUST_CATCH:
+        findings = lint_fn(src, path="<test>")
+        if not findings:
+            return "missed leak in %r" % label
+        last = findings[-1]
+        if last.lag != want_lag:
+            return "%r: expected lag %r, got %r" % (label, want_lag, last.lag)
+        cause_whats = [c.what for c in last.causes]
+        for expected in want_causes:
+            if expected not in cause_whats:
+                return "%r: expected cause %r in %r" % (label, expected, cause_whats)
+    for label, src in MUST_ALLOW:
+        findings = lint_fn(src, path="<test>")
+        if findings:
+            return "false positive on %r:\n%s" % (label, "\n".join(f.format() for f in findings))
+    return None
+
+
+# --- 2. Dynamic changed-future cross-check ---
+
+DYNAMIC_PIPELINES = [
+    ("honest_rolling_mean", True, 'def pipe(df):\n    return df["c"].rolling(10).mean()\n'),
+    ("honest_expanding_minmax", True,
+     'def pipe(df):\n    lo = df["c"].expanding().min()\n    hi = df["c"].expanding().max()\n    return (df["c"] - lo) / (hi - lo)\n'),
+    ("honest_ewm", True, 'def pipe(df):\n    return df["c"].ewm(span=10).mean()\n'),
+    ("honest_shift_pos", True, 'def pipe(df):\n    return df["c"].shift(3)\n'),
+    ("honest_diff_pos", True, 'def pipe(df):\n    return df["c"].diff(2)\n'),
+    ("honest_pct_pos", True, 'def pipe(df):\n    return df["c"].pct_change(1)\n'),
+    ("honest_ffill", True, 'def pipe(df):\n    return df["g"].ffill()\n'),
+    ("honest_repaired_shift", True, 'def pipe(df):\n    return df["c"].shift(-2).shift(2)\n'),
+    ("leak_shift_neg", False, 'def pipe(df):\n    return df["c"].shift(-2)\n'),
+    ("leak_centred_rolling", False, 'def pipe(df):\n    return df["c"].rolling(11, center=True).mean()\n'),
+    ("leak_whole_minmax", False, 'def pipe(df):\n    return (df["c"] - df["c"].min()) / (df["c"].max() - df["c"].min())\n'),
+    ("leak_whole_zscore", False, 'def pipe(df):\n    return (df["c"] - df["c"].mean()) / df["c"].std()\n'),
+    ("leak_bfill", False, 'def pipe(df):\n    return df["g"].bfill()\n'),
+    ("leak_diff_neg", False, 'def pipe(df):\n    return df["c"].diff(-2)\n'),
+    ("leak_pct_neg", False, 'def pipe(df):\n    return df["c"].pct_change(-2)\n'),
+    ("leak_np_mean", False, 'import numpy as np\ndef pipe(df):\n    return df["c"] - np.mean(df["c"])\n'),
+]
+
+
+def run_dynamic_crosscheck(lint_fn):
+    import numpy as np
+    import pandas as pd
+
+    rng = np.random.default_rng(28)
+    n, cut = 300, 150
+    c1 = 100.0 + np.cumsum(rng.normal(0, 1, n))
+    c2 = c1.copy()
+    c2[cut:] = c2[cut - 1] + np.cumsum(rng.normal(5.0, 10.0, n - cut))
+    g1 = c1.copy()
+    g1[cut - 3 : cut] = np.nan
+    g2 = c2.copy()
+    g2[cut - 3 : cut] = np.nan
+    df1 = pd.DataFrame({"c": c1, "g": g1})
+    df2 = pd.DataFrame({"c": c2, "g": g2})
+
+    for name, expected_clean, src in DYNAMIC_PIPELINES:
+        findings = lint_fn(src, path="<dyn>")
+        is_clean = not findings
+        if is_clean != expected_clean:
+            return "dynamic case %s: lint said clean=%s, expected %s" % (name, is_clean, expected_clean)
+        ns = {}
+        exec(compile(src, name, "exec"), ns)
+        out1 = ns["pipe"](df1).iloc[:cut]
+        out2 = ns["pipe"](df2).iloc[:cut]
+        same = out1.equals(out2)
+        if expected_clean and not same:
+            return "dynamic case %s: marked clean by lint, but rows before cut changed!" % name
+        if not expected_clean and same:
+            return "dynamic case %s: marked leaky by lint, but changed-future test saw no change" % name
+    return None
+
+
+# --- 3. CLI test ---
+
+
+def run_cli_check():
+    with tempfile.TemporaryDirectory() as tmp:
+        clean_path = os.path.join(tmp, "clean.py")
+        leak_path = os.path.join(tmp, "leak.py")
+        bad_path = os.path.join(tmp, "bad.py")
+        with open(clean_path, "w", encoding="utf-8") as f:
+            f.write(FINTA_STOCHRSI_FIXED)
+        with open(leak_path, "w", encoding="utf-8") as f:
+            f.write(FINTA_STOCHRSI_LEAK)
+        with open(bad_path, "w", encoding="utf-8") as f:
+            f.write("def broken(:\n")
+
+        p_clean = subprocess.run([sys.executable, "-m", "hitherto", "--lint", clean_path],
+                                 cwd=ROOT, capture_output=True, text=True)
+        if p_clean.returncode != 0 or "no look-ahead leaks found" not in p_clean.stdout:
+            return "CLI clean failed: rc=%d out=%r err=%r" % (p_clean.returncode, p_clean.stdout, p_clean.stderr)
+
+        p_leak = subprocess.run([sys.executable, "-m", "hitherto", "--lint", leak_path],
+                                cwd=ROOT, capture_output=True, text=True)
+        if p_leak.returncode != 1 or "whole-series .min()" not in p_leak.stderr:
+            return "CLI leak failed: rc=%d out=%r err=%r" % (p_leak.returncode, p_leak.stdout, p_leak.stderr)
+
+        p_bad = subprocess.run([sys.executable, "-m", "hitherto", "--lint", bad_path],
+                               cwd=ROOT, capture_output=True, text=True)
+        if p_bad.returncode != 1 or "Python syntax error" not in p_bad.stderr:
+            return "CLI syntax error failed: rc=%d err=%r" % (p_bad.returncode, p_bad.stderr)
+
+        p_miss = subprocess.run([sys.executable, "-m", "hitherto", "--lint", os.path.join(tmp, "nope.py")],
+                                cwd=ROOT, capture_output=True, text=True)
+        if p_miss.returncode != 2:
+            return "CLI missing file failed: rc=%d" % p_miss.returncode
+    return None
+
+
+# --- 4. Planted bugs in hitherto/lint.py ---
+
+PLANTED_BUGS = [
+    ("shift(-k) not flagged", "if k < 0:", "if k < -999999:"),
+    ("shift(+k) repairs FUTURE", "if base.lag == FUTURE:\n        return LagVal(FUTURE, base.causes, \"series\")",
+     "if base.lag == FUTURE:\n        return LagVal(0, (), \"series\")"),
+    ("rolling(center=True) ignored", "if center is not None and _const_bool(center) is True:", "if False:"),
+    ("whole-series methods ignored", "if method in WHOLE_SERIES_METHODS:", "if False:"),
+    ("window exemption broken on rolling().min()", "if recv.kind == \"window\":\n                    return LagVal(recv.lag, recv.causes, \"series\")",
+     "if False:\n                    return LagVal(recv.lag, recv.causes, \"series\")"),
+    ("axis=1 exemption broken", "if recv.kind == \"scalar\" or _is_cross_sectional_axis(call):",
+     "if recv.kind == \"scalar\":"),
+    ("bfill not flagged", "if method in BACKFILL_METHODS:", "if False:"),
+    ("fillna(method='bfill') not flagged", "if m_str in (\"bfill\", \"backfill\"):", "if False:"),
+    ("diff(-k)/pct_change(-k) not flagged", "if method in (\"diff\", \"pct_change\"):", "if False:"),
+    ("merge_asof forward not flagged", "if method == \"merge_asof\":", "if False:"),
+    ("resample label='left' not flagged", "if label_str == \"left\":", "if False:"),
+    ("fit_transform not flagged", "if method == \"fit_transform\":", "if False:"),
+    ("numpy whole-series reductions not flagged", "and method in NUMPY_WHOLE_FUNCS", "and False"),
+    ("DataFrame column propagation broken", "if col_key is not None and col_key in env:", "if False:"),
+]
+
+
+def run_planted_bugs():
+    lint_path = os.path.join(ROOT, "hitherto", "linter.py")
+    with open(lint_path, encoding="utf-8") as f:
+        original = f.read()
+    for desc, old, new in PLANTED_BUGS:
+        count = original.count(old)
+        if count != 1:
+            return "planted bug %r matched %d times in hitherto/lint.py (must match once)" % (desc, count)
+        mutated = original.replace(old, new, 1)
+        ns = {}
+        exec(compile(mutated, "<mutated lint.py>", "exec"), ns)
+        err = run_unit_cases(ns["lint"])
+        if err is None:
+            return "MISSED planted bug: %s" % desc
+    return None
+
+
+def main():
+    err = run_unit_cases(hitherto.lint)
+    if err:
+        print("UNIT CHECK FAILED:", err)
+        return 1
+    err = run_dynamic_crosscheck(hitherto.lint)
+    if err:
+        print("DYNAMIC CROSS-CHECK FAILED:", err)
+        return 1
+    err = run_cli_check()
+    if err:
+        print("CLI CHECK FAILED:", err)
+        return 1
+    err = run_planted_bugs()
+    if err:
+        print("PLANTED BUG CHECK FAILED:", err)
+        return 1
+    print(
+        "hitherto.lint verified: %d leaky cases caught, %d honest cases clean, "
+        "%d dynamic changed-future pipelines matched static verdicts, CLI passed, "
+        "%d of %d planted bugs caught"
+        % (len(MUST_CATCH), len(MUST_ALLOW), len(DYNAMIC_PIPELINES), len(PLANTED_BUGS), len(PLANTED_BUGS))
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

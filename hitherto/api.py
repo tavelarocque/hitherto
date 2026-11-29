@@ -8,7 +8,12 @@ import sys
 from . import checker as _check
 from . import emit as _emit
 from . import lexer as _lexer
+from . import linter as _lint
 from . import parser as _parser
+
+Finding = _lint.Finding
+lint = _lint.lint
+lint_file = _lint.lint_file
 
 
 class CompileError(Exception):

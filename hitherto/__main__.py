@@ -4,7 +4,7 @@ and prints what `htoc` prints."""
 import os
 import sys
 
-from . import checker, emit, lexer, parser
+from . import checker, emit, lexer, linter, parser
 from .version import VERSION
 
 USAGE = """usage: hitherto <file.hto>            compile to Python and print it
@@ -29,6 +29,7 @@ def main(arguments=None):
         "--parse": lambda path: parser.run(path, "parse"),
         "--ast": lambda path: parser.run(path, "ast"),
         "--check": checker.run,
+        "--lint": linter.run,
     }
     out_path = None
     if len(arguments) == 2 and arguments[0] in modes:

@@ -411,6 +411,45 @@ def call(env, node):
     raise Unchecked("a call to `%s` in this form" % f)
 
 
+def used_vars(node):
+    """Source names referenced in value positions of `node`, skipping mode words."""
+    if node.kind in ("number", "duration"):
+        return []
+    if node.kind == "var":
+        return [node.text]
+    if node.kind == "neg":
+        return used_vars(node.children[0])
+    if node.kind == "binop":
+        return used_vars(node.children[0]) + used_vars(node.children[1])
+    f, args = node.text, node.children
+    if f in ("shift", "lead", "rolling", "bar", "zscore", "minmax", "present", "ever", "top") and len(args) >= 1:
+        return used_vars(args[0])
+    if f in ("asof", "fill", "across") and len(args) >= 2:
+        return used_vars(args[0]) + used_vars(args[1])
+    return []
+
+
+def with_frees(freeable, stmts):
+    """Free each non-output panel or universe right after the last statement
+    that reads it, unless that statement is the final one before return."""
+    n = len(stmts)
+    last_use = {}
+    for i, (_, used) in enumerate(stmts):
+        for x in used:
+            last_use[x] = i
+    dead_at = [[] for _ in range(n)]
+    for name in freeable:
+        i = last_use.get(name)
+        if i is not None and i < n - 1:
+            dead_at[i].append(py_name(name))
+    out = []
+    for i, (line, _) in enumerate(stmts):
+        out.append(line)
+        if dead_at[i]:
+            out.append("    del " + ", ".join(dead_at[i]))
+    return out
+
+
 # --- the program ---
 
 HEADER = [
@@ -436,7 +475,7 @@ def program(source, checked):
     file, for the comment at the top. `checked` is what
     checker.checked_program returns."""
     env = Env()
-    params, series_params, checks, body, features, labels = [], [], [], [], [], []
+    params, series_params, checks, body, freeable, features, labels = [], [], [], [], [], [], []
 
     def bind(name, value, reach, panel):
         if value[0] == "duration":
@@ -455,6 +494,8 @@ def program(source, checked):
                 checks.append('    %s = hto_rt.as_%s("%s", %s, bar=%s)' % (param, value[0], name, param, bar))
             if value[0] in (STREAM, PANEL):
                 series_params.append(param)
+            if value[0] in (PANEL, UNIVERSE):
+                freeable.append(name)
             # An input stream or panel reaches the end of the sample.
             bind(name, value, [("sample",)] if value[0] in (STREAM, PANEL) else [], value[0] == PANEL)
             continue
@@ -467,8 +508,10 @@ def program(source, checked):
             elif node.kind == "var" and node.text in env.known:
                 env.known[name] = env.known[node.text]
             continue
-        body.append("    %s = %s" % (py_name(name), expr_at(env, 0, node)))
-        if decl["word"] == "feature":
+        body.append(("    %s = %s" % (py_name(name), expr_at(env, 0, node)), used_vars(node)))
+        if decl["word"] == "let" and value[0] in (PANEL, UNIVERSE):
+            freeable.append(name)
+        elif decl["word"] == "feature":
             features.append(name)
         elif decl["word"] == "label":
             labels.append(name)
@@ -484,7 +527,7 @@ def program(source, checked):
     # the checks, and only by a program that lays out bars for a panel.
     if env.uses_end:
         lines.append("    %s = hto_rt.end_of_sample(%s)" % (END, ", ".join(series_params)))
-    lines += checks + body
+    lines += checks + with_frees(freeable, body)
     lines += [
         "    return {",
         '        "features": %s,' % outputs(features),

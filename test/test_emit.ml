@@ -689,11 +689,17 @@ let%expect_test "across and the universes go through the runtime module" =
         few = hto_rt.top(p, 10)
         late = hto_rt.move(u, pd.Timedelta("2s"))
         soon = hto_rt.move(u, -pd.Timedelta("1s"))
+        del u
         c = hto_rt.across(hto_rt.pair(p, q, lambda a_, b_: a_ + b_), all, "demean")
+        del all
         d = hto_rt.across(p, few, "zscore")
+        del few
         e = hto_rt.across(p, late, "sum")
+        del late
         f = hto_rt.across(p, soon, "count")
+        del soon
         g = hto_rt.across(p, hto_rt.ever(q), "rank")
+        del q
         h = hto_rt.pair(p, hto_rt.across(p, hto_rt.present(p), "mean"), lambda a_, b_: a_ - b_)
         i = x - hto_rt.across(p, hto_rt.top(hto_rt.each(p, lambda s_: s_.rolling(pd.Timedelta("5s"), closed="right").sum()), 3), "mean")
         j = hto_rt.across(hto_rt.each(p, lambda s_: s_.shift(freq=pd.Timedelta("1s"))), hto_rt.move(hto_rt.present(p), pd.Timedelta("1s")), "rank")
@@ -726,7 +732,9 @@ let%expect_test "bars over a panel, or over a stream made from one, run to a mom
         c = hto_rt.bar_panel(hto_rt.each(p, lambda s_: s_.shift(freq=-pd.Timedelta("3s"))), pd.Timedelta("5s"), "last", until=hto_rt.later(end_, -pd.Timedelta("3s")), stamp="at_start")
         d = hto_rt.bar_panel(hto_rt.bar_panel(p, pd.Timedelta("5s"), "sum", until=end_), pd.Timedelta("1min"), "max", until=hto_rt.bar_end(end_, pd.Timedelta("5s")))
         e = hto_rt.bar_panel(hto_rt.pair(p, hto_rt.each(q, lambda s_: s_.shift(freq=pd.Timedelta("1s"))), lambda a_, b_: a_ + b_), pd.Timedelta("5s"), "count", until=hto_rt.latest(end_, hto_rt.later(end_, pd.Timedelta("1s"))))
+        del q
         m = hto_rt.across(p, u, "mean")
+        del u
         f = hto_rt.bar(m, pd.Timedelta("5s"), "last", until=end_)
         g = hto_rt.bar(x, pd.Timedelta("5s"), "last")
         h = hto_rt.bar(x + m, pd.Timedelta("5s"), "last", until=end_)
@@ -751,6 +759,7 @@ let%expect_test "a program with no bar over a panel does not work out the end of
         x = hto_rt.as_stream("x", x, bar=pd.Timedelta("1s"))
         u = hto_rt.as_universe("u", u, bar=pd.Timedelta("1s"))
         a = hto_rt.across(p, u, "rank")
+        del p, u
         b = hto_rt.bar(x, pd.Timedelta("5s"), "sum")
         return {
             "features": {"a": a, "b": b},
@@ -770,6 +779,7 @@ let%expect_test "a name in the program cannot be taken for a lambda's own name" 
         a = hto_rt.as_stream("a", a, bar=None)
         f = hto_rt.each(hto_rt.each(p, lambda s_: s_ * s), lambda s_: s_ + s__)
         g = hto_rt.each(hto_rt.each(hto_rt.pair(p, q, lambda a_, b_: a_ + b_), lambda s_: s_ * a__), lambda s_: s_ - b__)
+        del q
         h = hto_rt.pair(a, hto_rt.each(p, lambda s_: s_ * a__), lambda a_, b_: a_ + b_)
         return {
             "features": {"f": f, "g": g, "h": h},
@@ -804,7 +814,9 @@ let%expect_test "a program with a panel and a universe, compiled in full" =
         u = hto_rt.as_universe("u", u, bar=pd.Timedelta("1s"))
         x = hto_rt.as_stream("x", x, bar=pd.Timedelta("1s"))
         b = hto_rt.bar_panel(p, pd.Timedelta("1s"), "last", until=end_)
+        del p
         f = hto_rt.across(b, u, "rank")
+        del u
         g = hto_rt.pair(hto_rt.pair(hto_rt.each(b, lambda s_: s_.shift(freq=-pd.Timedelta("1s"))), b, lambda a_, b_: a_ / b_), x, lambda a_, b_: a_ - b_)
         return {
             "features": {"f": f},
@@ -829,21 +841,32 @@ let%expect_test "the program for many stocks, compiled" =
         index = hto_rt.as_stream("index", index, bar=None)
         clock = hto_rt.bar_panel(mid, pd.Timedelta("1s"), "count", until=end_)
         mid_1s = hto_rt.pair(clock, mid, lambda a_, b_: hto_rt.asof(a_, b_))
+        del mid
         ret_1s = hto_rt.each(hto_rt.pair(mid_1s, hto_rt.each(mid_1s, lambda s_: s_.shift(freq=pd.Timedelta("1s"))), lambda a_, b_: a_ / b_), lambda s_: s_ - 1)
         vol_60 = hto_rt.each(ret_1s, lambda s_: hto_rt.rolling_std(s_.rolling(pd.Timedelta("1min"), closed="right")))
         flow_1s = hto_rt.each(hto_rt.bar_panel(flow, pd.Timedelta("1s"), "sum", until=end_), lambda s_: s_.fillna(0))
         index_1s = hto_rt.beside(clock, index, lambda a_, b_: hto_rt.asof(a_, b_))
+        del clock
         index_ret = hto_rt.each(hto_rt.pair(index_1s, hto_rt.each(index_1s, lambda s_: s_.shift(freq=pd.Timedelta("1s"))), lambda a_, b_: a_ / b_), lambda s_: s_ - 1)
+        del index_1s
         momentum = hto_rt.each(hto_rt.pair(hto_rt.each(ret_1s, lambda s_: s_.rolling(pd.Timedelta("30s"), closed="right").mean()), vol_60, lambda a_, b_: a_ / b_), lambda s_: s_.fillna(0))
+        del vol_60
         imbalance = hto_rt.each(flow_1s, lambda s_: s_.rolling(pd.Timedelta("10s"), closed="right").sum())
+        del flow_1s
         excess = hto_rt.pair(ret_1s, index_ret, lambda a_, b_: a_ - b_)
+        del index_ret
         fwd_ret = hto_rt.each(hto_rt.pair(hto_rt.each(mid_1s, lambda s_: s_.shift(freq=-pd.Timedelta("5s"))), mid_1s, lambda a_, b_: a_ / b_), lambda s_: s_ - 1)
         listed = hto_rt.present(mid_1s)
+        del mid_1s
         trades = hto_rt.each(hto_rt.bar_panel(flow, pd.Timedelta("1s"), "count", until=end_), lambda s_: s_.rolling(pd.Timedelta("30min"), closed="right").sum())
+        del flow
         busy = hto_rt.top(trades, 100)
+        del trades
         market = hto_rt.across(ret_1s, listed, "mean")
         relative = hto_rt.across(ret_1s, listed, "demean")
+        del listed
         vs_market = hto_rt.pair(ret_1s, market, lambda a_, b_: a_ - b_)
+        del ret_1s
         strength = hto_rt.across(imbalance, busy, "rank")
         return {
             "features": {"momentum": momentum, "imbalance": imbalance, "excess": excess, "relative": relative, "vs_market": vs_market, "strength": strength},

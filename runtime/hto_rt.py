@@ -477,10 +477,23 @@ def _bars_until(stream, width, how, stamp, until, what):
     return bars
 
 
-def _table(panel):
-    """One row for every timestamp any symbol has, one column for each
-    symbol in order, missing where a symbol has no row."""
-    return pd.DataFrame({k: panel[k] for k in sorted(panel)}, dtype="float64")
+# How many bars `top` and `across` process at a time. Keeping the
+# cross-sectional working table bounded lets full-universe days (thousands
+# of stocks) stay within a few gigabytes of memory while using the exact
+# same pandas arithmetic per row.
+_CHUNK = 2048
+
+
+def _union_index(panel):
+    """The sorted union of every non-empty symbol's timestamps, keeping
+    the time zone and nanosecond unit."""
+    nonempty = [s.index for s in panel.values() if len(s)]
+    if not nonempty:
+        return next(iter(panel.values())).index[:0]
+    tz = nonempty[0].tz
+    ns = np.unique(np.concatenate([idx.as_unit("ns").asi8 for idx in nonempty]))
+    idx = pd.DatetimeIndex(ns, tz="UTC").tz_convert(tz) if tz is not None else pd.DatetimeIndex(ns)
+    return idx.as_unit("ns") if hasattr(idx, "as_unit") else idx
 
 
 def present(panel):
@@ -491,7 +504,7 @@ def present(panel):
 def ever(panel):
     """The universe of symbols with a value at any time, the same at
     every bar. It reads the whole sample, so no feature may use it."""
-    bars = _table(panel).index
+    bars = _union_index(panel)
     return {k: bars if stream.notna().any() else bars[:0] for k, stream in panel.items()}
 
 
@@ -501,10 +514,47 @@ def top(panel, n):
     Equal values go to the symbol whose name sorts first. A symbol with
     no value at a bar is never chosen there.
     """
-    table = _table(panel)
-    place = table.rank(axis=1, method="first", ascending=False)
-    chosen = place <= n
-    return {k: table.index[chosen[k].to_numpy()] for k in panel}
+    cols = sorted(panel)
+    u_idx = _union_index(panel)
+    u_ns = u_idx.asi8
+    rows, ncols = len(u_ns), len(cols)
+    if rows == 0 or n <= 0:
+        return {k: u_idx[:0] for k in panel}
+    pos_list, val_list = [], []
+    for k in cols:
+        s = panel[k]
+        if len(s):
+            pos_list.append(np.searchsorted(u_ns, s.index.as_unit("ns").asi8))
+            val_list.append(s.to_numpy(dtype="float64", copy=False))
+        else:
+            pos_list.append(np.empty(0, dtype=np.intp))
+            val_list.append(np.empty(0, dtype="float64"))
+    picked = [[] for _ in range(ncols)]
+    for start in range(0, rows, _CHUNK):
+        end = min(rows, start + _CHUNK)
+        block = np.full((end - start, ncols), np.nan, dtype="float64")
+        for j in range(ncols):
+            p = pos_list[j]
+            if len(p):
+                lo = int(np.searchsorted(p, start, side="left"))
+                hi = int(np.searchsorted(p, end, side="left"))
+                if hi > lo:
+                    block[p[lo:hi] - start, j] = val_list[j][lo:hi]
+        for r in range(end - start):
+            row = block[r]
+            valid = np.flatnonzero(~np.isnan(row))
+            if len(valid) == 0:
+                continue
+            if len(valid) <= n:
+                chosen = valid
+            else:
+                order = np.argsort(-row[valid], kind="stable")[:n]
+                chosen = valid[order]
+            t_idx = start + r
+            for j in chosen:
+                picked[j].append(t_idx)
+    by_col = {cols[j]: u_idx[np.array(picked[j], dtype=np.intp)] for j in range(ncols)}
+    return {k: by_col[k] for k in panel}
 
 
 def move(universe, by):
@@ -527,31 +577,83 @@ def across(panel, universe, how):
     0.5. A group whose values are all the same has exactly that value as
     its mean and exactly zero as its spread, as everywhere else here.
     """
-    table = _table(panel)
-    member = pd.DataFrame(
-        {k: table.index.isin(universe[k]) if k in universe else False for k in table.columns},
-        index=table.index,
-    )
-    group = table.where(member)
-    size = group.count(axis=1)
-    if how == "count":
-        return size.astype("float64")
-    if how == "sum":
-        return group.sum(axis=1, min_count=1)
-    highest, lowest = group.max(axis=1), group.min(axis=1)
-    mean = group.mean(axis=1).mask(highest == lowest, highest)
-    if how == "mean":
-        return mean
-    if how == "rank":
-        place = group.rank(axis=1, method="average")
-        result = place.sub(1).div(size - 1, axis=0)
-        result = result.mask(group.notna().mul(size == 1, axis=0), 0.5)
-    else:
-        result = group.sub(mean, axis=0)
-        if how == "zscore":
-            spread = group.std(axis=1).mask((highest == lowest) & (size >= 2), 0.0)
-            result = result.div(spread, axis=0)
-    return {k: result[k].reindex(panel[k].index) for k in panel}
+    cols = sorted(panel)
+    u_idx = _union_index(panel)
+    u_ns = u_idx.asi8
+    rows, ncols = len(u_ns), len(cols)
+    is_stream = how in ("count", "sum", "mean")
+    if rows == 0:
+        if is_stream:
+            return pd.Series(dtype="float64", index=u_idx)
+        return {k: pd.Series(dtype="float64", index=panel[k].index) for k in panel}
+    pos_list, val_list, mem_list = [], [], []
+    for k in cols:
+        s = panel[k]
+        if len(s):
+            s_ns = s.index.as_unit("ns").asi8
+            p = np.searchsorted(u_ns, s_ns)
+            v = s.to_numpy(dtype="float64", copy=False)
+            if k in universe and len(universe[k]):
+                u_k = universe[k].as_unit("ns").asi8
+                m = np.isin(s_ns, u_k, assume_unique=True)
+            else:
+                m = np.zeros(len(s), dtype=bool)
+            pos_list.append(p)
+            val_list.append(v)
+            mem_list.append(m)
+        else:
+            pos_list.append(np.empty(0, dtype=np.intp))
+            val_list.append(np.empty(0, dtype="float64"))
+            mem_list.append(np.empty(0, dtype=bool))
+    out_stream = np.full(rows, np.nan, dtype="float64") if is_stream else None
+    out_arrays = None if is_stream else [np.full(len(panel[k]), np.nan, dtype="float64") for k in cols]
+    for start in range(0, rows, _CHUNK):
+        end = min(rows, start + _CHUNK)
+        block = np.full((end - start, ncols), np.nan, dtype="float64")
+        slices = []
+        for j in range(ncols):
+            p = pos_list[j]
+            if len(p):
+                lo = int(np.searchsorted(p, start, side="left"))
+                hi = int(np.searchsorted(p, end, side="left"))
+                slices.append((lo, hi))
+                if hi > lo:
+                    m = mem_list[j][lo:hi]
+                    if m.any():
+                        block[p[lo:hi][m] - start, j] = val_list[j][lo:hi][m]
+            else:
+                slices.append((0, 0))
+        group = pd.DataFrame(block)
+        size = group.count(axis=1)
+        if how == "count":
+            out_stream[start:end] = size.to_numpy(dtype="float64")
+            continue
+        if how == "sum":
+            out_stream[start:end] = group.sum(axis=1, min_count=1).to_numpy(dtype="float64")
+            continue
+        highest, lowest = group.max(axis=1), group.min(axis=1)
+        mean = group.mean(axis=1).mask(highest == lowest, highest)
+        if how == "mean":
+            out_stream[start:end] = mean.to_numpy(dtype="float64")
+            continue
+        if how == "rank":
+            place = group.rank(axis=1, method="average")
+            result = place.sub(1).div(size - 1, axis=0)
+            result = result.mask(group.notna().mul(size == 1, axis=0), 0.5)
+        else:
+            result = group.sub(mean, axis=0)
+            if how == "zscore":
+                spread = group.std(axis=1).mask((highest == lowest) & (size >= 2), 0.0)
+                result = result.div(spread, axis=0)
+        res_arr = result.to_numpy(dtype="float64", copy=False)
+        for j in range(ncols):
+            lo, hi = slices[j]
+            if hi > lo:
+                out_arrays[j][lo:hi] = res_arr[pos_list[j][lo:hi] - start, j]
+    if is_stream:
+        return pd.Series(out_stream, index=u_idx, dtype="float64")
+    by_col = {cols[j]: pd.Series(out_arrays[j], index=panel[cols[j]].index, dtype="float64") for j in range(ncols)}
+    return {k: by_col[k] for k in panel}
 
 
 def asof(a, b, direction="backward"):

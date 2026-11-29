@@ -188,7 +188,7 @@ hitherto --lint --ignore-labels path/to/repo/
 hitherto --lint --format sarif path/to/repo/ > hitherto.sarif
 ```
 
-Add `# hitherto: ignore` on a line to suppress an intentional look-ahead (such as a back-adjusted roll or training target), or pass `--ignore-labels` (`ignore_labels=True` in Python) to skip assignments to label-named targets (`fwd_ret`, `target`, `label`, `y`, `future_*`) while still flagging any feature that reads them downstream. Pass `--format json` or `--format sarif` for machine-readable output or GitHub Code Scanning annotations, or wire `.pre-commit-hooks.yaml` (`id: hitherto-lint`) into pre-commit. From Python, `hitherto.lint(source)`, `hitherto.lint_file(path)`, `hitherto.lint_path(path)`, `hitherto.format_json(...)`, and `hitherto.format_sarif(...)` expose the same analyzer and formatters. `scripts/check_lint.py` checks 31 leaky cases (including finta's `STOCHRSI`, freqtrade's whole-table minmax, and Polars pipelines), 21 honest cases, 16 dynamic changed-future pipelines, the CLI on files, directories, JSON/SARIF, and multi-path invocations, and 27 planted bugs. It is a same-file static analyzer over pandas and Polars idioms, so leaks hidden inside imported helpers or dynamic aliasing are not traced across modules.
+It also traces local same-repo imported helper modules (`from .helpers import ...`, `import helpers`), and flags scikit-learn time-series split leaks (`train_test_split(...)` without `shuffle=False`, `KFold` / `ShuffleSplit`, and `fit(X)` called before `train_test_split(X, ...)`). Add `# hitherto: ignore` on a line to suppress an intentional look-ahead (such as a back-adjusted roll or training target), or pass `--ignore-labels` (`ignore_labels=True` in Python) to skip assignments to label-named targets (`fwd_ret`, `target`, `label`, `y`, `future_*`) while still flagging any feature that reads them downstream. Pass `--format json` or `--format sarif` for machine-readable output or GitHub Code Scanning annotations, or wire `.pre-commit-hooks.yaml` (`id: hitherto-lint`) into pre-commit. From Python, `hitherto.lint(source)`, `hitherto.lint_file(path)`, `hitherto.lint_path(path)`, `hitherto.format_json(...)`, and `hitherto.format_sarif(...)` expose the same analyzer and formatters. `scripts/check_lint.py` checks 36 leaky cases (including finta's `STOCHRSI`, freqtrade's whole-table minmax, Polars pipelines, and ML split leaks), 23 honest cases, cross-file helper tracing, 16 dynamic changed-future pipelines, the CLI on files, directories, JSON/SARIF, and multi-path invocations, and 32 planted bugs. Third-party installed libraries and dynamic imports are not traced across modules.
 
 ## Try it
 
@@ -483,6 +483,7 @@ LICENSE               MIT
 | `27-sums-of-its-own.md` | A newer pandas that rounds a bar's sum by what comes later, and a runtime that adds bars up itself |
 | `28-a-leak-in-a-library.md` | A changed-future test of 355 indicators, a leak in finta's StochRSI, and what it does to a rule built on it |
 | `29-full-universe-and-linter.md` | All 2,301 NASDAQ stocks on an 8 GB machine, the Python/pandas look-ahead linter, and version 0.1.0 |
+| `30-polars-ml-and-ci.md` | Polars rules, cross-file helper tracing, ML split checks, JSON/SARIF output, pre-commit, and version 0.2.0 |
 
 ## Licence
 

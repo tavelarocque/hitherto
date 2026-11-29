@@ -261,6 +261,36 @@ MUST_CATCH = [
         1,
         ("shift(-2)",),
     ),
+    (
+        "train_test_split default shuffle=True",
+        'from sklearn.model_selection import train_test_split\ndef f(X, y):\n    return train_test_split(X, y, test_size=0.2)\n',
+        "future",
+        ("train_test_split(...) without shuffle=False",),
+    ),
+    (
+        "model_selection.train_test_split with shuffle=True",
+        'from sklearn import model_selection\ndef f(X, y):\n    X_tr, X_te = model_selection.train_test_split(X, y, shuffle=True)\n',
+        "future",
+        ("train_test_split(...) without shuffle=False",),
+    ),
+    (
+        "KFold on time series",
+        'from sklearn.model_selection import KFold\ndef f():\n    cv = KFold(n_splits=5)\n    return cv\n',
+        "future",
+        ("KFold(...)",),
+    ),
+    (
+        "ShuffleSplit on time series",
+        'from sklearn.model_selection import ShuffleSplit\ndef f():\n    return ShuffleSplit(n_splits=5)\n',
+        "future",
+        ("ShuffleSplit(...)",),
+    ),
+    (
+        "scaler.fit(X) before train_test_split(X, y, shuffle=False)",
+        'from sklearn.model_selection import train_test_split\ndef f(scaler, X, y):\n    scaler.fit(X)\n    X_tr, X_te, y_tr, y_te = train_test_split(X, y, shuffle=False)\n',
+        "future",
+        ("scaler.fit(X) before train_test_split",),
+    ),
 ]
 
 MUST_ALLOW = [
@@ -363,6 +393,20 @@ MUST_ALLOW = [
     (
         "polars inline ignore on with_columns",
         'import polars as pl\ndef f(df):\n    return df.with_columns(adj=pl.col("close").shift(-1))  # hitherto: ignore\n',
+    ),
+    (
+        "chronological train_test_split with fit only on X_train",
+        'from sklearn.model_selection import train_test_split, TimeSeriesSplit\n'
+        'def f(scaler, X, y):\n'
+        '    X_tr, X_te, y_tr, y_te = train_test_split(X, y, shuffle=False)\n'
+        '    scaler.fit(X_tr)\n'
+        '    X_te = scaler.transform(X_te)\n'
+        '    cv = TimeSeriesSplit(n_splits=5)\n'
+        '    return X_te, cv\n',
+    ),
+    (
+        "inline ignore on KFold",
+        'from sklearn.model_selection import KFold\ndef f():\n    return KFold(n_splits=5)  # hitherto: ignore\n',
     ),
 ]
 
@@ -610,7 +654,50 @@ PLANTED_BUGS = [
     ("polars fill_null backward not flagged", "if method == \"fill_null\":", "if False:"),
     ("polars with_columns tracking broken", "if method == \"with_columns\":", "if False:"),
     ("polars pl.col column lookup broken", "if cname is not None and (\"__pl_col__\", cname) in env:", "if False:"),
+    ("train_test_split shuffle check broken", "if not is_chrono:", "if False:"),
+    ("fit before train_test_split check broken", "if isinstance(arg, ast.Name) and (\"__fitted__\", arg.id) in env:", "if False:"),
+    ("non-chronological splitter check broken", "if name in NON_CHRONO_SPLITTERS:", "if False:"),
+    ("cross-file imported function tracing broken", "if func.id in self.imported_functions:", "if False:"),
+    ("cross-file imported module tracing broken", "if isinstance(func.value, ast.Name) and func.value.id in self.imported_modules:", "if False:"),
 ]
+
+
+def run_cross_file_check(lint_file_fn):
+    with tempfile.TemporaryDirectory() as tmp:
+        pkg = os.path.join(tmp, "pkg")
+        os.makedirs(pkg)
+        with open(os.path.join(pkg, "__init__.py"), "w", encoding="utf-8") as f:
+            f.write("")
+        with open(os.path.join(pkg, "helpers.py"), "w", encoding="utf-8") as f:
+            f.write(
+                "def leaky_scale(s):\n"
+                "    return (s - s.min()) / (s.max() - s.min())\n"
+                "def delay2(s):\n"
+                "    return s.shift(2)\n"
+                "def add_bad_col(frame):\n"
+                '    frame["a"] = frame["close"].shift(-2)\n'
+            )
+        caller = os.path.join(pkg, "caller.py")
+        with open(caller, "w", encoding="utf-8") as f:
+            f.write(
+                "from .helpers import leaky_scale, delay2\n"
+                "from . import helpers as h\n"
+                "def run_strat(df):\n"
+                '    df["z1"] = leaky_scale(df["rsi"])\n'
+                '    df["z2"] = h.leaky_scale(df["rsi"])\n'
+                '    a = df["close"].shift(-2)\n'
+                '    df["ok"] = delay2(a)\n'
+                "    h.add_bad_col(df)\n"
+                '    df["b"] = df["a"].shift(1)\n'
+            )
+        findings = lint_file_fn(caller)
+        targets = [(f.target, f.lag) for f in findings]
+        want = [("df['z1']", "future"), ("df['z2']", "future"), ("df['b']", 1)]
+        if targets != want:
+            return "cross-file check expected %r, got %r" % (want, targets)
+        if not any("helpers.py" in f.format() for f in findings):
+            return "cross-file finding should cite helpers.py: %r" % (findings[0].format(),)
+    return None
 
 
 def run_planted_bugs():
@@ -624,7 +711,7 @@ def run_planted_bugs():
         mutated = original.replace(old, new, 1)
         ns = {"__package__": "hitherto", "__name__": "hitherto.linter"}
         exec(compile(mutated, "<mutated lint.py>", "exec"), ns)
-        err = run_unit_cases(ns["lint"])
+        err = run_unit_cases(ns["lint"]) or run_cross_file_check(ns["lint_file"])
         if err is None:
             return "MISSED planted bug: %s" % desc
     return None
@@ -634,6 +721,10 @@ def main():
     err = run_unit_cases(hitherto.lint)
     if err:
         print("UNIT CHECK FAILED:", err)
+        return 1
+    err = run_cross_file_check(hitherto.lint_file)
+    if err:
+        print("CROSS-FILE CHECK FAILED:", err)
         return 1
     err = run_dynamic_crosscheck(hitherto.lint)
     if err:
@@ -649,8 +740,8 @@ def main():
         return 1
     print(
         "hitherto.lint verified: %d leaky cases caught, %d honest cases clean, "
-        "%d dynamic changed-future pipelines matched static verdicts, CLI passed, "
-        "%d of %d planted bugs caught"
+        "cross-file tracing passed, %d dynamic changed-future pipelines matched static verdicts, "
+        "CLI passed, %d of %d planted bugs caught"
         % (len(MUST_CATCH), len(MUST_ALLOW), len(DYNAMIC_PIPELINES), len(PLANTED_BUGS), len(PLANTED_BUGS))
     )
     return 0

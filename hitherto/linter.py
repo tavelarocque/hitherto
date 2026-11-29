@@ -100,12 +100,88 @@ def _is_label_name(name):
     return any(p in LABEL_TOKENS for p in parts)
 
 
+NON_CHRONO_SPLITTERS = frozenset({
+    "KFold",
+    "StratifiedKFold",
+    "ShuffleSplit",
+    "StratifiedShuffleSplit",
+    "RepeatedKFold",
+    "RepeatedStratifiedKFold",
+})
+
+_MODULE_CACHE = {}
+
+
+def _resolve_local_module(current_path, module_name, level):
+    """Resolve a local same-repo Python module path for cross-file helper
+    tracing. Returns an absolute `.py` path if found on disk, else None."""
+    if not current_path or current_path.startswith("<") or not os.path.isfile(current_path):
+        return None
+    cur_dir = os.path.dirname(os.path.abspath(current_path))
+    parts = [p for p in (module_name or "").split(".") if p]
+
+    def _probe(base_dir):
+        if not parts:
+            return None
+        cand = os.path.join(base_dir, *parts)
+        if os.path.isfile(cand + ".py"):
+            return os.path.abspath(cand + ".py")
+        init_py = os.path.join(cand, "__init__.py")
+        if os.path.isfile(init_py):
+            return os.path.abspath(init_py)
+        return None
+
+    if level > 0:
+        base = cur_dir
+        for _ in range(level - 1):
+            base = os.path.dirname(base)
+        return _probe(base)
+
+    base = cur_dir
+    for _ in range(4):
+        hit = _probe(base)
+        if hit is not None:
+            return hit
+        if os.path.exists(os.path.join(base, ".git")):
+            break
+        parent = os.path.dirname(base)
+        if parent == base:
+            break
+        base = parent
+    return None
+
+
+def _load_local_module(mod_path):
+    """Parse and cache top-level functions and ignored lines for a local module."""
+    try:
+        st = os.stat(mod_path)
+    except OSError:
+        return {}, set()
+    key = (mod_path, st.st_mtime_ns, st.st_size)
+    if key in _MODULE_CACHE:
+        return _MODULE_CACHE[key]
+    try:
+        with open(mod_path, encoding="utf-8") as f:
+            src = f.read()
+        tree = ast.parse(src, filename=mod_path)
+    except (OSError, SyntaxError, UnicodeDecodeError):
+        return {}, set()
+    funcs = {}
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            funcs[stmt.name] = stmt
+    ignored = _ignored_lines(src)
+    _MODULE_CACHE[key] = (funcs, ignored)
+    return funcs, ignored
+
+
 @dataclasses.dataclass(frozen=True)
 class Cause:
     line: int
     col: int
     what: str
     hint: str
+    file: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -306,7 +382,10 @@ class Finding:
             % (self.path, self.line, self.col, self.target, lag_text(self.lag))
         ]
         for c in self.causes:
-            lines.append("  cause : %s at %d:%d" % (c.what, c.line, c.col))
+            if c.file and c.file != self.path:
+                lines.append("  cause : %s at %s:%d:%d" % (c.what, os.path.basename(c.file), c.line, c.col))
+            else:
+                lines.append("  cause : %s at %d:%d" % (c.what, c.line, c.col))
             lines.append("  hint  : %s" % c.hint)
         return "\n".join(lines)
 
@@ -326,6 +405,9 @@ class _Linter:
         self.findings = []
         self.functions = {}  # name -> FunctionDef (top-level)
         self.methods = {}  # (class_name, name) -> FunctionDef
+        self.imported_functions = {}  # local_name -> (mod_path, fn_node, mod_fns, mod_ignored)
+        self.imported_modules = {}  # local_alias -> (mod_path, mod_fns, mod_ignored)
+        self._current_file = path
         self._current_class = None
         self._current_func = None
         self._call_stack = []
@@ -350,6 +432,35 @@ class _Linter:
             elif isinstance(stmt, ast.ClassDef):
                 self._collect_defs(stmt.body, cls_name=stmt.name)
 
+    def _collect_imports(self, stmts):
+        for stmt in stmts:
+            if isinstance(stmt, ast.ImportFrom):
+                if stmt.module:
+                    mod_path = _resolve_local_module(self.path, stmt.module, stmt.level)
+                    if mod_path and os.path.abspath(mod_path) != os.path.abspath(self.path):
+                        mod_fns, mod_ignored = _load_local_module(mod_path)
+                        for alias in stmt.names:
+                            if alias.name == "*":
+                                for fname, fnode in mod_fns.items():
+                                    self.imported_functions[fname] = (mod_path, fnode, mod_fns, mod_ignored)
+                            elif alias.name in mod_fns:
+                                local = alias.asname or alias.name
+                                self.imported_functions[local] = (mod_path, mod_fns[alias.name], mod_fns, mod_ignored)
+                else:
+                    for alias in stmt.names:
+                        mod_path = _resolve_local_module(self.path, alias.name, stmt.level)
+                        if mod_path and os.path.abspath(mod_path) != os.path.abspath(self.path):
+                            mod_fns, mod_ignored = _load_local_module(mod_path)
+                            local = alias.asname or alias.name
+                            self.imported_modules[local] = (mod_path, mod_fns, mod_ignored)
+            elif isinstance(stmt, ast.Import):
+                for alias in stmt.names:
+                    mod_path = _resolve_local_module(self.path, alias.name, 0)
+                    if mod_path and os.path.abspath(mod_path) != os.path.abspath(self.path):
+                        mod_fns, mod_ignored = _load_local_module(mod_path)
+                        local = alias.asname or alias.name.split(".")[0]
+                        self.imported_modules[local] = (mod_path, mod_fns, mod_ignored)
+
     def _record(self, node, target, val, emit=True, label_name=None):
         if not (emit and val.is_leaky):
             return
@@ -370,6 +481,7 @@ class _Linter:
 
     def lint_module(self, tree):
         self._collect_defs(tree.body)
+        self._collect_imports(tree.body)
         self._lint_block(tree.body, env={}, top_level=True, emit=True, returns=None)
         return self.findings
 
@@ -456,10 +568,22 @@ class _Linter:
             for elt in target.elts:
                 self._bind_target(stmt, elt, val, env, top_level, emit)
 
-    def _eval_helper(self, fn_key, fn_node, is_method, call, arg_vals, kw_vals, env):
-        """Evaluate a same-file helper function with the caller's actual
-        arguments, propagating both its return lag and any in-place
-        DataFrame column updates back to the caller."""
+    def _eval_helper(
+        self,
+        fn_key,
+        fn_node,
+        is_method,
+        call,
+        arg_vals,
+        kw_vals,
+        env,
+        helper_file=None,
+        helper_fns=None,
+        helper_ignored=None,
+    ):
+        """Evaluate a same-file or locally-imported helper function with the
+        caller's actual arguments, propagating both its return lag and any
+        in-place DataFrame column updates back to the caller."""
         if fn_key in self._call_stack or len(self._call_stack) >= MAX_CALL_DEPTH:
             return _combine(arg_vals + kw_vals)
         params = _param_names(fn_node, is_method=is_method)
@@ -486,11 +610,21 @@ class _Linter:
                         if isinstance(k, tuple) and k[0] == caller_var:
                             sub_env[(kw.arg, k[1])] = v
         returns = []
+        prev_file = self._current_file
+        prev_fns = self.functions
+        prev_ignored = self.ignored_lines
+        if helper_file is not None:
+            self._current_file = helper_file
+            self.functions = helper_fns if helper_fns is not None else {}
+            self.ignored_lines = helper_ignored if helper_ignored is not None else set()
         self._call_stack.append(fn_key)
         try:
             self._lint_block(fn_node.body, sub_env, top_level=False, emit=False, returns=returns)
         finally:
             self._call_stack.pop()
+            self._current_file = prev_file
+            self.functions = prev_fns
+            self.ignored_lines = prev_ignored
         # Propagate any DataFrame columns assigned inside the helper back to caller_var.
         for k, v in sub_env.items():
             if isinstance(k, tuple) and k[0] in param_to_caller_var:
@@ -550,7 +684,51 @@ class _Linter:
     def _raise_if_active(self, call, base, delta, cause, kind="series"):
         if call.lineno in self.ignored_lines:
             return LagVal(0, (), kind)
+        if self._current_file and self._current_file != self.path and not cause.file:
+            cause = dataclasses.replace(cause, file=self._current_file)
         return _raise_lag(base, delta, cause, kind)
+
+    def _check_ml_split(self, call, name, env):
+        """Check scikit-learn time-series split leakage: train_test_split
+        without shuffle=False, fit(X) called before train_test_split(X, ...),
+        and non-chronological splitters like KFold / ShuffleSplit."""
+        if name == "train_test_split":
+            shuffle_node = _kw(call, "shuffle")
+            is_chrono = shuffle_node is not None and _const_bool(shuffle_node) is False
+            if not is_chrono:
+                cause = Cause(
+                    call.lineno,
+                    call.col_offset + 1,
+                    "train_test_split(...) without shuffle=False",
+                    "pass shuffle=False for chronological time-series splits, or use TimeSeriesSplit",
+                )
+                self._record(call, "train_test_split(...)", LagVal(FUTURE, (cause,), "series"), emit=self._emitting)
+            for arg in call.args:
+                if isinstance(arg, ast.Name) and ("__fitted__", arg.id) in env:
+                    fit_line, fit_col, obj_name = env[("__fitted__", arg.id)]
+                    cause = Cause(
+                        fit_line,
+                        fit_col,
+                        "%s.fit(%s) before train_test_split" % (obj_name, arg.id),
+                        "fit scalers and models only on the training split after train_test_split",
+                    )
+                    self._record(
+                        call,
+                        "train_test_split(%s, ...)" % arg.id,
+                        LagVal(FUTURE, (cause,), "series"),
+                        emit=self._emitting,
+                    )
+            return CLEAN
+        if name in NON_CHRONO_SPLITTERS:
+            cause = Cause(
+                call.lineno,
+                call.col_offset + 1,
+                "%s(...)" % name,
+                "use TimeSeriesSplit (or purged walk-forward splits) instead of %s on time series" % name,
+            )
+            self._record(call, "%s(...)" % name, LagVal(FUTURE, (cause,), "series"), emit=self._emitting)
+            return CLEAN
+        return CLEAN
 
     def _eval_call(self, call, env):
         func = call.func
@@ -571,6 +749,27 @@ class _Linter:
             ):
                 m_key = (self._current_class, method)
                 return self._eval_helper(m_key, self.methods[m_key], True, call, arg_vals, kw_vals, env)
+
+            # Cross-file imported module helper: mod.helper(...)
+            if isinstance(func.value, ast.Name) and func.value.id in self.imported_modules:
+                mod_path, mod_fns, mod_ignored = self.imported_modules[func.value.id]
+                if method in mod_fns:
+                    return self._eval_helper(
+                        ("ext", mod_path, method),
+                        mod_fns[method],
+                        False,
+                        call,
+                        arg_vals,
+                        kw_vals,
+                        env,
+                        helper_file=mod_path,
+                        helper_fns=mod_fns,
+                        helper_ignored=mod_ignored,
+                    )
+
+            # ML splitters called as module.train_test_split(...) / module.KFold(...)
+            if method == "train_test_split" or method in NON_CHRONO_SPLITTERS:
+                return self._check_ml_split(call, method, env)
 
             # Polars pl.col("name") / pl.lit(x)
             if isinstance(func.value, ast.Name) and func.value.id in ("pl", "polars"):
@@ -772,6 +971,12 @@ class _Linter:
                     return self._raise_if_active(call, recv, FUTURE, cause)
                 return _combine([recv] + arg_vals + kw_vals)
 
+            # scaler.fit(X): record fitted variable so a later train_test_split(X, ...) is caught
+            if method == "fit" and call.args and isinstance(call.args[0], ast.Name):
+                obj_name = func.value.id if isinstance(func.value, ast.Name) else "estimator"
+                env[("__fitted__", call.args[0].id)] = (call.lineno, call.col_offset + 1, obj_name)
+                return _combine([recv] + arg_vals + kw_vals)
+
             # scaler.fit_transform(X)
             if method == "fit_transform":
                 cause = Cause(
@@ -814,10 +1019,26 @@ class _Linter:
             # General method call: propagate any lag from receiver or arguments
             return _combine([recv] + arg_vals + kw_vals)
 
-        # Bare function call: same-file helper, merge_asof, or general function
+        # Bare function call: same-file helper, cross-file helper, ML split, merge_asof, or general function
         if isinstance(func, ast.Name):
             if func.id in self.functions:
                 return self._eval_helper(func.id, self.functions[func.id], False, call, arg_vals, kw_vals, env)
+            if func.id in self.imported_functions:
+                mod_path, fn_node, mod_fns, mod_ignored = self.imported_functions[func.id]
+                return self._eval_helper(
+                    ("ext", mod_path, fn_node.name),
+                    fn_node,
+                    False,
+                    call,
+                    arg_vals,
+                    kw_vals,
+                    env,
+                    helper_file=mod_path,
+                    helper_fns=mod_fns,
+                    helper_ignored=mod_ignored,
+                )
+            if func.id == "train_test_split" or func.id in NON_CHRONO_SPLITTERS:
+                return self._check_ml_split(call, func.id, env)
             if func.id == "merge_asof":
                 base = _combine(arg_vals + kw_vals)
                 direction = _kw(call, "direction")

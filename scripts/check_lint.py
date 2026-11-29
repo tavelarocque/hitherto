@@ -267,6 +267,10 @@ MUST_ALLOW = [
         'def rec(x):\n    return rec(x)\n'
         'def f(df):\n    df["ok"] = rec(df["close"])\n',
     ),
+    (
+        "summary metrics dict and Sharpe ratio",
+        'import numpy as np\ndef stats(r):\n    sharpe = r.mean() / r.std() * np.sqrt(252)\n    return {"min": float(r.min()), "max": float(r.max()), "sharpe": float(sharpe)}\n',
+    ),
 ]
 
 
@@ -410,7 +414,7 @@ def run_cli_check():
 
 PLANTED_BUGS = [
     ("shift(-k) not flagged", "if k < 0:", "if k < -999999:"),
-    ("shift(+k) repairs FUTURE", "if base.lag == FUTURE:\n        return LagVal(FUTURE, base.causes, \"series\")",
+    ("shift(+k) repairs FUTURE", "if base.lag == FUTURE:\n        return LagVal(FUTURE, base.causes, base.kind)",
      "if base.lag == FUTURE:\n        return LagVal(0, (), \"series\")"),
     ("rolling(center=True) ignored", "if center is not None and _const_bool(center) is True:", "if False:"),
     ("whole-series methods ignored", "if method in WHOLE_SERIES_METHODS:", "if False:"),
@@ -430,6 +434,8 @@ PLANTED_BUGS = [
     ("class method interprocedural lookup disabled", "and (self._current_class, method) in self.methods", "and False"),
     ("in-place DataFrame helper column propagation disabled", "if isinstance(k, tuple) and k[0] in param_to_caller_var:", "if False:"),
     ("interprocedural repair helper return ignored", "if not returns:\n            return CLEAN", "if True:\n            return CLEAN"),
+    ("summary reduction exemption broken", "return self.kind in (\"series\", \"window\") and (self.lag == FUTURE or self.lag > 0)", "return self.lag == FUTURE or self.lag > 0"),
+    ("scalar math on np.sqrt treated as series", "and func.value.id in (\"np\", \"numpy\", \"math\")", "and False"),
 ]
 
 

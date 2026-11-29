@@ -68,9 +68,12 @@ class LagVal:
     """Abstract availability value of a Python expression.
 
     kind is one of:
-      "series"  a pandas Series, DataFrame, or derived value
-      "window"  a Rolling, Expanding, EWM, or Resampler object
-      "scalar"  a Python literal (number, string, container)
+      "series"     a pandas Series, DataFrame, or derived time-series value
+      "window"     a Rolling, Expanding, EWM, or Resampler object
+      "reduction"  a whole-series scalar reduction (e.g. s.min(), np.mean(s));
+                   harmless as a summary metric, leaky once broadcast onto a
+                   Series or assigned to a DataFrame column
+      "scalar"     a Python literal (number, string, container)
     """
 
     lag: object = 0  # int or FUTURE
@@ -79,7 +82,7 @@ class LagVal:
 
     @property
     def is_leaky(self):
-        return self.lag == FUTURE or self.lag > 0
+        return self.kind in ("series", "window") and (self.lag == FUTURE or self.lag > 0)
 
 
 CLEAN = LagVal(0, (), "series")
@@ -105,9 +108,28 @@ def _dedup_causes(causes):
     return tuple(out)
 
 
+def _as_series(v):
+    """Promote a whole-series reduction to a leaky series (used when broadcast
+    onto a Series or assigned to a DataFrame column)."""
+    if v.kind == "reduction":
+        return LagVal(FUTURE, v.causes, "series")
+    return v
+
+
 def _max_lag(a, b):
-    """Combine two expressions: take the later lag and keep the causes of
-    the later side (or both when equally late)."""
+    """Combine two expressions in an arithmetic/comparison operation.
+
+    Combining a whole-series reduction with a Series broadcasts the scalar
+    across every row, turning it into a `future` Series leak. Combining two
+    reductions (or a reduction and a scalar) keeps it as a reduction.
+    """
+    if a.kind == "reduction" and b.kind == "reduction":
+        return LagVal(FUTURE, _dedup_causes(a.causes + b.causes), "reduction")
+    if a.kind == "reduction" and b.kind == "scalar":
+        return a
+    if b.kind == "reduction" and a.kind == "scalar":
+        return b
+    a, b = _as_series(a), _as_series(b)
     if a.lag == FUTURE and b.lag == FUTURE:
         return LagVal(FUTURE, _dedup_causes(a.causes + b.causes), "series")
     if a.lag == FUTURE:
@@ -122,10 +144,24 @@ def _max_lag(a, b):
 
 
 def _combine(vals):
-    acc = CLEAN
-    for v in vals:
-        acc = _max_lag(acc, v)
-    return acc
+    """Combine values across function arguments or container elements without
+    broadcasting a summary reduction onto an unrelated series."""
+    vals = list(vals)
+    leaky = [v for v in vals if v.is_leaky]
+    if leaky:
+        acc = leaky[0]
+        for v in leaky[1:]:
+            acc = _max_lag(acc, v)
+        return acc
+    if vals and all(v.kind in ("scalar", "reduction") for v in vals):
+        reds = [v for v in vals if v.kind == "reduction"]
+        if reds:
+            causes = ()
+            for r in reds:
+                causes += r.causes
+            return LagVal(FUTURE, _dedup_causes(causes), "reduction")
+        return SCALAR
+    return CLEAN
 
 
 def _raise_lag(base, delta, cause, kind="series"):
@@ -144,7 +180,7 @@ def _raise_lag(base, delta, cause, kind="series"):
 def _lower_lag(base, by):
     """Lower a finite lag by `by` (> 0). Cannot repair `FUTURE`."""
     if base.lag == FUTURE:
-        return LagVal(FUTURE, base.causes, "series")
+        return LagVal(FUTURE, base.causes, base.kind)
     new_lag = base.lag - by
     causes = base.causes if new_lag > 0 else ()
     return LagVal(new_lag, causes, "series")
@@ -333,6 +369,7 @@ class _Linter:
     def _bind_target(self, stmt, target, val, env, top_level, emit):
         col_key = _col_key(target)
         if col_key is not None:
+            val = _as_series(val)
             env[col_key] = val
             self._record(stmt, "%s[%r]" % col_key, val, emit=emit)
             return
@@ -400,8 +437,10 @@ class _Linter:
         if isinstance(node, ast.BoolOp):
             return _combine(self._eval(v, env) for v in node.values)
         if isinstance(node, ast.Compare):
-            vals = [self._eval(node.left, env)] + [self._eval(c, env) for c in node.comparators]
-            return _combine(vals)
+            acc = self._eval(node.left, env)
+            for c in node.comparators:
+                acc = _max_lag(acc, self._eval(c, env))
+            return acc
         if isinstance(node, ast.IfExp):
             return _combine([
                 self._eval(node.test, env),
@@ -485,7 +524,7 @@ class _Linter:
                         "whole-series %s.%s()" % (func.value.id, method),
                         "use a rolling or expanding %s instead of reducing over the whole series" % method,
                     )
-                    return _raise_lag(target, FUTURE, cause)
+                    return _raise_lag(target, FUTURE, cause, kind="reduction")
                 return SCALAR
 
             # pd.Series(data, ...) / pd.DataFrame(data, ...)
@@ -606,12 +645,21 @@ class _Linter:
                     "use .rolling(w).%s() or .expanding().%s() instead of .%s() over the whole series"
                     % (method, method, method),
                 )
-                return _raise_lag(recv, FUTURE, cause)
+                return _raise_lag(recv, FUTURE, cause, kind="reduction")
 
             # Any other method on a window returns a Series
             if recv.kind == "window":
                 combined = _combine([recv] + arg_vals + kw_vals)
                 return LagVal(combined.lag, combined.causes, "series")
+
+            # Scalar math on pure scalar arguments (e.g. np.sqrt(252), math.log(2))
+            if (
+                isinstance(func.value, ast.Name)
+                and func.value.id in ("np", "numpy", "math")
+                and (arg_vals or kw_vals)
+                and all(v.kind == "scalar" for v in arg_vals + kw_vals)
+            ):
+                return SCALAR
 
             # General method call: propagate any lag from receiver or arguments
             return _combine([recv] + arg_vals + kw_vals)
@@ -635,7 +683,7 @@ class _Linter:
                 return base
             if func.id in ("min", "max", "sum", "len", "abs", "round", "int", "float", "str", "bool"):
                 combined = _combine(arg_vals + kw_vals)
-                return combined if combined.is_leaky else SCALAR
+                return combined if (combined.is_leaky or combined.kind == "reduction") else SCALAR
             return _combine(arg_vals + kw_vals)
 
         return _combine(arg_vals + kw_vals)

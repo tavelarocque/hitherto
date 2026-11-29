@@ -306,7 +306,7 @@ The changed-future test holds two things fixed: the moment the sample as a whole
 
 A feature free of look-ahead is not a good feature. On a thinly traded stock the example pipeline is mostly zeros, or with a minimum count mostly missing. A minimum count is a number of values and says nothing about how they are spread in time, and bars and z-scores have none.
 
-Programs with many stocks have run on one real day of 200 stocks and nothing larger. That run takes about eight seconds and its check about 3 GB of memory, and all 2,301 stocks of the day were not tried. The 200 are themselves chosen with hindsight, since a stock is a candidate only if it trades that day, and that choice is made in a script where the checker cannot see it. The argument that the rows of a panel do not leak is on paper, and the first drafts of those definitions were wrong six times before the tests and the real day agreed.
+Programs with many stocks have run on one real day: the 200-stock check runs in a few seconds against a hand-written table, and all 2,301 NASDAQ common stocks that traded on 30 January 2020 ran in 50.35 seconds with 6.69 GB peak memory on an 8 GB machine (358,787,861 rows; one changed-future cut checked). That is still one day of one exchange, and the stocks included are chosen by what traded that day, outside the checker. The argument that the rows of a panel do not leak is on paper, and the first drafts of those definitions were wrong six times before the tests and the real day agreed.
 
 A universe built from the whole sample is refused in a feature. That is the only kind of survivorship caught. Which symbols a panel holds comes from the data and is outside the checker: a file of survivors gives a panel of survivors, and a universe input with a false declared lag is believed.
 
@@ -481,6 +481,7 @@ LICENSE               MIT
 | `26-minmax-and-a-shipped-leak.md` | `minmax`, a leak from four published strategies, and a measurement whose own average looked ahead |
 | `27-sums-of-its-own.md` | A newer pandas that rounds a bar's sum by what comes later, and a runtime that adds bars up itself |
 | `28-a-leak-in-a-library.md` | A changed-future test of 355 indicators, a leak in finta's StochRSI, and what it does to a rule built on it |
+| `29-full-universe-and-linter.md` | All 2,301 NASDAQ stocks on an 8 GB machine, the Python/pandas look-ahead linter, and version 0.1.0 |
 
 ## Licence
 

@@ -20,9 +20,12 @@ helpers and in-place DataFrame column mutations.
 import ast
 import dataclasses
 import io
+import json
 import os
 import re
 import tokenize
+
+from .version import VERSION
 
 FUTURE = "future"
 
@@ -47,7 +50,7 @@ NUMPY_WHOLE_FUNCS = frozenset({
 CAUSAL_WINDOW_METHODS = frozenset({"rolling", "expanding", "ewm"})
 
 # Methods that copy future observations backward into earlier gaps.
-BACKFILL_METHODS = frozenset({"bfill", "backfill"})
+BACKFILL_METHODS = frozenset({"bfill", "backfill", "backward_fill", "interpolate"})
 
 # Directories skipped during recursive directory linting.
 SKIP_DIRS = frozenset({
@@ -326,6 +329,7 @@ class _Linter:
         self._current_class = None
         self._current_func = None
         self._call_stack = []
+        self._emitting = True
 
     def _node_ignored(self, node):
         if not self.ignored_lines:
@@ -370,6 +374,14 @@ class _Linter:
         return self.findings
 
     def _lint_block(self, stmts, env, top_level=False, emit=True, returns=None):
+        prev_emitting = self._emitting
+        self._emitting = emit
+        try:
+            self._lint_stmts(stmts, env, top_level=top_level, emit=emit, returns=returns)
+        finally:
+            self._emitting = prev_emitting
+
+    def _lint_stmts(self, stmts, env, top_level=False, emit=True, returns=None):
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if not emit:
@@ -560,6 +572,48 @@ class _Linter:
                 m_key = (self._current_class, method)
                 return self._eval_helper(m_key, self.methods[m_key], True, call, arg_vals, kw_vals, env)
 
+            # Polars pl.col("name") / pl.lit(x)
+            if isinstance(func.value, ast.Name) and func.value.id in ("pl", "polars"):
+                if method == "col" and call.args:
+                    cname = _const_str(call.args[0])
+                    if cname is not None and ("__pl_col__", cname) in env:
+                        return env[("__pl_col__", cname)]
+                    return CLEAN
+                if method == "lit":
+                    return _combine(arg_vals + kw_vals) if (arg_vals or kw_vals) else SCALAR
+
+            # Polars df.with_columns(...)
+            if method == "with_columns":
+                df_name = func.value.id if isinstance(func.value, ast.Name) else "df"
+                call_ignored = self._node_ignored(call)
+                entries = []
+                for arg in call.args:
+                    if isinstance(arg, (ast.List, ast.Tuple)):
+                        for elt in arg.elts:
+                            entries.append((None, elt))
+                    else:
+                        entries.append((None, arg))
+                for kw in call.keywords:
+                    if kw.arg is not None:
+                        entries.append((kw.arg, kw.value))
+                for explicit_name, expr_node in entries:
+                    col_name = explicit_name
+                    if (
+                        col_name is None
+                        and isinstance(expr_node, ast.Call)
+                        and isinstance(expr_node.func, ast.Attribute)
+                        and expr_node.func.attr == "alias"
+                        and expr_node.args
+                    ):
+                        col_name = _const_str(expr_node.args[0])
+                    val = _as_series(self._eval(expr_node, env))
+                    if col_name is not None:
+                        env[("__pl_col__", col_name)] = val
+                        env[(df_name, col_name)] = val
+                    target_desc = "%s[%r]" % (df_name, col_name) if col_name is not None else "%s.with_columns(...)" % df_name
+                    self._record(expr_node, target_desc, val, emit=(self._emitting and not call_ignored), label_name=col_name)
+                return recv
+
             # pd.merge_asof(..., direction="forward" | "nearest")
             if method == "merge_asof":
                 base = _combine(arg_vals + kw_vals)
@@ -571,6 +625,21 @@ class _Linter:
                         call.col_offset + 1,
                         'merge_asof(..., direction="%s")' % dir_str,
                         'use direction="backward" so each row only sees observations at or before its timestamp',
+                    )
+                    return self._raise_if_active(call, base, FUTURE, cause)
+                return base
+
+            # Polars df.join_asof(..., strategy="forward" | "nearest")
+            if method == "join_asof":
+                base = _combine([recv] + arg_vals + kw_vals)
+                strategy = _kw(call, "strategy")
+                strat_str = _const_str(strategy) if strategy is not None else None
+                if strat_str in ("forward", "nearest"):
+                    cause = Cause(
+                        call.lineno,
+                        call.col_offset + 1,
+                        'join_asof(..., strategy="%s")' % strat_str,
+                        'use strategy="backward" so each row only sees observations at or before its timestamp',
                     )
                     return self._raise_if_active(call, base, FUTURE, cause)
                 return base
@@ -598,9 +667,9 @@ class _Linter:
             if isinstance(func.value, ast.Name) and func.value.id in ("pd", "pandas") and method in ("Series", "DataFrame"):
                 return _combine(arg_vals + kw_vals)
 
-            # s.shift(k)
+            # s.shift(k) (pandas `periods=` or Polars `n=`)
             if method == "shift":
-                k_node = call.args[0] if call.args else _kw(call, "periods")
+                k_node = call.args[0] if call.args else (_kw(call, "periods") or _kw(call, "n"))
                 k = _const_int(k_node) if k_node is not None else 1
                 if k is None:
                     return recv
@@ -616,9 +685,9 @@ class _Linter:
                     return _lower_lag(recv, k)
                 return recv
 
-            # s.diff(k) / s.pct_change(k)
+            # s.diff(k) / s.pct_change(k) (pandas `periods=` or Polars `n=`)
             if method in ("diff", "pct_change"):
-                k_node = call.args[0] if call.args else _kw(call, "periods")
+                k_node = call.args[0] if call.args else (_kw(call, "periods") or _kw(call, "n"))
                 k = _const_int(k_node) if k_node is not None else 1
                 if k is not None and k < 0:
                     cause = Cause(
@@ -685,6 +754,20 @@ class _Linter:
                         call.col_offset + 1,
                         'fillna(method="%s")' % m_str,
                         "use .ffill() or fillna(0) instead of backward fill",
+                    )
+                    return self._raise_if_active(call, recv, FUTURE, cause)
+                return _combine([recv] + arg_vals + kw_vals)
+
+            # Polars expr.fill_null(strategy="backward")
+            if method == "fill_null":
+                s_node = _kw(call, "strategy")
+                s_str = _const_str(s_node) if s_node is not None else None
+                if s_str == "backward":
+                    cause = Cause(
+                        call.lineno,
+                        call.col_offset + 1,
+                        'fill_null(strategy="backward")',
+                        'use strategy="forward" or a constant fill instead of backward fill',
                     )
                     return self._raise_if_active(call, recv, FUTURE, cause)
                 return _combine([recv] + arg_vals + kw_vals)
@@ -798,33 +881,126 @@ def lint_path(path, ignore_labels=False):
     return findings
 
 
-def run(path, ignore_labels=False):
+def format_json(findings, errors=None):
+    """Render findings and syntax errors as a JSON string."""
+    payload = {
+        "tool": "hitherto",
+        "version": VERSION,
+        "findings": [
+            {
+                "path": f.path,
+                "line": f.line,
+                "col": f.col,
+                "target": f.target,
+                "lag": f.lag,
+                "lag_text": lag_text(f.lag),
+                "causes": [
+                    {"line": c.line, "col": c.col, "what": c.what, "hint": c.hint}
+                    for c in f.causes
+                ],
+            }
+            for f in findings
+        ],
+        "errors": list(errors or []),
+    }
+    return json.dumps(payload, indent=2) + "\n"
+
+
+def format_sarif(findings, errors=None):
+    """Render findings as a SARIF 2.1.0 JSON string for GitHub Code Scanning
+    and editor diagnostics."""
+    rules = [
+        {
+            "id": "HTO001",
+            "name": "LookAheadFinite",
+            "shortDescription": {"text": "Finite look-ahead bias in time-series expression"},
+        },
+        {
+            "id": "HTO002",
+            "name": "LookAheadWholeSeries",
+            "shortDescription": {"text": "Whole-series look-ahead bias in time-series expression"},
+        },
+        {
+            "id": "HTO000",
+            "name": "PythonSyntaxError",
+            "shortDescription": {"text": "Python syntax error while parsing file"},
+        },
+    ]
+    results = []
+    for f in findings:
+        rule_id = "HTO002" if f.lag == FUTURE else "HTO001"
+        parts = ["%s reads the future (lag %s)" % (f.target, lag_text(f.lag))]
+        for c in f.causes:
+            parts.append("cause: %s at %d:%d (%s)" % (c.what, c.line, c.col, c.hint))
+        results.append({
+            "ruleId": rule_id,
+            "level": "error",
+            "message": {"text": "; ".join(parts)},
+            "locations": [
+                {
+                    "physicalLocation": {
+                        "artifactLocation": {"uri": f.path.replace("\\", "/")},
+                        "region": {"startLine": f.line, "startColumn": f.col},
+                    }
+                }
+            ],
+        })
+    for err in errors or []:
+        results.append({
+            "ruleId": "HTO000",
+            "level": "error",
+            "message": {"text": err},
+        })
+    sarif = {
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "hitherto",
+                        "version": VERSION,
+                        "rules": rules,
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }
+    return json.dumps(sarif, indent=2) + "\n"
+
+
+def run(paths, ignore_labels=False, fmt="text"):
     """CLI entry point matching lexer/parser/checker/emit: returns
-    (stdout_text, stderr_text, exit_code). Accepts a `.py` file or a
-    directory."""
-    path_str = str(path)
-    if os.path.isdir(path_str):
-        files = list(_iter_python_files(path_str))
-        findings = []
-        errors = []
-        for fpath in files:
-            try:
-                findings.extend(lint_file(fpath, ignore_labels=ignore_labels))
-            except SyntaxError as err:
-                errors.append(
-                    "%s:%d:%d: error: Python syntax error: %s"
-                    % (fpath, err.lineno or 1, err.offset or 1, err.msg)
-                )
-        if not findings and not errors:
-            return "%s: scanned %d Python file%s, no look-ahead leaks found\n" % (
-                path_str, len(files), "" if len(files) == 1 else "s"
-            ), "", 0
-        lines = errors + [f.format() for f in findings]
-        return "", "\n".join(lines) + "\n", 1
-    try:
-        findings = lint_file(path_str, ignore_labels=ignore_labels)
-    except SyntaxError as err:
-        return "", "%s:%d:%d: error: Python syntax error: %s\n" % (path_str, err.lineno or 1, err.offset or 1, err.msg), 1
-    if not findings:
-        return "%s: no look-ahead leaks found\n" % path_str, "", 0
-    return "", "\n".join(f.format() for f in findings) + "\n", 1
+    (stdout_text, stderr_text, exit_code). Accepts a single `.py` file,
+    a directory, or a sequence of files/directories."""
+    if isinstance(paths, (str, os.PathLike)):
+        path_list = [str(paths)]
+    else:
+        path_list = [str(p) for p in paths]
+    files = []
+    for p in path_list:
+        files.extend(_iter_python_files(p))
+    findings = []
+    errors = []
+    for fpath in files:
+        try:
+            findings.extend(lint_file(fpath, ignore_labels=ignore_labels))
+        except SyntaxError as err:
+            errors.append(
+                "%s:%d:%d: error: Python syntax error: %s"
+                % (fpath, err.lineno or 1, err.offset or 1, err.msg)
+            )
+    code = 0 if (not findings and not errors) else 1
+    if fmt == "json":
+        return format_json(findings, errors=errors), "", code
+    if fmt == "sarif":
+        return format_sarif(findings, errors=errors), "", code
+    if code == 0:
+        if len(path_list) == 1 and os.path.isfile(path_list[0]):
+            return "%s: no look-ahead leaks found\n" % path_list[0], "", 0
+        label = path_list[0] if len(path_list) == 1 else "hitherto"
+        return "%s: scanned %d Python file%s, no look-ahead leaks found\n" % (
+            label, len(files), "" if len(files) == 1 else "s"
+        ), "", 0
+    lines = errors + [f.format() for f in findings]
+    return "", "\n".join(lines) + "\n", 1

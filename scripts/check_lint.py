@@ -18,6 +18,7 @@ Usage, from the repo root:
     python3 scripts/check_lint.py
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -212,6 +213,54 @@ MUST_CATCH = [
         1,
         ("shift(-1)",),
     ),
+    (
+        "polars with_columns negative shift alias",
+        'import polars as pl\ndef f(df):\n    return df.with_columns(pl.col("close").shift(-1).alias("y"))\n',
+        1,
+        ("shift(-1)",),
+    ),
+    (
+        "polars with_columns keyword shift n=-2",
+        'import polars as pl\ndef f(df):\n    return df.with_columns(bad=pl.col("close").shift(n=-2))\n',
+        2,
+        ("shift(-2)",),
+    ),
+    (
+        "polars whole-column minmax in with_columns",
+        'import polars as pl\ndef f(df):\n    return df.with_columns(((pl.col("rsi") - pl.col("rsi").min()) / (pl.col("rsi").max() - pl.col("rsi").min())).rolling_mean(14).alias("stochrsi"))\n',
+        "future",
+        ("whole-series .min()", "whole-series .max()"),
+    ),
+    (
+        "polars backward_fill",
+        'import polars as pl\ndef f(df):\n    return df.with_columns(x=pl.col("close").backward_fill())\n',
+        "future",
+        (".backward_fill()",),
+    ),
+    (
+        "polars fill_null strategy=backward",
+        'import polars as pl\ndef f(df):\n    return df.with_columns(x=pl.col("close").fill_null(strategy="backward"))\n',
+        "future",
+        ('fill_null(strategy="backward")',),
+    ),
+    (
+        "polars join_asof strategy=forward",
+        'def f(a, b):\n    return a.join_asof(b, on="ts", strategy="forward")\n',
+        "future",
+        ('join_asof(..., strategy="forward")',),
+    ),
+    (
+        "interpolate reads future across gaps",
+        'def f(df):\n    df["x"] = df["close"].interpolate()\n',
+        "future",
+        (".interpolate()",),
+    ),
+    (
+        "polars multi-step column propagation with partial repair",
+        'import polars as pl\ndef f(df):\n    df = df.with_columns(a=pl.col("close").shift(-2))\n    df = df.with_columns(b=pl.col("a").shift(1))\n    return df\n',
+        1,
+        ("shift(-2)",),
+    ),
 ]
 
 MUST_ALLOW = [
@@ -295,6 +344,26 @@ MUST_ALLOW = [
         "inline ignore on multiline return statement",
         'def f(s):\n    return (\n        (s - s.min()) / (s.max() - s.min())\n    )  # hitherto: ignore\n',
     ),
+    (
+        "polars causal rolling, ewm, forward_fill, and backward join_asof",
+        'import polars as pl\ndef f(df, other):\n'
+        '    df = df.with_columns(\n'
+        '        ma=pl.col("close").rolling_mean(20),\n'
+        '        ema=pl.col("close").ewm_mean(span=10),\n'
+        '        filled=pl.col("close").forward_fill().fill_null(strategy="forward"),\n'
+        '        ret=pl.col("close").pct_change(1),\n'
+        '        d=pl.col("close").diff(1),\n'
+        '    )\n'
+        '    return df.join_asof(other, on="ts", strategy="backward")\n',
+    ),
+    (
+        "polars repaired shift",
+        'import polars as pl\ndef f(df):\n    return df.with_columns(ok=pl.col("close").shift(-2).shift(2))\n',
+    ),
+    (
+        "polars inline ignore on with_columns",
+        'import polars as pl\ndef f(df):\n    return df.with_columns(adj=pl.col("close").shift(-1))  # hitherto: ignore\n',
+    ),
 ]
 
 
@@ -335,6 +404,16 @@ def run_unit_cases(lint_fn):
     reused = lint_fn(label_reused_src, path="<test>", ignore_labels=True)
     if len(reused) != 1 or reused[0].target != "df['signal']":
         return "ignore_labels=True must still flag feature reusing a label: %r" % (reused,)
+    pl_label_src = (
+        'import polars as pl\n'
+        'def f(df):\n'
+        '    df = df.with_columns(fwd_ret=pl.col("close").shift(-1))\n'
+        '    df = df.with_columns(signal=pl.col("fwd_ret") * 2)\n'
+        '    return df\n'
+    )
+    pl_reused = lint_fn(pl_label_src, path="<test>", ignore_labels=True)
+    if len(pl_reused) != 1 or pl_reused[0].target != "df['signal']":
+        return "ignore_labels=True on Polars must still flag feature reusing a label: %r" % (pl_reused,)
     return None
 
 
@@ -465,6 +544,36 @@ def run_cli_check():
                                        cwd=ROOT, capture_output=True, text=True)
             if p_lbl_ign.returncode != 0:
                 return "CLI %r failed: rc=%d err=%r" % (args, p_lbl_ign.returncode, p_lbl_ign.stderr)
+
+        # --format json and --format sarif
+        p_json = subprocess.run([sys.executable, "-m", "hitherto", "--lint", "--format", "json", leak_path],
+                                cwd=ROOT, capture_output=True, text=True)
+        if p_json.returncode != 1:
+            return "CLI --format json failed: rc=%d err=%r" % (p_json.returncode, p_json.stderr)
+        parsed_json = json.loads(p_json.stdout)
+        if parsed_json.get("tool") != "hitherto" or len(parsed_json.get("findings", [])) != 1:
+            return "CLI --format json unexpected payload: %r" % (parsed_json,)
+
+        p_sarif = subprocess.run([sys.executable, "-m", "hitherto", "--lint", "--format=sarif", leak_path],
+                                 cwd=ROOT, capture_output=True, text=True)
+        if p_sarif.returncode != 1:
+            return "CLI --format=sarif failed: rc=%d err=%r" % (p_sarif.returncode, p_sarif.stderr)
+        parsed_sarif = json.loads(p_sarif.stdout)
+        if (
+            parsed_sarif.get("version") != "2.1.0"
+            or parsed_sarif["runs"][0]["results"][0]["ruleId"] != "HTO002"
+        ):
+            return "CLI --format=sarif unexpected payload: %r" % (parsed_sarif,)
+
+        # Multi-path CLI (as invoked by pre-commit)
+        p_multi_ok = subprocess.run([sys.executable, "-m", "hitherto", "--lint", clean_path, clean_path],
+                                    cwd=ROOT, capture_output=True, text=True)
+        if p_multi_ok.returncode != 0 or "scanned 2 Python files" not in p_multi_ok.stdout:
+            return "CLI multi-path clean failed: rc=%d out=%r" % (p_multi_ok.returncode, p_multi_ok.stdout)
+        p_multi_bad = subprocess.run([sys.executable, "-m", "hitherto", "--lint", clean_path, leak_path],
+                                     cwd=ROOT, capture_output=True, text=True)
+        if p_multi_bad.returncode != 1 or "whole-series .min()" not in p_multi_bad.stderr:
+            return "CLI multi-path leaky failed: rc=%d err=%r" % (p_multi_bad.returncode, p_multi_bad.stderr)
     return None
 
 
@@ -497,6 +606,10 @@ PLANTED_BUGS = [
     ("inline ignore on statement broken", "if self._node_ignored(node):", "if False:"),
     ("inline ignore on operation broken", "if call.lineno in self.ignored_lines:", "if False:"),
     ("ignore_labels option broken", "if self.ignore_labels and label_name is not None and _is_label_name(label_name):", "if False:"),
+    ("polars join_asof forward not flagged", "if method == \"join_asof\":", "if False:"),
+    ("polars fill_null backward not flagged", "if method == \"fill_null\":", "if False:"),
+    ("polars with_columns tracking broken", "if method == \"with_columns\":", "if False:"),
+    ("polars pl.col column lookup broken", "if cname is not None and (\"__pl_col__\", cname) in env:", "if False:"),
 ]
 
 
@@ -509,7 +622,7 @@ def run_planted_bugs():
         if count != 1:
             return "planted bug %r matched %d times in hitherto/lint.py (must match once)" % (desc, count)
         mutated = original.replace(old, new, 1)
-        ns = {}
+        ns = {"__package__": "hitherto", "__name__": "hitherto.linter"}
         exec(compile(mutated, "<mutated lint.py>", "exec"), ns)
         err = run_unit_cases(ns["lint"])
         if err is None:

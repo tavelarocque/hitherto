@@ -1,0 +1,7 @@
+- id: hitherto-lint
+  name: hitherto look-ahead linter
+  description: Check Python, pandas, and Polars files for time-series look-ahead bias.
+  entry: hitherto --lint
+  language: python
+  types: [python]
+  require_serial: false

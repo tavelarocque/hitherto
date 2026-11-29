@@ -12,6 +12,8 @@ from . import linter as _lint
 from . import parser as _parser
 
 Finding = _lint.Finding
+format_json = _lint.format_json
+format_sarif = _lint.format_sarif
 lint = _lint.lint
 lint_file = _lint.lint_file
 lint_path = _lint.lint_path

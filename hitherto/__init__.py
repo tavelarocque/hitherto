@@ -18,10 +18,22 @@ A program that is refused raises `hitherto.CompileError`, whose text is
 the message the command line prints: where, what, the cause and a hint.
 """
 
-from .api import CompileError, Finding, Program, check, compile, compile_file, lint, lint_file, lint_path  # noqa: A004
+from .api import (  # noqa: A004
+    CompileError,
+    Finding,
+    Program,
+    check,
+    compile,
+    compile_file,
+    format_json,
+    format_sarif,
+    lint,
+    lint_file,
+    lint_path,
+)
 from .version import VERSION as __version__
 
 __all__ = [
     "CompileError", "Finding", "Program", "check", "compile", "compile_file",
-    "lint", "lint_file", "lint_path", "__version__",
+    "format_json", "format_sarif", "lint", "lint_file", "lint_path", "__version__",
 ]

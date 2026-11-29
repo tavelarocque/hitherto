@@ -32,14 +32,45 @@ def main(arguments=None):
         "--lint": linter.run,
     }
     out_path = None
-    if len(arguments) == 2 and arguments[0] in modes:
-        action, path = modes[arguments[0]], arguments[1]
-    elif len(arguments) == 3 and arguments[0] == "--lint" and "--ignore-labels" in arguments[1:]:
-        rest = [a for a in arguments[1:] if a != "--ignore-labels"]
-        if len(rest) != 1:
+    if arguments and arguments[0] == "--lint":
+        ignore_labels = False
+        fmt = "text"
+        paths = []
+        i = 1
+        while i < len(arguments):
+            arg = arguments[i]
+            if arg == "--ignore-labels":
+                ignore_labels = True
+            elif arg == "--format":
+                if i + 1 >= len(arguments) or arguments[i + 1] not in ("text", "json", "sarif"):
+                    sys.stderr.write(USAGE)
+                    return 2
+                fmt = arguments[i + 1]
+                i += 1
+            elif arg.startswith("--format="):
+                fmt = arg.split("=", 1)[1]
+                if fmt not in ("text", "json", "sarif"):
+                    sys.stderr.write(USAGE)
+                    return 2
+            elif arg.startswith("-"):
+                sys.stderr.write(USAGE)
+                return 2
+            else:
+                paths.append(arg)
+            i += 1
+        if not paths:
             sys.stderr.write(USAGE)
             return 2
-        action, path = (lambda p: linter.run(p, ignore_labels=True)), rest[0]
+        for p in paths:
+            if not os.path.exists(p):
+                sys.stderr.write("hitherto: no such file: %s\n" % p)
+                return 2
+        stdout_text, stderr_text, code = linter.run(paths, ignore_labels=ignore_labels, fmt=fmt)
+        sys.stderr.buffer.write(stderr_text.encode("utf-8"))
+        sys.stdout.buffer.write(stdout_text.encode("utf-8"))
+        return code
+    if len(arguments) == 2 and arguments[0] in modes:
+        action, path = modes[arguments[0]], arguments[1]
     elif len(arguments) == 1:
         action, path = emit.run, arguments[0]
     elif len(arguments) == 3 and arguments[1] == "-o":

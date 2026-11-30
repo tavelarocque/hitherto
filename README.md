@@ -173,7 +173,7 @@ out["features"]["ret"]
 print(program.python)              # the pandas it compiled to
 ```
 
-A program that reads the future raises `hitherto.CompileError`, and its text is the message shown above: where, what, the cause and a hint. Nothing is generated for it. From a shell, `hitherto file.hto` prints the Python and `hitherto --check file.hto` prints each name's type.
+A program that reads the future raises `hitherto.CompileError`, and its text is the message shown above: where, what, the cause and a hint. Nothing is generated for it. From a shell, `hitherto file.hto` prints pandas Python, `hitherto --backend polars file.hto` prints Polars Python (`hitherto.compile(..., backend="polars")`), `hitherto --check file.hto` prints each name's type, and `hitherto --lsp` starts a zero-dependency Language Server Protocol server over stdio for live `.py` and `.hto` diagnostics.
 
 There are two compilers here and they are held to each other. `htoc` is written in OCaml and was built first. The package `hitherto` is the same four stages in Python. On every program the two must print the same tokens, the same tree, the same types, the same error at the same place and the same Python, to the character. `docs/23-a-second-generator.md` and `docs/24-a-package.md` have how.
 
@@ -219,6 +219,7 @@ Every stream carries an availability lag in its type: how long after a row's tim
 | `zscore(s, full_sample)` | `future` |
 | `minmax(s, expanding)` | Unchanged |
 | `minmax(s, full_sample)` | `future` |
+| `ewm(s, halflife, mean \| std)` | Unchanged |
 | `fill(s, x)`, x a number | Unchanged |
 | `fill(s, b)`, b a stream (same grid) | The larger of the two lags |
 | Any of the above on a `Panel` | The same rule, for each symbol |
@@ -484,6 +485,7 @@ LICENSE               MIT
 | `28-a-leak-in-a-library.md` | A changed-future test of 355 indicators, a leak in finta's StochRSI, and what it does to a rule built on it |
 | `29-full-universe-and-linter.md` | All 2,301 NASDAQ stocks on an 8 GB machine, the Python/pandas look-ahead linter, and version 0.1.0 |
 | `30-polars-ml-and-ci.md` | Polars rules, cross-file helper tracing, ML split checks, JSON/SARIF output, pre-commit, and version 0.2.0 |
+| `31-lsp-ewm-and-polars-backend.md` | Zero-dependency LSP server (`--lsp`), `ewm(s, halflife, mean \| std)`, Polars codegen backend (`--backend polars`), and version 0.3.0 |
 
 ## Licence
 

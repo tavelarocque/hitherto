@@ -11,6 +11,9 @@ license = { text = "MIT" }
 authors = [{ name = "Tave La Rocque" }]
 requires-python = ">=3.11"
 dependencies = ["pandas>=2.3"]
+
+[project.optional-dependencies]
+polars = ["polars>=1.0"]
 keywords = ["time-series", "look-ahead", "quant", "backtesting", "pandas", "compiler", "static-analysis", "linter"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -41,7 +44,7 @@ hitherto = "hitherto.__main__:main"
 # same name.
 [tool.setuptools]
 packages = ["hitherto"]
-py-modules = ["hto_rt"]
+py-modules = ["hto_rt", "hto_rt_polars"]
 
 [tool.setuptools.package-dir]
 "" = "runtime"

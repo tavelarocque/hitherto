@@ -68,6 +68,10 @@ jobs:
         run: python scripts/check_package.py
       - name: the static Python/pandas linter
         run: python scripts/check_lint.py
+      - name: the LSP server
+        run: python scripts/check_lsp.py
+      - name: the Polars backend
+        run: python scripts/check_polars_backend.py
 
   # What someone without OCaml gets: pip install, then compile and run.
   python-only:
@@ -94,3 +98,7 @@ jobs:
         run: python scripts/check_without_ocaml.py --installed
       - name: static Python/pandas linter
         run: python scripts/check_lint.py
+      - name: LSP server
+        run: python scripts/check_lsp.py
+      - name: Polars backend
+        run: python scripts/check_polars_backend.py

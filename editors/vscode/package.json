@@ -1,0 +1,75 @@
+{
+  "name": "hitherto",
+  "displayName": "Hitherto Look-Ahead Linter & Language",
+  "description": "Live look-ahead bias diagnostics for Python (pandas, Polars, scikit-learn) and Hitherto (.hto) pipelines via hitherto --lsp.",
+  "version": "0.3.0",
+  "publisher": "tavelarocque",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Linters",
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:python",
+    "onLanguage:hitherto"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "hitherto",
+        "aliases": [
+          "Hitherto",
+          "hto"
+        ],
+        "extensions": [
+          ".hto"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "hitherto",
+        "scopeName": "source.hitherto",
+        "path": "./syntaxes/hitherto.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Hitherto",
+      "properties": {
+        "hitherto.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable Hitherto look-ahead diagnostics."
+        },
+        "hitherto.command": {
+          "type": "string",
+          "default": "hitherto",
+          "description": "Executable to launch the Hitherto LSP server (e.g. 'hitherto' or path to a venv python)."
+        },
+        "hitherto.args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "--lsp"
+          ],
+          "description": "Arguments passed to hitherto.command (use ['-m', 'hitherto', '--lsp'] when command is python)."
+        },
+        "hitherto.ignoreLabels": {
+          "type": "boolean",
+          "default": false,
+          "description": "Pass --ignore-labels to skip findings on label-named targets while still flagging downstream feature reuse."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

@@ -67,6 +67,7 @@ let window_modes = [ "trailing"; "centred" ]
 let bar_stamps = [ "at_end"; "at_start" ]
 let asof_directions = [ "backward"; "forward" ]
 let zscore_modes = [ "expanding"; "full_sample" ]
+let ewm_aggs = [ "mean"; "std" ]
 let across_modes = [ "rank"; "demean"; "zscore"; "mean"; "sum"; "count" ]
 
 (* The across modes that give one number for the whole universe at each
@@ -265,6 +266,7 @@ let rec expr (env : env) (e : expr) : info =
       | "asof" -> asof env e f args
       | "zscore" -> scaled "zscore" env e f args
       | "minmax" -> scaled "minmax" env e f args
+      | "ewm" -> ewm env e args
       | "fill" -> fill env e args
       | "across" -> across env e args
       | "present" -> present env e args
@@ -274,7 +276,7 @@ let rec expr (env : env) (e : expr) : info =
           fail f.loc
             "unknown function `%s`\n\
             \  hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, \
-             `minmax`, `fill`, `across`, `present`, `top` and `ever`"
+             `minmax`, `ewm`, `fill`, `across`, `present`, `top` and `ever`"
             name)
 
 (* Arithmetic. A number is a constant, known at every time, so it never
@@ -535,6 +537,28 @@ and scaled (fname : string) (env : env) (e : expr) (f : string located) (args : 
       else { ty = shaped shape grid lag; known = None; causes = s_info.causes }
   | _ ->
       fail e.loc "`%s` takes 2 arguments (a stream and a %s mode), but got %d" fname fname
+        (List.length args)
+
+(* ewm(s, halflife, how): exponentially weighted mean or standard
+   deviation over the rows at or before each timestamp, with weights
+   decaying by half every `halflife`. Only past and present rows are
+   read, so the grid, lag and causes are unchanged. *)
+and ewm (env : env) (e : expr) (args : expr list) : info =
+  let fname = "ewm" in
+  match args with
+  | [ s; h; how ] ->
+      let s_info = expr env s in
+      let h_info = expr env h in
+      let shape, grid, lag = series_arg ~fname ~position:"first" s s_info in
+      let halflife = duration_arg ~fname ~position:"second" ~what:"halflife" h h_info in
+      positive ~fname ~what:"halflife" h halflife;
+      let (_ : string) =
+        word_arg ~fname ~position:"third" ~what:"an ewm aggregation" ewm_aggs how
+      in
+      { ty = shaped shape grid lag; known = None; causes = s_info.causes }
+  | _ ->
+      fail e.loc
+        "`ewm` takes 3 arguments (a stream, a halflife and an ewm aggregation), but got %d"
         (List.length args)
 
 (* fill(s, x): the stream s with every missing value replaced by the

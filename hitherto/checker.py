@@ -60,6 +60,7 @@ INT64_MAX = 2**63 - 1
 INT64_MIN = -(2**63)
 FUTURE = "future"  # a lag with no finite bound
 ZSCORE_MODES = ("expanding", "full_sample")
+EWM_AGGS = ("mean", "std")
 ASOF_DIRECTIONS = ("backward", "forward")
 AGGREGATIONS = ("sum", "mean", "std", "min", "max", "first", "last", "count")
 WINDOW_MODES = ("trailing", "centred")
@@ -333,6 +334,8 @@ def check_expr(env, node):
         return check_asof(env, node)
     if name in ("zscore", "minmax"):
         return check_scaled(env, node)
+    if name == "ewm":
+        return check_ewm(env, node)
     if name == "fill":
         return check_fill(env, node)
     if name == "across":
@@ -345,7 +348,7 @@ def check_expr(env, node):
         node.name_span[0],
         "unknown function `%s`\n"
         "  hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, `minmax`, "
-        "`fill`, `across`, `present`, `top` and `ever`" % name,
+        "`ewm`, `fill`, `across`, `present`, `top` and `ever`" % name,
     )
 
 
@@ -509,6 +512,27 @@ def check_scaled(env, node):
         return stream
     line = placed(node, "%s(..., full_sample)" % fname) + " uses the whole sample"
     return (stream[0], stream[1], FUTURE, stream[3] + ((line, "use `expanding`"),))
+
+
+def check_ewm(env, node):
+    """ewm(s, halflife, mean | std): exponentially weighted mean or spread
+    over the rows at or before each timestamp. Causal, so grid, lag and
+    causes are unchanged."""
+    fname = "ewm"
+    if len(node.children) != 3:
+        raise CheckProblem(
+            node.start,
+            "`ewm` takes 3 arguments (a stream, a halflife and an ewm aggregation), but got %d"
+            % len(node.children),
+        )
+    stream_node, half_node, how_node = node.children
+    stream = check_expr(env, stream_node)
+    half_value = check_expr(env, half_node)
+    need_series(fname, "first", stream_node, stream)
+    halflife = need_duration(fname, "second", "halflife", half_node, half_value)
+    need_positive(fname, "halflife", half_node, halflife)
+    need_word(fname, "third", "an ewm aggregation", EWM_AGGS, how_node)
+    return stream
 
 
 def check_fill(env, node):

@@ -1727,8 +1727,8 @@ BUGS = [
     (
         'across is missing from the list of functions in the hint',
         'lib/check.ml',
-        '             `minmax`, `fill`, `across`, `present`, `top` and `ever`"',
-        '             `minmax`, `fill`, `present`, `top` and `ever`"',
+        '             `minmax`, `ewm`, `fill`, `across`, `present`, `top` and `ever`"',
+        '             `minmax`, `ewm`, `fill`, `present`, `top` and `ever`"',
     ),
     (
         'a number on the left of a panel is put on its right',
@@ -1997,8 +1997,8 @@ BUGS = [
     (
         'a stream made by across is not taken to come from a panel',
         'lib/emit.ml',
-        '| ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "bar" | "across"), s :: _ -> from_panel env s',
-        '| ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "bar"), s :: _ -> from_panel env s',
+        '| ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "ewm" | "bar" | "across"), s :: _ -> from_panel env s',
+        '| ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "ewm" | "bar"), s :: _ -> from_panel env s',
     ),
     (
         'the end of the sample is read from the streams alone',
@@ -2088,26 +2088,26 @@ BUGS = [
     (
         "minmax is missing from the list of functions in the hint",
         "lib/check.ml",
-        "`zscore`, \\\n             `minmax`, `fill`,",
-        "`zscore`, \\\n             `fill`,",
+        "`zscore`, \\\n             `minmax`, `ewm`, `fill`,",
+        "`zscore`, \\\n             `ewm`, `fill`,",
     ),
     (
         "a minmax of a panel is generated as if it were of a stream",
         "lib/emit.ml",
-        '| ("shift" | "lead" | "rolling" | "bar" | "zscore" | "minmax"), s :: _ -> kind_of env s',
-        '| ("shift" | "lead" | "rolling" | "bar" | "zscore"), s :: _ -> kind_of env s',
+        '| ("shift" | "lead" | "rolling" | "bar" | "zscore" | "minmax" | "ewm"), s :: _ -> kind_of env s',
+        '| ("shift" | "lead" | "rolling" | "bar" | "zscore" | "ewm"), s :: _ -> kind_of env s',
     ),
     (
         "a minmax forgets where the bars under it end",
         "lib/emit.ml",
-        '| ("rolling" | "zscore" | "minmax"), s :: _ -> bound_of env s',
-        '| ("rolling" | "zscore"), s :: _ -> bound_of env s',
+        '| ("rolling" | "zscore" | "minmax" | "ewm"), s :: _ -> bound_of env s',
+        '| ("rolling" | "zscore" | "ewm"), s :: _ -> bound_of env s',
     ),
     (
         "a stream that reads a minmax of a panel is not taken to come from the panel",
         "lib/emit.ml",
-        '| ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "bar" | "across"), s :: _ -> from_panel env s',
-        '| ("shift" | "lead" | "rolling" | "zscore" | "bar" | "across"), s :: _ -> from_panel env s',
+        '| ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "ewm" | "bar" | "across"), s :: _ -> from_panel env s',
+        '| ("shift" | "lead" | "rolling" | "zscore" | "ewm" | "bar" | "across"), s :: _ -> from_panel env s',
     ),
     (
         "every minmax is generated as a zscore",
@@ -2840,8 +2840,8 @@ GEN_BUGS = [
     (
         'the Python generator forgets that a stream made by `across` comes from a panel',
         'hitherto/emit.py',
-        '    if f in ("shift", "lead", "rolling", "zscore", "minmax", "bar", "across") and len(args) >= 1:\n        return from_panel(env, args[0])',
-        '    if f in ("shift", "lead", "rolling", "zscore", "minmax", "bar") and len(args) >= 1:\n        return from_panel(env, args[0])',
+        '    if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar", "across") and len(args) >= 1:\n        return from_panel(env, args[0])',
+        '    if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar") and len(args) >= 1:\n        return from_panel(env, args[0])',
     ),
     (
         'the Python generator writes a reach moved earlier as moved later',
@@ -3063,20 +3063,20 @@ GEN_BUGS = [
     (
         "the Python generator takes a minmax of a panel for one of a stream",
         "hitherto/emit.py",
-        'if f in ("shift", "lead", "rolling", "bar", "zscore", "minmax") and len(args) >= 1:',
-        'if f in ("shift", "lead", "rolling", "bar", "zscore") and len(args) >= 1:',
+        'if f in ("shift", "lead", "rolling", "bar", "zscore", "minmax", "ewm") and len(args) >= 1:',
+        'if f in ("shift", "lead", "rolling", "bar", "zscore", "ewm") and len(args) >= 1:',
     ),
     (
         "the Python generator's minmax forgets where the bars under it end",
         "hitherto/emit.py",
-        'if f in ("rolling", "zscore", "minmax") and len(args) >= 1:',
-        'if f in ("rolling", "zscore") and len(args) >= 1:',
+        'if f in ("rolling", "zscore", "minmax", "ewm") and len(args) >= 1:',
+        'if f in ("rolling", "zscore", "ewm") and len(args) >= 1:',
     ),
     (
         "the Python generator forgets that a stream reading a minmax of a panel comes from the panel",
         "hitherto/emit.py",
-        'if f in ("shift", "lead", "rolling", "zscore", "minmax", "bar", "across") and len(args) >= 1:',
-        'if f in ("shift", "lead", "rolling", "zscore", "bar", "across") and len(args) >= 1:',
+        'if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar", "across") and len(args) >= 1:',
+        'if f in ("shift", "lead", "rolling", "zscore", "ewm", "bar", "across") and len(args) >= 1:',
     ),
     (
         "the Python generator writes every minmax as a zscore",

@@ -712,3 +712,70 @@ def zscore(series, mode):
     mean = math.fsum(present) / len(present)
     spread = math.sqrt(math.fsum((v - mean) ** 2 for v in present) / (len(present) - 1))
     return (series - mean) / spread
+
+
+def ewm(series, halflife, how):
+    """Causal time-decayed exponential moving mean or standard deviation.
+
+    At each timestamp t, non-missing observations at timestamps u <= t are
+    weighted by 2**(-(t - u) / halflife). Constant seen histories get exact
+    mean = value and std = 0.0 (once at least two values are present).
+    """
+    n = len(series)
+    if n == 0:
+        return series.astype("float64")
+    half_ns = float(pd.Timedelta(halflife).value)
+    ln2_over_h = math.log(2.0) / half_ns
+    times = series.index.as_unit("ns").asi8
+    vals = series.to_numpy(dtype="float64", copy=False)
+    out = np.full(n, np.nan, dtype="float64")
+    count = 0
+    w = 0.0
+    w2 = 0.0
+    mean = 0.0
+    m2 = 0.0
+    lo = 0.0
+    hi = 0.0
+    last_t = 0
+    for i in range(n):
+        t = int(times[i])
+        v = float(vals[i])
+        if count > 0 and t > last_t:
+            dt = float(t - last_t)
+            d = math.exp(-ln2_over_h * dt)
+            w *= d
+            w2 *= d * d
+            m2 *= d
+            last_t = t
+        if v == v:
+            if count == 0:
+                count = 1
+                w = 1.0
+                w2 = 1.0
+                mean = v
+                m2 = 0.0
+                lo = v
+                hi = v
+                last_t = t
+            else:
+                count += 1
+                w_prev = w
+                w = w_prev + 1.0
+                w2 = w2 + 1.0
+                delta = v - mean
+                mean = mean + delta / w
+                m2 = m2 + (w_prev / w) * delta * delta
+                if v < lo:
+                    lo = v
+                if v > hi:
+                    hi = v
+        if count > 0:
+            if how == "mean":
+                out[i] = lo if lo == hi else mean
+            elif count >= 2:
+                if lo == hi:
+                    out[i] = 0.0
+                else:
+                    denom = w - (w2 / w)
+                    out[i] = math.sqrt(max(0.0, m2 / denom)) if denom > 0.0 else np.nan
+    return pd.Series(out, index=series.index, dtype="float64")

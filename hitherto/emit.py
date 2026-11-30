@@ -144,7 +144,7 @@ def kind_of(env, node):
     if node.kind == "binop":
         return wider(kind_of(env, node.children[0]), kind_of(env, node.children[1]))
     f, args = node.text, node.children
-    if f in ("shift", "lead", "rolling", "bar", "zscore", "minmax") and len(args) >= 1:
+    if f in ("shift", "lead", "rolling", "bar", "zscore", "minmax", "ewm") and len(args) >= 1:
         return kind_of(env, args[0])
     if f in ("asof", "fill") and len(args) >= 2:
         return wider(kind_of(env, args[0]), kind_of(env, args[1]))
@@ -208,7 +208,7 @@ def bound_of(env, node):
         return moved(duration_value(env.known, args[1]), bound_of(env, args[0]))
     if f == "lead" and len(args) == 2:
         return moved(wrapped(-duration_value(env.known, args[1])), bound_of(env, args[0]))
-    if f in ("rolling", "zscore", "minmax") and len(args) >= 1:
+    if f in ("rolling", "zscore", "minmax", "ewm") and len(args) >= 1:
         return bound_of(env, args[0])
     if f == "bar" and len(args) >= 3:
         at_start = len(args) == 4 and word(args[3]) == "at_start"
@@ -234,7 +234,7 @@ def from_panel(env, node):
     if node.kind == "binop":
         return from_panel(env, node.children[0]) or from_panel(env, node.children[1])
     f, args = node.text, node.children
-    if f in ("shift", "lead", "rolling", "zscore", "minmax", "bar", "across") and len(args) >= 1:
+    if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar", "across") and len(args) >= 1:
         return from_panel(env, args[0])
     if f in ("asof", "fill") and len(args) >= 2:
         return from_panel(env, args[0])
@@ -399,6 +399,9 @@ def call(env, node):
                      lambda a, b: "hto_rt.asof(%s, %s%s)" % (a(0), b(0), direction), reads=True)
     if f in ("zscore", "minmax") and len(args) == 2:
         return over(env, args[0], lambda s: 'hto_rt.%s(%s, "%s")' % (f, s(0), word(args[1])))
+    if f == "ewm" and len(args) == 3:
+        half = timedelta(duration_value(known, args[1]))
+        return over(env, args[0], lambda s: 'hto_rt.ewm(%s, %s, "%s")' % (s(0), half, word(args[2])))
     if f == "fill" and len(args) == 2:
         return over2(env, args[0], args[1],
                      lambda s, x: "%s.fillna(%s)" % (s(RECEIVER_STRENGTH), x(0)), reads=True)
@@ -422,7 +425,7 @@ def used_vars(node):
     if node.kind == "binop":
         return used_vars(node.children[0]) + used_vars(node.children[1])
     f, args = node.text, node.children
-    if f in ("shift", "lead", "rolling", "bar", "zscore", "minmax", "present", "ever", "top") and len(args) >= 1:
+    if f in ("shift", "lead", "rolling", "bar", "zscore", "minmax", "ewm", "present", "ever", "top") and len(args) >= 1:
         return used_vars(args[0])
     if f in ("asof", "fill", "across") and len(args) >= 2:
         return used_vars(args[0]) + used_vars(args[1])

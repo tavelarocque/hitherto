@@ -848,12 +848,12 @@ let%expect_test "an unknown function is reported at its name" =
   check (inputs ^ "let a = mystery(x)");
   [%expect {|
     t.hto:3:9: error: unknown function `mystery`
-      hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, `minmax`, `fill`, `across`, `present`, `top` and `ever`
+      hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, `minmax`, `ewm`, `fill`, `across`, `present`, `top` and `ever`
     |}];
   check (inputs ^ "let a = shift((mystery(x)), 1s)");
   [%expect {|
     t.hto:3:16: error: unknown function `mystery`
-      hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, `minmax`, `fill`, `across`, `present`, `top` and `ever`
+      hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, `minmax`, `ewm`, `fill`, `across`, `present`, `top` and `ever`
     |}]
 
 let%expect_test "each kind of step that raises a lag is named as a cause" =

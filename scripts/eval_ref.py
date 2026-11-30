@@ -325,6 +325,39 @@ def minmax(stream, mode):
     return out
 
 
+def ewm(stream, halflife_ns, how):
+    ln2_over_h = math.log(2.0) / float(halflife_ns)
+    out = []
+    for i, (t, _) in enumerate(stream):
+        pts = [(u, x) for u, x in stream[: i + 1] if not missing(x)]
+        if not pts:
+            out.append((t, NAN))
+            continue
+        vals = [x for _, x in pts]
+        if min(vals) == max(vals):
+            if how == "mean":
+                out.append((t, vals[0]))
+            else:
+                out.append((t, 0.0 if len(vals) >= 2 else NAN))
+            continue
+        ws = [math.exp(-ln2_over_h * float(t - u)) for u, _ in pts]
+        w_sum = math.fsum(ws)
+        mu = math.fsum(w * x for w, x in zip(ws, vals)) / w_sum
+        if how == "mean":
+            out.append((t, mu))
+        elif len(vals) < 2:
+            out.append((t, NAN))
+        else:
+            w2_sum = math.fsum(w * w for w in ws)
+            denom = w_sum - (w2_sum / w_sum)
+            if denom <= 0.0:
+                out.append((t, NAN))
+            else:
+                m2 = math.fsum(w * (x - mu) ** 2 for w, x in zip(ws, vals))
+                out.append((t, math.sqrt(max(0.0, m2 / denom))))
+    return out
+
+
 def fill(stream, other):
     if is_stream(other):
         there = dict(other)
@@ -495,6 +528,10 @@ def evaluate(env, durations, node, reaches=None, panels=frozenset()):
         if name == "minmax":
             value = evaluate(env, durations, args[0], reaches, panels)
             return each(value, lambda stream: minmax(stream, args[1].text))
+        if name == "ewm":
+            value = evaluate(env, durations, args[0], reaches, panels)
+            halflife = duration_of(durations, args[1])
+            return each(value, lambda stream: ewm(stream, halflife, args[2].text))
         if name == "fill":
             return pair(
                 evaluate(env, durations, args[0], reaches, panels),

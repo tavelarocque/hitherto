@@ -234,7 +234,7 @@ Every stream carries an availability lag in its type: how long after a row's tim
 
 On a bar grid, the amount in a `shift` or `lead` and the window in a `rolling` must be a whole number of bars.
 
-The typing idea follows Xavier Fonseca's "Look-Ahead-Freedom as Temporal Non-Interference" (arXiv 2607.04958). Three rules here are that paper's: combining takes the maximum, a trailing window keeps the lag, and a feature is checked the way the paper checks a decision. The rules for `shift`, `lead`, centred windows, bar labelling, full-sample statistics, `fill` and a minimum count are additions made here, and the paper's soundness proof does not cover them. `docs/06-lag-rules.md`, `docs/07-asof-and-grids.md`, `docs/08-zscore-and-causes.md`, `docs/14-fill.md`, `docs/16-enough-data.md` and `docs/17-many-stocks.md` give a written argument for each rule. Those arguments are on paper and are not machine-checked.
+The typing idea follows Xavier Fonseca's "Look-Ahead-Freedom as Temporal Non-Interference" (arXiv 2607.04958). Three rules here are that paper's: combining takes the maximum, a trailing window keeps the lag, and a feature is checked the way the paper checks a decision. The rules for `shift`, `lead`, centred windows, bar labelling, full-sample statistics, `fill`, a minimum count, unary/ternary pointwise ops and bitemporal `as_of` are additions made here. `docs/06-lag-rules.md`, `docs/07-asof-and-grids.md`, `docs/08-zscore-and-causes.md`, `docs/14-fill.md`, `docs/16-enough-data.md` and `docs/17-many-stocks.md` give a written argument for each rule, and the core calculus (including `shift`/`lead`, windows, bar labelling, `asof`, `zscore`/`minmax`, unary/ternary pointwise ops, and bitemporal `as_of`) is machine-checked in Lean 4.36.0 (`proofs/HithertoSoundness.lean`, zero `sorry`, zero external dependencies). The generated runtimes are verified by differential and changed-future tests rather than formal extraction.
 
 ## The language on one page
 
@@ -291,6 +291,8 @@ It has also been run on real data: three symbol-days from NASDAQ TotalView-ITCH,
 
 The program for many stocks has been run on one real day of 200 NASDAQ stocks, chosen by a fixed rule to run from the least traded to the most. A hand-written version on one table agrees on all 31,363,813 output rows, the reference interpreter agrees on short stretches, and with the day changed after each of ten cut times, stocks stopping and vanishing among the changes, every row known by the cut stayed identical. `docs/20-real-stocks.md` has it, with a measurement of what a list of stocks made with hindsight knows.
 
+Compiled to standalone zero-crate Rust (`--backend rust`, `rustc -O`, single-threaded) and run on the same 200-stock NASDAQ TotalView-ITCH day (`scripts/bench_rust_panel.py`), `examples/many_stocks.hto` produces all 31,363,813 rows in 1.89 s best / 1.94 s median (16.62M rows/s) versus 3.64 s in pandas 3.1.1 and 7.76 s in Polars, with 0 NaN differences, bit-for-bit `0.00e+00` agreement on 6 of 7 outputs (`imbalance`, `excess`, `relative`, `vs_market`, `strength`, `fwd_ret`), and `6.76e-12` max relative difference on `momentum`.
+
 All of this was measured on one Linux machine with OCaml 4.14.1 and pandas 3.0.5. The tests of the generated code, on invented and real data, were repeated on pandas 2.3.3 and 3.1.1.
 
 The sum, the mean and the standard deviation of a bar are added up by the runtime and not by pandas. In pandas 3.1 a grouped sum depends, in its last digit, on whether the series has a missing value anywhere, including later, and with the sums left to pandas the test above failed there. `docs/27-sums-of-its-own.md` has the account. The runtime's method is the one pandas used up to 3.0, so on those versions every digit is what it was.
@@ -303,7 +305,7 @@ The compiler checks declared lags, not reality. An input declared with the wrong
 
 It sees one kind of leak. Survivorship bias, restated data, a model fitted on its own test period and a language model that memorised the answer all pass.
 
-The arguments for the lag rules are written proofs on paper. Nothing here is machine-checked, and "tested" is the right word for the generated code, not "proven".
+The core lag calculus and bitemporal `as_of` rules are machine-checked in Lean 4 (`proofs/HithertoSoundness.lean`, zero `sorry`), while the generated pandas, Polars, streaming and Rust runtimes are verified by differential and changed-future testing rather than formal extraction: "tested" is the right word for the generated runtimes, not "proven".
 
 The changed-future test holds two things fixed: the moment the sample as a whole ends, and for each single stream the moment that stream ends. A leak that worked only through those would not be seen. Where a stock's rows stop, and where a panel's rows stop, is not held fixed.
 

@@ -278,7 +278,7 @@ def program(source, checked):
             len(ir_prog.nodes),
         ),
         "#![allow(unused_variables, dead_code)]",
-        "mod hto_rt;",
+        "pub mod hto_rt;",
         "",
         "pub struct Output {",
     ]

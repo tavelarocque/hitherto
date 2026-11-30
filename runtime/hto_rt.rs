@@ -251,67 +251,186 @@ pub fn bar(s: &Stream, width_ns: i64, how: &str, stamp: &str) -> Stream {
     Stream { ts, val: out }
 }
 
-pub fn rolling(s: &Stream, width_ns: i64, mode: &str, how: &str, min_count: Option<usize>) -> Stream {
-    let mut out = Vec::with_capacity(s.len());
-    let mut win: VecDeque<(i64, f64)> = VecDeque::new();
-    let half = width_ns / 2;
-    for i in 0..s.len() {
-        let t = s.ts[i];
-        let valid: Vec<f64> = if mode == "trailing" {
-            win.push_back((t, s.val[i]));
-            let cutoff = t - width_ns;
-            while let Some(&(u, _)) = win.front() {
-                if u <= cutoff { win.pop_front(); } else { break; }
+fn slice_agg(slice: &[f64], how: &str, min_count: Option<usize>) -> f64 {
+    if how == "count" {
+        let n = slice.iter().filter(|v| !v.is_nan()).count();
+        return if min_count.map_or(false, |mc| n < mc) { f64::NAN } else { n as f64 };
+    }
+    if how == "first" {
+        let mut n = 0usize;
+        let mut first = f64::NAN;
+        for &v in slice {
+            if !v.is_nan() {
+                if n == 0 { first = v; }
+                n += 1;
             }
-            win.iter().filter_map(|&(_, v)| if v.is_nan() { None } else { Some(v) }).collect()
-        } else {
-            let lo_t = t - half;
-            let hi_t = t + half;
-            s.ts.iter()
-                .zip(s.val.iter())
-                .filter_map(|(&u, &v)| if u >= lo_t && u <= hi_t && !v.is_nan() { Some(v) } else { None })
-                .collect()
-        };
-        let n = valid.len();
-        let res = if how == "count" {
-            if let Some(mc) = min_count {
-                if n < mc { f64::NAN } else { n as f64 }
+        }
+        return if n == 0 || min_count.map_or(false, |mc| n < mc) { f64::NAN } else { first };
+    }
+    if how == "last" {
+        let mut n = 0usize;
+        let mut last = f64::NAN;
+        for &v in slice {
+            if !v.is_nan() {
+                last = v;
+                n += 1;
+            }
+        }
+        return if n == 0 || min_count.map_or(false, |mc| n < mc) { f64::NAN } else { last };
+    }
+    let mut n = 0usize;
+    let mut sum = 0.0f64;
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for &v in slice {
+        if !v.is_nan() {
+            n += 1;
+            sum += v;
+            if v < lo { lo = v; }
+            if v > hi { hi = v; }
+        }
+    }
+    if n == 0 || min_count.map_or(false, |mc| n < mc) {
+        return f64::NAN;
+    }
+    match how {
+        "min" => lo,
+        "max" => hi,
+        "sum" => sum,
+        "mean" => if lo == hi { lo } else { sum / (n as f64) },
+        "std" => {
+            if n < 2 {
+                f64::NAN
+            } else if lo == hi {
+                0.0
             } else {
-                n as f64
-            }
-        } else if n == 0 || min_count.map_or(false, |mc| n < mc) {
-            f64::NAN
-        } else {
-            match how {
-                "first" => valid[0],
-                "last" => valid[n - 1],
-                "min" => valid.iter().cloned().fold(f64::INFINITY, f64::min),
-                "max" => valid.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
-                "sum" => valid.iter().sum(),
-                "mean" => {
-                    let lo = valid.iter().cloned().fold(f64::INFINITY, f64::min);
-                    let hi = valid.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                    if lo == hi { lo } else { valid.iter().sum::<f64>() / (n as f64) }
-                }
-                "std" => {
-                    if n < 2 {
-                        f64::NAN
-                    } else {
-                        let lo = valid.iter().cloned().fold(f64::INFINITY, f64::min);
-                        let hi = valid.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                        if lo == hi {
-                            0.0
-                        } else {
-                            let mean = valid.iter().sum::<f64>() / (n as f64);
-                            let ss: f64 = valid.iter().map(|&x| (x - mean) * (x - mean)).sum();
-                            (ss / ((n - 1) as f64)).max(0.0).sqrt()
-                        }
+                let mean = sum / (n as f64);
+                let mut ss = 0.0f64;
+                for &v in slice {
+                    if !v.is_nan() {
+                        let d = v - mean;
+                        ss += d * d;
                     }
                 }
-                _ => f64::NAN,
+                (ss / ((n - 1) as f64)).max(0.0).sqrt()
             }
-        };
-        out.push(res);
+        }
+        _ => f64::NAN,
+    }
+}
+
+pub fn rolling(s: &Stream, width_ns: i64, mode: &str, how: &str, min_count: Option<usize>) -> Stream {
+    let n_rows = s.len();
+    let mut out = Vec::with_capacity(n_rows);
+    if mode == "trailing" {
+        if how == "count" || how == "sum" {
+            let mut left = 0usize;
+            let mut n_valid = 0usize;
+            let mut sum = 0.0f64;
+            let mut steps = 0usize;
+            for i in 0..n_rows {
+                let t = s.ts[i];
+                let v_in = s.val[i];
+                if !v_in.is_nan() {
+                    n_valid += 1;
+                    sum += v_in;
+                }
+                let cutoff = t - width_ns;
+                let mut evicted = false;
+                while left <= i && s.ts[left] <= cutoff {
+                    let v_out = s.val[left];
+                    if !v_out.is_nan() {
+                        n_valid -= 1;
+                        sum -= v_out;
+                        evicted = true;
+                    }
+                    left += 1;
+                }
+                if evicted && how == "sum" {
+                    steps += 1;
+                    if steps >= n_valid.max(256) * 8 {
+                        let mut exact = 0.0f64;
+                        for &x in &s.val[left..=i] {
+                            if !x.is_nan() { exact += x; }
+                        }
+                        sum = exact;
+                        steps = 0;
+                    }
+                }
+                let res = if how == "count" {
+                    if min_count.map_or(false, |mc| n_valid < mc) { f64::NAN } else { n_valid as f64 }
+                } else if n_valid == 0 || min_count.map_or(false, |mc| n_valid < mc) {
+                    f64::NAN
+                } else {
+                    sum
+                };
+                out.push(res);
+            }
+            return Stream { ts: s.ts.clone(), val: out };
+        }
+        if how == "min" || how == "max" {
+            let is_min = how == "min";
+            let mut left = 0usize;
+            let mut n_valid = 0usize;
+            let mut dq: VecDeque<usize> = VecDeque::new();
+            for i in 0..n_rows {
+                let t = s.ts[i];
+                let v_in = s.val[i];
+                if !v_in.is_nan() {
+                    n_valid += 1;
+                    while let Some(&back) = dq.back() {
+                        let vb = s.val[back];
+                        if (is_min && vb >= v_in) || (!is_min && vb <= v_in) {
+                            dq.pop_back();
+                        } else {
+                            break;
+                        }
+                    }
+                    dq.push_back(i);
+                }
+                let cutoff = t - width_ns;
+                while left <= i && s.ts[left] <= cutoff {
+                    if !s.val[left].is_nan() {
+                        n_valid -= 1;
+                    }
+                    if dq.front() == Some(&left) {
+                        dq.pop_front();
+                    }
+                    left += 1;
+                }
+                let res = if n_valid == 0 || min_count.map_or(false, |mc| n_valid < mc) {
+                    f64::NAN
+                } else {
+                    s.val[*dq.front().unwrap()]
+                };
+                out.push(res);
+            }
+            return Stream { ts: s.ts.clone(), val: out };
+        }
+        let mut left = 0usize;
+        for i in 0..n_rows {
+            let cutoff = s.ts[i] - width_ns;
+            while left <= i && s.ts[left] <= cutoff {
+                left += 1;
+            }
+            out.push(slice_agg(&s.val[left..=i], how, min_count));
+        }
+        return Stream { ts: s.ts.clone(), val: out };
+    }
+    let half = width_ns / 2;
+    let mut left = 0usize;
+    let mut right = 0usize;
+    for i in 0..n_rows {
+        let t = s.ts[i];
+        let lo_t = t - half;
+        let hi_t = t + half;
+        while left < n_rows && s.ts[left] < lo_t {
+            left += 1;
+        }
+        while right < n_rows && s.ts[right] <= hi_t {
+            right += 1;
+        }
+        out.push(slice_agg(&s.val[left..right], how, min_count));
     }
     Stream { ts: s.ts.clone(), val: out }
 }
@@ -522,12 +641,19 @@ pub fn present(p: &Panel) -> Universe {
         .collect()
 }
 
-pub fn ever(p: &Panel) -> Universe {
-    let mut all_ts: BTreeSet<i64> = BTreeSet::new();
+fn union_ts(p: &Panel) -> Vec<i64> {
+    let total: usize = p.values().map(|s| s.ts.len()).sum();
+    let mut all = Vec::with_capacity(total);
     for s in p.values() {
-        for &t in &s.ts { all_ts.insert(t); }
+        all.extend_from_slice(&s.ts);
     }
-    let bars: Vec<i64> = all_ts.into_iter().collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
+pub fn ever(p: &Panel) -> Universe {
+    let bars = union_ts(p);
     p.iter()
         .map(|(k, s)| {
             let has = s.val.iter().any(|v| !v.is_nan());
@@ -537,30 +663,44 @@ pub fn ever(p: &Panel) -> Universe {
 }
 
 pub fn top(p: &Panel, n: usize) -> Universe {
-    let mut all_ts: BTreeSet<i64> = BTreeSet::new();
-    for s in p.values() {
-        for &t in &s.ts { all_ts.insert(t); }
+    let all_ts = union_ts(p);
+    let syms: Vec<&String> = p.keys().collect();
+    let streams: Vec<&Stream> = p.values().collect();
+    let ncols = syms.len();
+    if n == 0 || all_ts.is_empty() {
+        return syms.into_iter().map(|k| (k.clone(), Vec::new())).collect();
     }
-    let mut out: Universe = p.keys().map(|k| (k.clone(), Vec::new())).collect();
-    if n == 0 {
-        return out;
-    }
-    for t in all_ts {
-        let mut row: Vec<(&String, f64)> = Vec::new();
-        for (sym, s) in p {
-            if let Ok(idx) = s.ts.binary_search(&t) {
-                let v = s.val[idx];
-                if !v.is_nan() { row.push((sym, v)); }
+    let mut out_ts: Vec<Vec<i64>> = (0..ncols).map(|_| Vec::new()).collect();
+    let mut s_pos: Vec<usize> = vec![0; ncols];
+    let mut row: Vec<(usize, f64)> = Vec::with_capacity(ncols);
+    for &t in &all_ts {
+        row.clear();
+        for k in 0..ncols {
+            let s = streams[k];
+            let mut pos = s_pos[k];
+            while pos < s.ts.len() && s.ts[pos] < t {
+                pos += 1;
+            }
+            s_pos[k] = pos;
+            if pos < s.ts.len() && s.ts[pos] == t {
+                let v = s.val[pos];
+                if !v.is_nan() {
+                    row.push((k, v));
+                }
             }
         }
-        row.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        for (sym, _) in row.into_iter().take(n) {
-            if let Some(vec) = out.get_mut(sym) {
-                vec.push(t);
-            }
+        if row.len() > n {
+            row.select_nth_unstable_by(n, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            row.truncate(n);
+        }
+        for &(k, _) in &row {
+            out_ts[k].push(t);
         }
     }
-    out
+    syms.into_iter()
+        .zip(out_ts.into_iter())
+        .map(|(k, ts)| (k.clone(), ts))
+        .collect()
 }
 
 pub fn move_universe(u: &Universe, by_ns: i64) -> Universe {
@@ -568,37 +708,50 @@ pub fn move_universe(u: &Universe, by_ns: i64) -> Universe {
 }
 
 pub fn across_stream(p: &Panel, u: &Universe, how: &str) -> Stream {
-    let mut all_ts: BTreeSet<i64> = BTreeSet::new();
-    for s in p.values() {
-        for &t in &s.ts { all_ts.insert(t); }
-    }
-    let ts: Vec<i64> = all_ts.into_iter().collect();
+    let ts = union_ts(p);
+    let ncols = p.len();
+    let streams: Vec<&Stream> = p.values().collect();
+    let empty_u: &[i64] = &[];
+    let u_slices: Vec<&[i64]> = p
+        .keys()
+        .map(|k| u.get(k).map(|v| v.as_slice()).unwrap_or(empty_u))
+        .collect();
+    let mut s_pos: Vec<usize> = vec![0; ncols];
+    let mut u_pos: Vec<usize> = vec![0; ncols];
     let mut out = Vec::with_capacity(ts.len());
     for &t in &ts {
-        let mut vals = Vec::new();
-        for (sym, s) in p {
-            if let Some(u_ts) = u.get(sym) {
-                if u_ts.binary_search(&t).is_ok() {
-                    if let Ok(idx) = s.ts.binary_search(&t) {
-                        let v = s.val[idx];
-                        if !v.is_nan() { vals.push(v); }
-                    }
+        let mut n = 0usize;
+        let mut sum = 0.0f64;
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for k in 0..ncols {
+            let us = u_slices[k];
+            let mut up = u_pos[k];
+            while up < us.len() && us[up] < t {
+                up += 1;
+            }
+            u_pos[k] = up;
+            let in_u = up < us.len() && us[up] == t;
+            let s = streams[k];
+            let mut sp = s_pos[k];
+            while sp < s.ts.len() && s.ts[sp] < t {
+                sp += 1;
+            }
+            s_pos[k] = sp;
+            if in_u && sp < s.ts.len() && s.ts[sp] == t {
+                let v = s.val[sp];
+                if !v.is_nan() {
+                    n += 1;
+                    sum += v;
+                    if v < lo { lo = v; }
+                    if v > hi { hi = v; }
                 }
             }
         }
-        let n = vals.len();
         out.push(match how {
             "count" => n as f64,
-            "sum" => if n == 0 { f64::NAN } else { vals.iter().sum() },
-            "mean" => {
-                if n == 0 {
-                    f64::NAN
-                } else {
-                    let lo = vals.iter().cloned().fold(f64::INFINITY, f64::min);
-                    let hi = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-                    if lo == hi { lo } else { vals.iter().sum::<f64>() / (n as f64) }
-                }
-            }
+            "sum" => if n == 0 { f64::NAN } else { sum },
+            "mean" => if n == 0 { f64::NAN } else if lo == hi { lo } else { sum / (n as f64) },
             _ => f64::NAN,
         });
     }
@@ -606,23 +759,39 @@ pub fn across_stream(p: &Panel, u: &Universe, how: &str) -> Stream {
 }
 
 pub fn across_panel(p: &Panel, u: &Universe, how: &str) -> Panel {
-    let mut all_ts: BTreeSet<i64> = BTreeSet::new();
-    for s in p.values() {
-        for &t in &s.ts { all_ts.insert(t); }
-    }
-    let mut out: Panel = p
+    let all_ts = union_ts(p);
+    let syms: Vec<&String> = p.keys().collect();
+    let streams: Vec<&Stream> = p.values().collect();
+    let ncols = syms.len();
+    let empty_u: &[i64] = &[];
+    let u_slices: Vec<&[i64]> = syms
         .iter()
-        .map(|(k, s)| (k.clone(), Stream { ts: s.ts.clone(), val: vec![f64::NAN; s.len()] }))
+        .map(|k| u.get(*k).map(|v| v.as_slice()).unwrap_or(empty_u))
         .collect();
-    for t in all_ts {
-        let mut group: Vec<(&String, usize, f64)> = Vec::new();
-        for (sym, s) in p {
-            if let Some(u_ts) = u.get(sym) {
-                if u_ts.binary_search(&t).is_ok() {
-                    if let Ok(idx) = s.ts.binary_search(&t) {
-                        let v = s.val[idx];
-                        if !v.is_nan() { group.push((sym, idx, v)); }
-                    }
+    let mut out_vals: Vec<Vec<f64>> = streams.iter().map(|s| vec![f64::NAN; s.len()]).collect();
+    let mut s_pos: Vec<usize> = vec![0; ncols];
+    let mut u_pos: Vec<usize> = vec![0; ncols];
+    let mut group: Vec<(usize, usize, f64)> = Vec::with_capacity(ncols);
+    for &t in &all_ts {
+        group.clear();
+        for k in 0..ncols {
+            let us = u_slices[k];
+            let mut up = u_pos[k];
+            while up < us.len() && us[up] < t {
+                up += 1;
+            }
+            u_pos[k] = up;
+            let in_u = up < us.len() && us[up] == t;
+            let s = streams[k];
+            let mut sp = s_pos[k];
+            while sp < s.ts.len() && s.ts[sp] < t {
+                sp += 1;
+            }
+            s_pos[k] = sp;
+            if in_u && sp < s.ts.len() && s.ts[sp] == t {
+                let v = s.val[sp];
+                if !v.is_nan() {
+                    group.push((k, sp, v));
                 }
             }
         }
@@ -630,44 +799,58 @@ pub fn across_panel(p: &Panel, u: &Universe, how: &str) -> Panel {
         if n == 0 { continue; }
         if how == "rank" {
             if n == 1 {
-                let (sym, idx, _) = group[0];
-                out.get_mut(sym).unwrap().val[idx] = 0.5;
+                let (k, idx, _) = group[0];
+                out_vals[k][idx] = 0.5;
             } else {
-                group.sort_by(|a, b| a.2.total_cmp(&b.2));
+                group.sort_unstable_by(|a, b| a.2.total_cmp(&b.2));
                 let mut i = 0usize;
                 while i < n {
                     let mut j = i;
                     while j + 1 < n && group[j + 1].2 == group[i].2 { j += 1; }
                     let r = 0.5 * ((i + j) as f64) / ((n - 1) as f64);
-                    for k in i..=j {
-                        let (sym, idx, _) = group[k];
-                        out.get_mut(sym).unwrap().val[idx] = r;
+                    for m in i..=j {
+                        let (k, idx, _) = group[m];
+                        out_vals[k][idx] = r;
                     }
                     i = j + 1;
                 }
             }
         } else {
-            let lo = group.iter().map(|x| x.2).fold(f64::INFINITY, f64::min);
-            let hi = group.iter().map(|x| x.2).fold(f64::NEG_INFINITY, f64::max);
-            let mean = if lo == hi { lo } else { group.iter().map(|x| x.2).sum::<f64>() / (n as f64) };
+            let mut sum = 0.0f64;
+            let mut lo = f64::INFINITY;
+            let mut hi = f64::NEG_INFINITY;
+            for &(_, _, v) in &group {
+                sum += v;
+                if v < lo { lo = v; }
+                if v > hi { hi = v; }
+            }
+            let mean = if lo == hi { lo } else { sum / (n as f64) };
             if how == "demean" {
-                for &(sym, idx, v) in &group {
-                    out.get_mut(sym).unwrap().val[idx] = v - mean;
+                for &(k, idx, v) in &group {
+                    out_vals[k][idx] = v - mean;
                 }
             } else if how == "zscore" && n >= 2 {
                 let sd = if lo == hi {
                     0.0
                 } else {
-                    let ss: f64 = group.iter().map(|x| (x.2 - mean) * (x.2 - mean)).sum();
+                    let mut ss = 0.0f64;
+                    for &(_, _, v) in &group {
+                        let d = v - mean;
+                        ss += d * d;
+                    }
                     (ss / ((n - 1) as f64)).max(0.0).sqrt()
                 };
-                for &(sym, idx, v) in &group {
-                    out.get_mut(sym).unwrap().val[idx] = (v - mean) / sd;
+                for &(k, idx, v) in &group {
+                    out_vals[k][idx] = (v - mean) / sd;
                 }
             }
         }
     }
-    out
+    syms.into_iter()
+        .zip(streams.into_iter())
+        .zip(out_vals.into_iter())
+        .map(|((k, s), val)| (k.clone(), Stream { ts: s.ts.clone(), val }))
+        .collect()
 }
 
 #[derive(Clone, Debug)]

@@ -72,6 +72,20 @@ jobs:
         run: python scripts/check_lsp.py
       - name: the Polars backend
         run: python scripts/check_polars_backend.py
+      - name: live streaming backend
+        run: python scripts/check_stream_backend.py
+      - name: lag-polymorphic fn and imports
+        run: python scripts/check_functions_and_imports.py
+      - name: SSA IR and Rust backend
+        run: python scripts/check_ir_and_rust.py
+      - name: bitemporal point-in-time types
+        run: python scripts/check_bitemporal.py
+      - name: math intrinsics
+        run: python scripts/check_math_intrinsics.py
+      - name: comparisons and where conditionals
+        run: python scripts/check_conditionals.py
+      - name: linter extras (self.*, pyproject config, HTML audit)
+        run: python scripts/check_lint_extras.py
 
   # What someone without OCaml gets: pip install, then compile and run.
   python-only:
@@ -102,3 +116,39 @@ jobs:
         run: python scripts/check_lsp.py
       - name: Polars backend
         run: python scripts/check_polars_backend.py
+      - name: live streaming backend
+        run: python scripts/check_stream_backend.py
+      - name: lag-polymorphic fn and imports
+        run: python scripts/check_functions_and_imports.py
+      - name: SSA IR and Rust backend
+        run: python scripts/check_ir_and_rust.py
+      - name: bitemporal point-in-time types
+        run: python scripts/check_bitemporal.py
+      - name: math intrinsics
+        run: python scripts/check_math_intrinsics.py
+      - name: comparisons and where conditionals
+        run: python scripts/check_conditionals.py
+      - name: linter extras (self.*, pyproject config, HTML audit)
+        run: python scripts/check_lint_extras.py
+
+  lean-and-rust:
+    name: Lean 4 soundness proof and rustc -O backend
+    if: github.repository == 'tavelarocque/hitherto'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Install Lean 4 via elan
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:stable
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Machine-check proofs/HithertoSoundness.lean
+        run: lean proofs/HithertoSoundness.lean
+      - name: Compile examples/many_stocks.hto to standalone Rust with rustc -O
+        run: |
+          mkdir -p /tmp/hto-rs-ci
+          cp runtime/hto_rt.rs /tmp/hto-rs-ci/
+          python -c "import hitherto; open('/tmp/hto-rs-ci/many_stocks.rs', 'w').write(hitherto.compile_file('examples/many_stocks.hto', backend='rust').python)"
+          rustc -O --crate-type lib /tmp/hto-rs-ci/many_stocks.rs -o /tmp/hto-rs-ci/libmany_stocks.rlib

@@ -48,37 +48,47 @@ def _as_bytes_seen(source):
     raise TypeError("a program is text or bytes, and this is a %s" % type(source).__name__)
 
 
-def _checked(source, name):
+def _checked(source, name, base_dir=None, source_path=None):
     try:
-        return _check.checked_program(_parser.Parser(_as_bytes_seen(source)).program())
+        decls = _parser.Parser(_as_bytes_seen(source)).program()
+        return _check.checked_program(decls, base_dir=base_dir, source_path=source_path)
     except (_lexer.LexError, _parser.SyntaxProblem, _check.CheckProblem) as problem:
         raise CompileError(name, problem.line, problem.col, problem.message) from None
 
 
-def check(source, name="<program>"):
+def check(source, name="<program>", base_dir=None):
     """Type check a program without generating anything. Returns one
     (keyword, name, type) for each declaration, the type as text, such as
     ("feature", "ret", "Stream[bar 1s, lag 0ms]"). Raises CompileError
     for a program that is refused."""
-    return [(decl["word"], decl["name"], _check.type_text(value)) for decl, value in _checked(source, name)]
+    return [
+        (decl["word"], decl["name"], _check.type_text(value))
+        for decl, value in _checked(source, name, base_dir=base_dir)
+    ]
 
 
-def compile(source, name="<program>", backend="pandas"):  # noqa: A001
+def compile(source, name="<program>", backend="pandas", base_dir=None):  # noqa: A001
     """Compile a program given as text. Returns a `Program`. Raises
     CompileError for a program that is refused, and then nothing has been
     generated. `name` is what messages and the generated code call the
     program. `backend` is `"pandas"` (default), `"polars"`, or `"stream"`."""
     if backend not in ("pandas", "polars", "stream"):
         raise ValueError("unknown backend %r: use 'pandas', 'polars', or 'stream'" % (backend,))
-    checked = _checked(source, name)
+    checked = _checked(source, name, base_dir=base_dir)
     emitter = {"pandas": _emit, "polars": _emit_polars, "stream": _emit_stream}[backend]
     return Program(name, checked, emitter.program(os.path.basename(name), checked), backend=backend)
 
 
 def compile_file(path, backend="pandas"):
     """Compile the program in a file."""
-    with open(path, "rb") as f:
-        return compile(f.read(), name=str(path), backend=backend)
+    abs_path = os.path.abspath(str(path))
+    with open(abs_path, "rb") as f:
+        raw = f.read()
+    if backend not in ("pandas", "polars", "stream"):
+        raise ValueError("unknown backend %r: use 'pandas', 'polars', or 'stream'" % (backend,))
+    checked = _checked(raw, str(path), base_dir=os.path.dirname(abs_path), source_path=abs_path)
+    emitter = {"pandas": _emit, "polars": _emit_polars, "stream": _emit_stream}[backend]
+    return Program(str(path), checked, emitter.program(os.path.basename(str(path)), checked), backend=backend)
 
 
 def _find_the_runtime(backend="pandas"):

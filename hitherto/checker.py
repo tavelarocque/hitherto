@@ -671,9 +671,12 @@ def check_annotation(name, decl, value):
     return (declared[0], declared[1], declared[2], causes)
 
 
-def checked_program(decls):
+def checked_program(decls, base_dir=None, source_path=None):
     """Each declaration with its checked value, in source order, for a
     program the checker accepts. Raises CheckProblem for one it does not."""
+    if any(d["word"] in ("fn", "import") for d in decls):
+        from . import expand
+        decls = expand.expand_program(decls, base_dir=base_dir, source_path=source_path)
     env = {}  # name -> (value, (line, col) of the defining name)
     checked = []
     for decl in decls:
@@ -725,20 +728,22 @@ def checked_program(decls):
     return checked
 
 
-def check_program(decls):
+def check_program(decls, base_dir=None, source_path=None):
     """What `htoc --check` prints: one line for each declaration."""
     return "".join(
-        "%s %s : %s\n" % (decl["word"], decl["name"], type_text(value)) for decl, value in checked_program(decls)
+        "%s %s : %s\n" % (decl["word"], decl["name"], type_text(value))
+        for decl, value in checked_program(decls, base_dir=base_dir, source_path=source_path)
     )
 
 
 def run(path):
     """Return (stdout_text, stderr_text, exit_code), like htoc --check."""
+    import os
     with open(path, "rb") as f:
         src = f.read().decode("latin-1")
     try:
         decls = parser.Parser(src).program()
-        return check_program(decls), "", 0
+        return check_program(decls, base_dir=os.path.dirname(os.path.abspath(path)), source_path=path), "", 0
     except (lexer.LexError, parser.SyntaxProblem, CheckProblem) as e:
         return "", "%s:%d:%d: error: %s\n" % (path, e.line, e.col, e.message), 1
 

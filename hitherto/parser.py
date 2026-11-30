@@ -107,10 +107,79 @@ class Parser:
 
     def program(self):
         decls = []
-        while self.kind() in ("INPUT", "LET", "FEATURE", "LABEL"):
-            decls.append(self.decl())
+        while self.kind() in ("INPUT", "LET", "FEATURE", "LABEL") or (
+            self.kind() == "IDENT" and self.peek()[3] in ("fn", "import")
+        ):
+            if self.kind() == "IDENT" and self.peek()[3] == "import":
+                decls.append(self.import_decl())
+            elif self.kind() == "IDENT" and self.peek()[3] == "fn":
+                decls.append(self.fn_decl())
+            else:
+                decls.append(self.decl())
         self.take("EOF")
         return decls
+
+    def import_decl(self):
+        start = self.here()
+        self.take("IDENT")  # 'import'
+        first = self.take("IDENT")
+        mod_start = (first[0], first[1])
+        parts = [first[3]]
+        while self.kind() == "SLASH":
+            self.take("SLASH")
+            seg = self.take("IDENT")
+            parts.append(seg[3])
+        mod_name = "/".join(parts)
+        return {
+            "word": "import",
+            "name": mod_name,
+            "module": mod_name,
+            "decl_span": (start, self.last_stop),
+            "name_span": (mod_start, self.last_stop),
+            "type_text": None,
+            "type_span": None,
+            "type_struct": None,
+            "body": None,
+        }
+
+    def fn_decl(self):
+        start = self.here()
+        self.take("IDENT")  # 'fn'
+        name = self.take("IDENT")
+        name_span = ((name[0], name[1]), self.last_stop)
+        self.take("LPAREN")
+        params = []
+        if self.kind() != "RPAREN":
+            p = self.take("IDENT")
+            params.append(p[3])
+            while self.kind() == "COMMA":
+                self.take("COMMA")
+                p = self.take("IDENT")
+                params.append(p[3])
+        self.take("RPAREN")
+        self.take("EQUALS")
+        local_lets = []
+        while self.kind() == "LET":
+            local_lets.append(self.decl())
+        if local_lets:
+            if self.kind() != "IDENT" or self.peek()[3] != "return":
+                self.fail()
+            self.take("IDENT")  # 'return'
+        elif self.kind() == "IDENT" and self.peek()[3] == "return":
+            self.take("IDENT")
+        body = self.expr(1)
+        return {
+            "word": "fn",
+            "name": name[3],
+            "params": params,
+            "lets": local_lets,
+            "decl_span": (start, self.last_stop),
+            "name_span": name_span,
+            "type_text": None,
+            "type_span": None,
+            "type_struct": None,
+            "body": body,
+        }
 
     def decl(self):
         start = self.here()
@@ -310,6 +379,14 @@ def expr_lines(node, indent):
 
 
 def decl_text(d):
+    if d["word"] == "import":
+        return "import " + d["module"]
+    if d["word"] == "fn":
+        head = "fn %s(%s) = " % (d["name"], ", ".join(d["params"]))
+        if d.get("lets"):
+            inner = "; ".join(decl_text(ld) for ld in d["lets"])
+            return head + inner + "; return " + expr_text(d["body"])
+        return head + expr_text(d["body"])
     head = "%s %s" % (d["word"], d["name"])
     if d["type_text"] is not None:
         head += " : " + d["type_text"]

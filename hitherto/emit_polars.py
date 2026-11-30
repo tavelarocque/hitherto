@@ -232,14 +232,17 @@ def program(source, checked):
     return "\n".join(lines) + "\n"
 
 
-def compile_text(src, source):
-    return program(source, checker.checked_program(parser.Parser(src).program()))
+def compile_text(src, source, base_dir=None, source_path=None):
+    return program(
+        source,
+        checker.checked_program(parser.Parser(src).program(), base_dir=base_dir, source_path=source_path),
+    )
 
 
 def run(path):
     with open(path, "rb") as f:
         src = f.read().decode("latin-1")
     try:
-        return compile_text(src, os.path.basename(path)), "", 0
+        return compile_text(src, os.path.basename(path), base_dir=os.path.dirname(os.path.abspath(path)), source_path=path), "", 0
     except (lexer.LexError, parser.SyntaxProblem, checker.CheckProblem) as e:
         return "", "%s:%d:%d: error: %s\n" % (path, e.line, e.col, e.message), 1

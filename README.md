@@ -489,6 +489,7 @@ LICENSE               MIT
 | `31-lsp-ewm-and-polars-backend.md` | Zero-dependency LSP server (`--lsp`), `ewm(s, halflife, mean \| std)`, Polars codegen backend (`--backend polars`), and version 0.3.0 |
 | `32-jupyter-and-vectorized-polars.md` | Jupyter notebook (`.ipynb`) linting, vectorized Polars runtime (200-stock ITCH parity), and version 0.4.0 |
 | `33-streaming-fn-lean-rust-bitemporal.md` | Live streaming backend (`--backend stream`), `fn`/imports, Lean 4 proof, SSA IR + Rust backend (`--backend rust`), bitemporal types (`as_of`), and version 0.5.0 |
+| `34-rust-panels-math-conditionals-and-html-audit.md` | Full Rust panel/bitemporal backend, math & conditional intrinsics (`abs`/`log`/`exp`/`sqrt`/`sign`/`clip`/`gt`..`ne`/`where`), Lean 4 extensions, `self.*`/`[tool.hitherto]`/`--format html` linter upgrades, and version 0.6.0 |
 
 ## Licence
 

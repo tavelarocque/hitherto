@@ -2,7 +2,7 @@
   "name": "hitherto",
   "displayName": "Hitherto Look-Ahead Linter & Language",
   "description": "Live look-ahead bias diagnostics for Python (pandas, Polars, scikit-learn) and Hitherto (.hto) pipelines via hitherto --lsp.",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "publisher": "tavelarocque",
   "license": "MIT",
   "engines": {

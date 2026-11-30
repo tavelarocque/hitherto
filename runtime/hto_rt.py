@@ -913,3 +913,70 @@ def clip(x, lo, hi):
     if xv != xv or lov != lov or hiv != hiv:
         return np.nan
     return min(max(xv, lov), hiv)
+
+
+def cmp_op(a, b, op):
+    """Elementwise comparison returning 1.0 (true), 0.0 (false), or NaN if either side is NaN."""
+    if isinstance(a, pd.Series) or isinstance(b, pd.Series):
+        if isinstance(a, pd.Series) and isinstance(b, pd.Series):
+            sa, sb = a.align(b, join="outer")
+        elif isinstance(a, pd.Series):
+            sa, sb = a, pd.Series(float(b), index=a.index)
+        else:
+            sa, sb = pd.Series(float(a), index=b.index), b
+        va = sa.to_numpy(dtype="float64", copy=False)
+        vb = sb.to_numpy(dtype="float64", copy=False)
+        valid = (~np.isnan(va)) & (~np.isnan(vb))
+        with np.errstate(all="ignore"):
+            if op == "gt":
+                cond = va > vb
+            elif op == "ge":
+                cond = va >= vb
+            elif op == "lt":
+                cond = va < vb
+            elif op == "le":
+                cond = va <= vb
+            elif op == "eq":
+                cond = va == vb
+            elif op == "ne":
+                cond = va != vb
+            else:
+                raise ValueError("unknown cmp op %r" % (op,))
+        out = np.where(valid, np.where(cond, 1.0, 0.0), np.nan)
+        return pd.Series(out, index=sa.index, dtype="float64")
+    va, vb = float(a), float(b)
+    if va != va or vb != vb:
+        return np.nan
+    res = {"gt": va > vb, "ge": va >= vb, "lt": va < vb, "le": va <= vb, "eq": va == vb, "ne": va != vb}[op]
+    return 1.0 if res else 0.0
+
+
+def where(cond, a, b):
+    """Elementwise conditional: returns `a` where `cond != 0`, `b` where `cond == 0`, NaN where `cond` is NaN."""
+    if isinstance(cond, dict) or isinstance(a, dict) or isinstance(b, dict):
+        panels = [x for x in (cond, a, b) if isinstance(x, dict)]
+        keys = sorted(set().union(*(p.keys() for p in panels)))
+        out = {}
+        for k in keys:
+            ck = cond[k] if isinstance(cond, dict) and k in cond else (cond.iloc[0:0] if isinstance(cond, dict) else cond)
+            ak = a[k] if isinstance(a, dict) and k in a else (a.iloc[0:0] if isinstance(a, dict) else a)
+            bk = b[k] if isinstance(b, dict) and k in b else (b.iloc[0:0] if isinstance(b, dict) else b)
+            out[k] = where(ck, ak, bk)
+        return out
+    if isinstance(cond, pd.Series) or isinstance(a, pd.Series) or isinstance(b, pd.Series):
+        ref = cond if isinstance(cond, pd.Series) else (a if isinstance(a, pd.Series) else b)
+        sc = cond if isinstance(cond, pd.Series) else pd.Series(float(cond), index=ref.index)
+        sa = a if isinstance(a, pd.Series) else pd.Series(float(a), index=ref.index)
+        sb = b if isinstance(b, pd.Series) else pd.Series(float(b), index=ref.index)
+        sc, sa = sc.align(sa, join="outer")
+        sc, sb = sc.align(sb, join="outer")
+        sa, sb = sa.align(sb, join="outer")
+        vc = sc.to_numpy(dtype="float64", copy=False)
+        va = sa.to_numpy(dtype="float64", copy=False)
+        vb = sb.to_numpy(dtype="float64", copy=False)
+        out = np.where(np.isnan(vc), np.nan, np.where(vc != 0.0, va, vb))
+        return pd.Series(out, index=sc.index, dtype="float64")
+    vc = float(cond)
+    if vc != vc:
+        return np.nan
+    return float(a) if vc != 0.0 else float(b)

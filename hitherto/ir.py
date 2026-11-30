@@ -228,21 +228,37 @@ class _Lowerer:
             return self.emit_node(
                 "unary_math", (sid,), {"op": f}, s.kind, s.grid, s.lag, from_panel=s.from_panel
             )
-        if f == "clip":
+        if f in ("gt", "ge", "lt", "le", "eq", "ne"):
+            lid = self.lower_expr(args[0])
+            rid = self.lower_expr(args[1])
+            l, r = self.get(lid), self.get(rid)
+            if l.kind == "num" and r.kind == "num":
+                kind, grid, lag, fp = "num", None, 0, False
+            elif l.kind == "num":
+                kind, grid, lag, fp = r.kind, r.grid, r.lag, r.from_panel
+            elif r.kind == "num":
+                kind, grid, lag, fp = l.kind, l.grid, l.lag, l.from_panel
+            else:
+                kind = "panel" if "panel" in (l.kind, r.kind) else "stream"
+                grid = l.grid
+                lag = r.lag if checker.lag_at_most(l.lag, r.lag) else l.lag
+                fp = l.from_panel or r.from_panel
+            return self.emit_node("cmp_op", (lid, rid), {"op": f}, kind, grid, lag, from_panel=fp)
+        if f in ("clip", "where"):
             xid = self.lower_expr(args[0])
             loid = self.lower_expr(args[1])
             hiid = self.lower_expr(args[2])
             nodes_c = [self.get(xid), self.get(loid), self.get(hiid)]
             series = [n for n in nodes_c if n.kind in ("stream", "panel")]
             if not series:
-                return self.emit_node("clip", (xid, loid, hiid), {}, "num", None, 0)
+                return self.emit_node(f, (xid, loid, hiid), {}, "num", None, 0)
             kind = "panel" if any(n.kind == "panel" for n in series) else "stream"
             grid = series[0].grid
             lag = series[0].lag
             for n in series[1:]:
                 lag = n.lag if checker.lag_at_most(lag, n.lag) else lag
             fp = any(n.from_panel for n in series)
-            return self.emit_node("clip", (xid, loid, hiid), {}, kind, grid, lag, from_panel=fp)
+            return self.emit_node(f, (xid, loid, hiid), {}, kind, grid, lag, from_panel=fp)
         if f == "fill":
             sid = self.lower_expr(args[0])
             xid = self.lower_expr(args[1])

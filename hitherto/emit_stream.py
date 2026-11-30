@@ -172,6 +172,24 @@ class _Builder:
             if k == emit.NUM:
                 return 'hto_rt_stream.unary_math_scalar(%s, "%s")' % (v, f), emit.NUM
             return self.build_unary(v, k, 'hto_rt_stream.UnaryMathNode("%s")' % f)
+        if f in ("gt", "ge", "lt", "le", "eq", "ne") and len(args) == 2:
+            lv, lk = self.build_expr(args[0])
+            rv, rk = self.build_expr(args[1])
+            if lk == emit.NUM and rk == emit.NUM:
+                return 'hto_rt_stream._binop(%s, %s, "%s")' % (lv, rv, f), emit.NUM
+            if rk == emit.NUM:
+                return self.build_unary(lv, lk, 'hto_rt_stream.ScalarBinOpNode(%s, "%s", scalar_left=False)' % (rv, f))
+            if lk == emit.NUM:
+                return self.build_unary(rv, rk, 'hto_rt_stream.ScalarBinOpNode(%s, "%s", scalar_left=True)' % (lv, f))
+            out = self.fresh()
+            if lk == emit.STREAM and rk == emit.STREAM:
+                self.add('%s = hto_rt_stream.BinaryAlignNode(%s, %s, "%s")' % (out, lv, rv, f))
+                return out, emit.STREAM
+            self.add(
+                '%s = hto_rt_stream.PanelPairNode(%s, %s, "%s", "%s", lambda a, b: hto_rt_stream.BinaryAlignNode(a, b, "%s"), reads=False)'
+                % (out, lv, rv, lk, rk, f)
+            )
+            return out, emit.PANEL
         if f == "clip" and len(args) == 3:
             xv, xk = self.build_expr(args[0])
             lv, lk = self.build_expr(args[1])
@@ -181,6 +199,26 @@ class _Builder:
             if lk == emit.NUM and hk == emit.NUM:
                 return self.build_unary(xv, xk, "hto_rt_stream.ClipScalarNode(%s, %s)" % (lv, hv))
             raise emit.Unchecked("stream clip currently requires scalar bounds")
+        if f == "where" and len(args) == 3:
+            cv, ck = self.build_expr(args[0])
+            av, ak = self.build_expr(args[1])
+            bv, bk = self.build_expr(args[2])
+            if ck == emit.NUM and ak == emit.NUM and bk == emit.NUM:
+                return "(%s if %s != 0.0 else %s)" % (av, cv, bv), emit.NUM
+            if ak == emit.NUM and bk == emit.NUM:
+                return self.build_unary(cv, ck, "hto_rt_stream.WhereScalarNode(%s, %s)" % (av, bv))
+            if ck == emit.STREAM and ak in (emit.STREAM, emit.NUM) and bk in (emit.STREAM, emit.NUM):
+                out = self.fresh()
+                a_src = av if ak == emit.STREAM else "None"
+                b_src = bv if bk == emit.STREAM else "None"
+                a_sc = "None" if ak == emit.STREAM else av
+                b_sc = "None" if bk == emit.STREAM else bv
+                self.add(
+                    "%s = hto_rt_stream.WhereAlignNode(%s, %s, %s, a_scalar=%s, b_scalar=%s)"
+                    % (out, cv, a_src, b_src, a_sc, b_sc)
+                )
+                return out, emit.STREAM
+            raise emit.Unchecked("stream where requires stream condition with stream or scalar branches")
         if f == "fill" and len(args) == 2:
             sv, sk = self.build_expr(args[0])
             xv, xk = self.build_expr(args[1])

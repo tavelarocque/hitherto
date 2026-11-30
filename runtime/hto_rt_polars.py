@@ -793,3 +793,52 @@ def clip(x, lo, hi):
         out[pos] = _vals(a)
         return out
     return _from_arrays(ts, np.clip(_align(x), _align(lo), _align(hi)))
+
+
+def cmp_op(a, b, op):
+    a_df, b_df = isinstance(a, pl.DataFrame), isinstance(b, pl.DataFrame)
+    if not a_df and not b_df:
+        va, vb = float(a), float(b)
+        if va != va or vb != vb:
+            return float("nan")
+        res = {"gt": va > vb, "ge": va >= vb, "lt": va < vb, "le": va <= vb, "eq": va == vb, "ne": va != vb}[op]
+        return 1.0 if res else 0.0
+    if a_df and not b_df:
+        ts, va, vb = _ts_ns(a), _vals(a), np.full(len(a), float(b), dtype=np.float64)
+    elif b_df and not a_df:
+        ts, va, vb = _ts_ns(b), np.full(len(b), float(a), dtype=np.float64), _vals(b)
+    else:
+        joined = a.join(b, on="ts", how="full", coalesce=True).sort("ts")
+        ts = _ts_ns(joined)
+        va = joined["value"].cast(pl.Float64).fill_null(float("nan")).to_numpy()
+        vb = joined["value_right"].cast(pl.Float64).fill_null(float("nan")).to_numpy()
+    valid = (~np.isnan(va)) & (~np.isnan(vb))
+    with np.errstate(all="ignore"):
+        cond = {"gt": va > vb, "ge": va >= vb, "lt": va < vb, "le": va <= vb, "eq": va == vb, "ne": va != vb}[op]
+    return _from_arrays(ts, np.where(valid, np.where(cond, 1.0, 0.0), np.nan))
+
+
+def where(cond, a, b):
+    if isinstance(cond, dict) or isinstance(a, dict) or isinstance(b, dict):
+        panels = [x for x in (cond, a, b) if isinstance(x, dict)]
+        keys = sorted(set().union(*(p.keys() for p in panels)))
+        out = {}
+        for k in keys:
+            ck = cond[k] if isinstance(cond, dict) and k in cond else (_empty_stream() if isinstance(cond, dict) else cond)
+            ak = a[k] if isinstance(a, dict) and k in a else (_empty_stream() if isinstance(a, dict) else a)
+            bk = b[k] if isinstance(b, dict) and k in b else (_empty_stream() if isinstance(b, dict) else b)
+            out[k] = where(ck, ak, bk)
+        return out
+    dfs = [x for x in (cond, a, b) if isinstance(x, pl.DataFrame)]
+    if not dfs:
+        vc = float(cond)
+        return float("nan") if vc != vc else (float(a) if vc != 0.0 else float(b))
+    ts = np.unique(np.concatenate([_ts_ns(d) for d in dfs]))
+    def _align(x):
+        if not isinstance(x, pl.DataFrame):
+            return np.full(len(ts), float(x), dtype=np.float64)
+        out = np.full(len(ts), np.nan, dtype=np.float64)
+        out[np.searchsorted(ts, _ts_ns(x))] = _vals(x)
+        return out
+    vc, va, vb = _align(cond), _align(a), _align(b)
+    return _from_arrays(ts, np.where(np.isnan(vc), np.nan, np.where(vc != 0.0, va, vb)))

@@ -181,6 +181,29 @@ def _emit_node(node, nodes_by_id):
             return '    let %s = hto_rt::each(&%s, |s| hto_rt::unary_math(s, "%s"));' % (dst, _var(a.id), mop)
         return '    let %s = hto_rt::unary_math(&%s, "%s");' % (dst, _var(a.id), mop)
 
+    if op == "cmp_op":
+        cop = attrs["op"]
+        l, r = nodes_by_id[args[0]], nodes_by_id[args[1]]
+        if l.kind == "num" and r.kind == "num":
+            return '    let %s: f64 = hto_rt::cmp_scalar(%s, %s, "%s");' % (dst, _var(l.id), _var(r.id), cop)
+        if r.kind == "num":
+            if l.kind == "panel":
+                return '    let %s = hto_rt::each(&%s, |s| hto_rt::cmp_stream_scalar(s, %s, "%s", false));' % (
+                    dst, _var(l.id), _var(r.id), cop
+                )
+            return '    let %s = hto_rt::cmp_stream_scalar(&%s, %s, "%s", false);' % (
+                dst, _var(l.id), _var(r.id), cop
+            )
+        if l.kind == "num":
+            if r.kind == "panel":
+                return '    let %s = hto_rt::each(&%s, |s| hto_rt::cmp_stream_scalar(s, %s, "%s", true));' % (
+                    dst, _var(r.id), _var(l.id), cop
+                )
+            return '    let %s = hto_rt::cmp_stream_scalar(&%s, %s, "%s", true);' % (
+                dst, _var(r.id), _var(l.id), cop
+            )
+        return _emit_pair(dst, l, r, 'hto_rt::cmp_op(a, b, "%s")' % cop, reads=False)
+
     if op == "clip":
         x, lo, hi = nodes_by_id[args[0]], nodes_by_id[args[1]], nodes_by_id[args[2]]
         if x.kind == "num" and lo.kind == "num" and hi.kind == "num":
@@ -191,6 +214,24 @@ def _emit_node(node, nodes_by_id):
             )
         return "    let %s = hto_rt::clip_scalar(&%s, %s, %s);" % (
             dst, _var(x.id), _var(lo.id), _var(hi.id)
+        )
+
+    if op == "where":
+        c, a, b = nodes_by_id[args[0]], nodes_by_id[args[1]], nodes_by_id[args[2]]
+        if c.kind == "num" and a.kind == "num" and b.kind == "num":
+            return "    let %s: f64 = if %s.is_nan() { f64::NAN } else if %s != 0.0 { %s } else { %s };" % (
+                dst, _var(c.id), _var(c.id), _var(a.id), _var(b.id)
+            )
+        if c.kind == "stream" and a.kind == "num" and b.kind == "num":
+            return "    let %s = hto_rt::where_scalar(&%s, %s, %s);" % (
+                dst, _var(c.id), _var(a.id), _var(b.id)
+            )
+        if c.kind == "stream" and a.kind == "stream" and b.kind == "stream":
+            return "    let %s = hto_rt::where_stream(&%s, &%s, &%s);" % (
+                dst, _var(c.id), _var(a.id), _var(b.id)
+            )
+        return "    let %s = hto_rt::where_scalar(&%s, %s, %s);" % (
+            dst, _var(c.id), _var(a.id), _var(b.id)
         )
 
     if op == "fill":

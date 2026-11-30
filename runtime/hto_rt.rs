@@ -752,3 +752,78 @@ pub fn clip_scalar(s: &Stream, lo: f64, hi: f64) -> Stream {
         val: s.val.iter().map(|&v| if v.is_nan() || lo.is_nan() || hi.is_nan() { f64::NAN } else { v.max(lo).min(hi) }).collect(),
     }
 }
+
+pub fn cmp_scalar(a: f64, b: f64, op: &str) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
+    let ok = match op {
+        "gt" => a > b,
+        "ge" => a >= b,
+        "lt" => a < b,
+        "le" => a <= b,
+        "eq" => a == b,
+        "ne" => a != b,
+        _ => return f64::NAN,
+    };
+    if ok { 1.0 } else { 0.0 }
+}
+
+pub fn cmp_stream_scalar(s: &Stream, c: f64, op: &str, scalar_left: bool) -> Stream {
+    Stream {
+        ts: s.ts.clone(),
+        val: s.val.iter().map(|&v| if scalar_left { cmp_scalar(c, v, op) } else { cmp_scalar(v, c, op) }).collect(),
+    }
+}
+
+pub fn cmp_op(a: &Stream, b: &Stream, op: &str) -> Stream {
+    let mut ts = Vec::with_capacity(a.len().max(b.len()));
+    let mut val = Vec::with_capacity(a.len().max(b.len()));
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if a.ts[i] == b.ts[j] {
+            ts.push(a.ts[i]);
+            val.push(cmp_scalar(a.val[i], b.val[j], op));
+            i += 1;
+            j += 1;
+        } else if a.ts[i] < b.ts[j] {
+            ts.push(a.ts[i]);
+            val.push(f64::NAN);
+            i += 1;
+        } else {
+            ts.push(b.ts[j]);
+            val.push(f64::NAN);
+            j += 1;
+        }
+    }
+    while i < a.len() { ts.push(a.ts[i]); val.push(f64::NAN); i += 1; }
+    while j < b.len() { ts.push(b.ts[j]); val.push(f64::NAN); j += 1; }
+    Stream { ts, val }
+}
+
+pub fn where_scalar(cond: &Stream, a: f64, b: f64) -> Stream {
+    Stream {
+        ts: cond.ts.clone(),
+        val: cond.val.iter().map(|&c| if c.is_nan() { f64::NAN } else if c != 0.0 { a } else { b }).collect(),
+    }
+}
+
+pub fn where_stream(cond: &Stream, a: &Stream, b: &Stream) -> Stream {
+    let mut all_ts: BTreeSet<i64> = BTreeSet::new();
+    for &t in &cond.ts { all_ts.insert(t); }
+    for &t in &a.ts { all_ts.insert(t); }
+    for &t in &b.ts { all_ts.insert(t); }
+    let ts: Vec<i64> = all_ts.into_iter().collect();
+    let mut val = Vec::with_capacity(ts.len());
+    for &t in &ts {
+        let vc = cond.ts.binary_search(&t).map(|i| cond.val[i]).unwrap_or(f64::NAN);
+        if vc.is_nan() {
+            val.push(f64::NAN);
+        } else if vc != 0.0 {
+            val.push(a.ts.binary_search(&t).map(|i| a.val[i]).unwrap_or(f64::NAN));
+        } else {
+            val.push(b.ts.binary_search(&t).map(|i| b.val[i]).unwrap_or(f64::NAN));
+        }
+    }
+    Stream { ts, val }
+}

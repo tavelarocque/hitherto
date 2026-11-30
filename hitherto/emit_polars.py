@@ -141,8 +141,14 @@ def call(env, node):
         return over(env, args[0], lambda s: 'hto_rt_polars.ewm(%s, %d, "%s")' % (s, h_ns, emit.word(args[2])))
     if f in ("abs", "log", "exp", "sqrt", "sign") and len(args) == 1:
         return over(env, args[0], lambda s: 'hto_rt_polars.unary_math(%s, "%s")' % (s, f))
+    if f in ("gt", "ge", "lt", "le", "eq", "ne") and len(args) == 2:
+        return over2(env, args[0], args[1], lambda x, y: 'hto_rt_polars.cmp_op(%s, %s, "%s")' % (x, y, f))
     if f == "clip" and len(args) == 3:
         return "hto_rt_polars.clip(%s, %s, %s)" % (
+            expr_at(env, args[0]), expr_at(env, args[1]), expr_at(env, args[2])
+        )
+    if f == "where" and len(args) == 3:
+        return "hto_rt_polars.where(%s, %s, %s)" % (
             expr_at(env, args[0]), expr_at(env, args[1]), expr_at(env, args[2])
         )
     if f == "fill" and len(args) == 2:

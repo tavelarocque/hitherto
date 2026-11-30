@@ -68,6 +68,7 @@ BAR_STAMPS = ("at_end", "at_start")
 ACROSS_MODES = ("rank", "demean", "zscore", "mean", "sum", "count")
 ONE_NUMBER_PER_BAR = ("mean", "sum", "count")  # these give a stream, the rest a panel
 UNARY_MATH = ("abs", "log", "exp", "sqrt", "sign")
+CMP_OPS = ("gt", "ge", "lt", "le", "eq", "ne")
 
 
 class CheckProblem(Exception):
@@ -355,8 +356,10 @@ def check_expr(env, node):
         return check_latest_revision(env, node)
     if name in UNARY_MATH:
         return check_unary_math(env, node)
-    if name == "clip":
-        return check_clip(env, node)
+    if name in CMP_OPS:
+        return check_cmp(env, node)
+    if name in ("clip", "where"):
+        return check_ternary(env, node)
     if name in ("zscore", "minmax"):
         return check_scaled(env, node)
     if name == "ewm":
@@ -429,26 +432,59 @@ def check_unary_math(env, node):
     return val
 
 
-def check_clip(env, node):
-    if len(node.children) != 3:
+def check_cmp(env, node):
+    fname = node.text
+    if len(node.children) != 2:
         raise CheckProblem(
             node.start,
-            "`clip` takes 3 arguments (a value, a lower bound and an upper bound), but got %d"
-            % len(node.children),
+            "`%s` takes 2 arguments (two numbers, streams or panels), but got %d"
+            % (fname, len(node.children)),
         )
-    x_node, lo_node, hi_node = node.children
-    x = check_expr(env, x_node)
-    lo = check_expr(env, lo_node)
-    hi = check_expr(env, hi_node)
-    for nd, v in ((x_node, x), (lo_node, lo), (hi_node, hi)):
+    a_node, b_node = node.children
+    a = check_expr(env, a_node)
+    b = check_expr(env, b_node)
+    for nd, v in ((a_node, a), (b_node, b)):
         _check_not_bitemporal(nd.start, v)
         if v[0] not in ("num", "stream", "panel"):
             raise CheckProblem(
                 nd.start,
-                "arguments of `clip` must be numbers, streams or panels, but this is a %s"
-                % kind_name(v),
+                "arguments of `%s` must be numbers, streams or panels, but this is a %s"
+                % (fname, kind_name(v)),
             )
-    series = [v for v in (x, lo, hi) if v[0] in SERIES]
+    if a[0] == "num":
+        return b
+    if b[0] == "num":
+        return a
+    if a[1] != b[1]:
+        raise CheckProblem(
+            node.start,
+            "the two arguments of `%s` are on different grids, `%s` and `%s`"
+            % (fname, grid_text(a[1]), grid_text(b[1])),
+        )
+    lag = b[2] if lag_at_most(a[2], b[2]) else a[2]
+    return (together(a, b), a[1], lag, causes_of_later(a, b))
+
+
+def check_ternary(env, node):
+    fname = node.text
+    if len(node.children) != 3:
+        raise CheckProblem(
+            node.start,
+            "`%s` takes 3 arguments, but got %d" % (fname, len(node.children)),
+        )
+    a_node, b_node, c_node = node.children
+    a = check_expr(env, a_node)
+    b = check_expr(env, b_node)
+    c = check_expr(env, c_node)
+    for nd, v in ((a_node, a), (b_node, b), (c_node, c)):
+        _check_not_bitemporal(nd.start, v)
+        if v[0] not in ("num", "stream", "panel"):
+            raise CheckProblem(
+                nd.start,
+                "arguments of `%s` must be numbers, streams or panels, but this is a %s"
+                % (fname, kind_name(v)),
+            )
+    series = [v for v in (a, b, c) if v[0] in SERIES]
     if not series:
         return ("num",)
     grid = series[0][1]
@@ -456,8 +492,8 @@ def check_clip(env, node):
         if s[1] != grid:
             raise CheckProblem(
                 node.start,
-                "arguments of `clip` are on different grids, `%s` and `%s`"
-                % (grid_text(grid), grid_text(s[1])),
+                "arguments of `%s` are on different grids, `%s` and `%s`"
+                % (fname, grid_text(grid), grid_text(s[1])),
             )
     out = series[0]
     for s in series[1:]:

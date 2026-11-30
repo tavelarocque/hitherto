@@ -57,6 +57,18 @@ def _binop(a, b, op):
             sign_b = -1.0 if math.copysign(1.0, b) < 0 else 1.0
             return math.inf if sign_a * sign_b > 0 else -math.inf
         return a / b
+    if op == "gt":
+        return 1.0 if a > b else 0.0
+    if op == "ge":
+        return 1.0 if a >= b else 0.0
+    if op == "lt":
+        return 1.0 if a < b else 0.0
+    if op == "le":
+        return 1.0 if a <= b else 0.0
+    if op == "eq":
+        return 1.0 if a == b else 0.0
+    if op == "ne":
+        return 1.0 if a != b else 0.0
     raise ValueError("unknown binary operator %r" % (op,))
 
 
@@ -237,6 +249,77 @@ class ClipScalarNode(Node):
             self._emit(ts_ns, NAN)
         else:
             self._emit(ts_ns, min(max(val, self.lo), self.hi))
+
+
+class WhereScalarNode(Node):
+    def __init__(self, a, b):
+        super().__init__()
+        self.a = float(a)
+        self.b = float(b)
+
+    def on_event(self, src, ts_ns, val):
+        if _is_nan(val):
+            self._emit(ts_ns, NAN)
+        else:
+            self._emit(ts_ns, self.a if val != 0.0 else self.b)
+
+
+class WhereAlignNode(Node):
+    """Exact index-aligned ternary conditional `where(cond, a, b)` for streams/scalars."""
+
+    def __init__(self, c_src, a_src, b_src, a_scalar=None, b_scalar=None):
+        super().__init__()
+        self.c_src = c_src
+        self.a_src = a_src
+        self.b_src = b_src
+        self.a_scalar = None if a_scalar is None else float(a_scalar)
+        self.b_scalar = None if b_scalar is None else float(b_scalar)
+        self._bufs = {s: {} for s in (c_src, a_src, b_src) if s is not None}
+        self._wms = {s: None for s in (c_src, a_src, b_src) if s is not None}
+        self._flushed = {s: False for s in (c_src, a_src, b_src) if s is not None}
+        for s in self._bufs:
+            s.connect(self)
+
+    def _drain(self):
+        all_flushed = all(self._flushed.values())
+        all_ts = set()
+        for buf in self._bufs.values():
+            all_ts.update(buf.keys())
+        if not all_ts:
+            return
+        if all_flushed:
+            ready = sorted(all_ts)
+        else:
+            active_wms = [self._wms[s] for s in self._bufs if not self._flushed[s]]
+            if any(w is None for w in active_wms):
+                return
+            limit = min(active_wms)
+            ready = sorted(t for t in all_ts if t <= limit)
+        for t in ready:
+            vc = self._bufs[self.c_src].pop(t, NAN)
+            va = self._bufs[self.a_src].pop(t, NAN) if self.a_src is not None else self.a_scalar
+            vb = self._bufs[self.b_src].pop(t, NAN) if self.b_src is not None else self.b_scalar
+            if _is_nan(vc):
+                self._emit(t, NAN)
+            else:
+                self._emit(t, va if vc != 0.0 else vb)
+
+    def on_event(self, src, ts_ns, val):
+        self._bufs[src][ts_ns] = val
+        if self._wms[src] is None or ts_ns > self._wms[src]:
+            self._wms[src] = ts_ns
+        self._drain()
+
+    def on_watermark(self, src, wm_ns):
+        if self._wms[src] is None or wm_ns > self._wms[src]:
+            self._wms[src] = wm_ns
+        self._drain()
+
+    def on_flush(self, src, end_ns):
+        self._flushed[src] = True
+        self._drain()
+        if all(self._flushed.values()):
+            self.flush(end_ns)
 
 
 class BarNode(Node):

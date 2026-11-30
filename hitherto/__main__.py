@@ -4,7 +4,7 @@ and prints what `htoc` prints."""
 import os
 import sys
 
-from . import checker, emit, lexer, linter, parser
+from . import checker, emit, lexer, linter, lsp, parser
 from .version import VERSION
 
 USAGE = """usage: hitherto <file.hto>            compile to Python and print it
@@ -24,6 +24,13 @@ def main(arguments=None):
     if arguments == ["--version"]:
         print(VERSION)
         return 0
+    if arguments and arguments[0] == "--lsp":
+        if arguments[1:] == []:
+            return lsp.serve(ignore_labels=False)
+        if arguments[1:] == ["--ignore-labels"]:
+            return lsp.serve(ignore_labels=True)
+        sys.stderr.write(USAGE)
+        return 2
     modes = {
         "--tokens": lexer.run,
         "--parse": lambda path: parser.run(path, "parse"),

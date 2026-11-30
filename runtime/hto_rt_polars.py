@@ -13,6 +13,8 @@ import numpy as np
 import polars as pl
 
 MAX_BARS = 50_000_000
+_CHUNK = 2048
+_ONE_AT_A_TIME_BELOW = 64
 
 
 class TooManyBars(ValueError):
@@ -212,17 +214,74 @@ def _agg_slice(how, vals):
 
 
 def rolling(s, width_ns, mode, how, least=None):
-    ns, vals = _ts_ns(s), _vals(s)
-    n = len(ns)
-    out = np.full(n, np.nan, dtype=np.float64)
+    n = len(s)
+    if n == 0:
+        return _empty_stream()
     w = int(width_ns)
+    if mode == "trailing" and how in ("sum", "mean", "std", "min", "max", "count"):
+        win = "%dns" % w
+        clean = s.select(
+            pl.col("ts").cast(pl.Datetime("ns")).alias("ts"),
+            pl.col("value").cast(pl.Float64).fill_nan(None).alias("v"),
+        )
+        if how == "count":
+            cnt_expr = pl.col("v").is_not_null().cast(pl.Float64).rolling_sum_by("ts", window_size=win, closed="right", min_samples=1)
+            if least is not None:
+                expr = pl.when(cnt_expr >= float(least)).then(cnt_expr).otherwise(float("nan"))
+            else:
+                expr = cnt_expr
+            res = clean.select(pl.col("ts"), expr.alias("value"))
+            return res.with_columns(pl.col("value").fill_null(float("nan")))
+        mp = int(least) if least is not None else 1
+        if how == "std":
+            mp_std = max(2, mp)
+            res = clean.select(
+                pl.col("ts"),
+                pl.col("v").rolling_std_by("ts", window_size=win, closed="right", min_samples=mp_std).alias("sd"),
+                pl.col("v").rolling_min_by("ts", window_size=win, closed="right", min_samples=mp_std).alias("lo"),
+                pl.col("v").rolling_max_by("ts", window_size=win, closed="right", min_samples=mp_std).alias("hi"),
+            )
+            out = res.select(
+                pl.col("ts"),
+                pl.when(pl.col("lo").is_not_null() & (pl.col("lo") == pl.col("hi")))
+                .then(0.0)
+                .otherwise(pl.col("sd"))
+                .fill_null(float("nan"))
+                .alias("value"),
+            )
+            return out
+        fn_map = {
+            "sum": "rolling_sum_by",
+            "mean": "rolling_mean_by",
+            "min": "rolling_min_by",
+            "max": "rolling_max_by",
+        }
+        expr = getattr(pl.col("v"), fn_map[how])("ts", window_size=win, closed="right", min_samples=mp)
+        if how == "mean":
+            res = clean.select(
+                pl.col("ts"),
+                expr.alias("mu"),
+                pl.col("v").rolling_min_by("ts", window_size=win, closed="right", min_samples=mp).alias("lo"),
+                pl.col("v").rolling_max_by("ts", window_size=win, closed="right", min_samples=mp).alias("hi"),
+            )
+            return res.select(
+                pl.col("ts"),
+                pl.when(pl.col("lo").is_not_null() & (pl.col("lo") == pl.col("hi")))
+                .then(pl.col("lo"))
+                .otherwise(pl.col("mu"))
+                .fill_null(float("nan"))
+                .alias("value"),
+            )
+        return clean.select(pl.col("ts"), expr.fill_null(float("nan")).alias("value"))
+
+    ns, vals = _ts_ns(s), _vals(s)
+    out = np.full(n, np.nan, dtype=np.float64)
     for i in range(n):
         t = int(ns[i])
         if mode == "trailing":
             lo = int(np.searchsorted(ns, t - w, side="right"))
             hi = i + 1
         else:
-            # (t - w/2, t + w/2] in exact integer arithmetic
             lo = int(np.searchsorted(ns, t - (w // 2), side="right" if w % 2 == 0 else "left"))
             hi = int(np.searchsorted(ns, t + (w // 2), side="right"))
         window = vals[lo:hi]
@@ -230,6 +289,64 @@ def rolling(s, width_ns, mode, how, least=None):
             continue
         out[i] = _agg_slice(how, window)
     return _from_arrays(ns, out)
+
+
+def _still_adding(counts, k):
+    return int(np.searchsorted(-counts, -k, side="left"))
+
+
+def _totals(values, starts, counts):
+    total, lost = np.zeros(len(counts)), np.zeros(len(counts))
+    longest = int(counts[0]) if len(counts) else 0
+    k = 0
+    while k < longest:
+        m = _still_adding(counts, k)
+        if m < _ONE_AT_A_TIME_BELOW:
+            break
+        y = values[starts[:m] + k] - lost[:m]
+        t = total[:m] + y
+        gone = t - total[:m] - y
+        gone[gone != gone] = 0.0
+        lost[:m], total[:m] = gone, t
+        k += 1
+    if k < longest:
+        for b in range(_still_adding(counts, k)):
+            so_far, gone = float(total[b]), float(lost[b])
+            for x in values[starts[b] + k : starts[b] + counts[b]].tolist():
+                y = x - gone
+                t = so_far + y
+                gone = t - so_far - y
+                if gone != gone:
+                    gone = 0.0
+                so_far = t
+            total[b] = so_far
+    return total
+
+
+def _squares(values, starts, counts):
+    mean, squares = np.zeros(len(counts)), np.zeros(len(counts))
+    longest = int(counts[0]) if len(counts) else 0
+    k = 0
+    while k < longest:
+        m = _still_adding(counts, k)
+        if m < _ONE_AT_A_TIME_BELOW:
+            break
+        x = values[starts[:m] + k]
+        before = mean[:m].copy()
+        after = before + (x - before) / (k + 1)
+        squares[:m] += (x - after) * (x - before)
+        mean[:m] = after
+        k += 1
+    if k < longest:
+        for b in range(_still_adding(counts, k)):
+            mu, so_far, n = float(mean[b]), float(squares[b]), k
+            for x in values[starts[b] + k : starts[b] + counts[b]].tolist():
+                n += 1
+                before = mu
+                mu = before + (x - before) / n
+                so_far += (x - mu) * (x - before)
+            squares[b] = so_far
+    return squares
 
 
 def bar(s, width_ns, how, stamp="at_end", until=None):
@@ -245,11 +362,47 @@ def bar(s, width_ns, how, stamp="at_end", until=None):
         raise TooManyBars("bar would make %d rows (limit %d)" % (n_bars, MAX_BARS))
     bar_ends = first_end + np.arange(n_bars, dtype=np.int64) * step
     out_ts = bar_ends - step if stamp == "at_start" else bar_ends
-    out = np.full(n_bars, 0.0 if how == "count" else np.nan, dtype=np.float64)
-    bar_idx = (-(-ns // step) * step - first_end) // step
-    for b in np.unique(bar_idx):
-        if 0 <= b < n_bars:
-            out[b] = _agg_slice(how, vals[bar_idx == b])
+    there = vals == vals
+    if not there.any():
+        return _from_arrays(out_ts, np.full(n_bars, 0.0 if how == "count" else np.nan, dtype=np.float64))
+    v = vals[there]
+    b_idx = (-(-ns[there] // step) * step - first_end) // step
+    counts = np.bincount(b_idx, minlength=n_bars)
+    if how == "count":
+        return _from_arrays(out_ts, counts.astype(np.float64))
+    out = np.full(n_bars, np.nan, dtype=np.float64)
+    starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
+    nonempty = np.flatnonzero(counts > 0)
+    if how == "first":
+        out[nonempty] = v[starts[nonempty]]
+        return _from_arrays(out_ts, out)
+    if how == "last":
+        out[nonempty] = v[starts[nonempty] + counts[nonempty] - 1]
+        return _from_arrays(out_ts, out)
+    if how == "min":
+        out[nonempty] = np.minimum.reduceat(v, starts[nonempty])
+        return _from_arrays(out_ts, out)
+    if how == "max":
+        out[nonempty] = np.maximum.reduceat(v, starts[nonempty])
+        return _from_arrays(out_ts, out)
+    order = np.argsort(-counts, kind="stable")
+    with np.errstate(all="ignore"):
+        if how == "std":
+            sq = _squares(v, starts[order], counts[order])
+            res = np.full(n_bars, np.nan, dtype=np.float64)
+            res[order] = sq
+            out = np.where(counts > 1, np.sqrt(res / (counts - 1)), np.nan)
+        else:
+            tot = _totals(v, starts[order], counts[order])
+            res = np.empty(n_bars, dtype=np.float64)
+            res[order] = tot
+            if how == "mean":
+                res = res / counts
+                lo = np.minimum.reduceat(v, starts[nonempty])
+                hi = np.maximum.reduceat(v, starts[nonempty])
+                eq = lo == hi
+                res[nonempty[eq]] = hi[eq]
+            out = np.where(counts > 0, res, np.nan)
     return _from_arrays(out_ts, out)
 
 
@@ -283,11 +436,26 @@ def zscore(s, mode):
             with np.errstate(all="ignore"):
                 out = (vals - mu) / sd
         return _from_arrays(ns, out)
+    count = 0
+    mu = m2 = lo = hi = 0.0
     for i in range(n):
-        if not math.isnan(vals[i]):
-            mu = _agg_slice("mean", vals[: i + 1])
-            sd = _agg_slice("std", vals[: i + 1])
-            out[i] = (vals[i] - mu) / sd if (not math.isnan(sd) and sd != 0.0) else float("nan")
+        v = float(vals[i])
+        if v == v:
+            count += 1
+            if count == 1:
+                mu, m2, lo, hi = v, 0.0, v, v
+            else:
+                delta = v - mu
+                mu += delta / count
+                m2 += delta * (v - mu)
+                if v < lo:
+                    lo = v
+                if v > hi:
+                    hi = v
+                if lo != hi:
+                    sd = math.sqrt(m2 / (count - 1))
+                    if sd > 0.0:
+                        out[i] = (v - mu) / sd
     return _from_arrays(ns, out)
 
 
@@ -397,56 +565,163 @@ def ever(panel):
 def top(panel, n):
     cols = sorted(panel)
     u = _union_ns(panel)
-    if len(u) == 0 or n <= 0:
-        empty_s = pl.Series("ts", [], dtype=pl.Datetime("ns"))
+    rows, ncols = len(u), len(cols)
+    empty_s = pl.Series("ts", [], dtype=pl.Datetime("ns"))
+    if rows == 0 or n <= 0:
         return {k: empty_s for k in panel}
-    rows = {k: dict(zip(_ts_ns(panel[k]).tolist(), _vals(panel[k]).tolist())) for k in cols}
-    picked = {k: [] for k in cols}
-    for t in u.tolist():
-        here = [(rows[k][t], k) for k in cols if t in rows[k] and not math.isnan(rows[k][t])]
-        here.sort(key=lambda pair: pair[1])
-        here.sort(key=lambda pair: pair[0], reverse=True)
-        for _, k in here[:n]:
-            picked[k].append(t)
-    return {k: pl.Series("ts", picked[k], dtype=pl.Int64).cast(pl.Datetime("ns")) for k in panel}
+    pos_list, val_list = [], []
+    for k in cols:
+        s = panel[k]
+        if len(s):
+            pos_list.append(np.searchsorted(u, _ts_ns(s)))
+            val_list.append(_vals(s))
+        else:
+            pos_list.append(np.empty(0, dtype=np.intp))
+            val_list.append(np.empty(0, dtype=np.float64))
+    picked = [[] for _ in range(ncols)]
+    for start in range(0, rows, _CHUNK):
+        end = min(rows, start + _CHUNK)
+        block = np.full((end - start, ncols), np.nan, dtype=np.float64)
+        for j in range(ncols):
+            p = pos_list[j]
+            if len(p):
+                lo = int(np.searchsorted(p, start, side="left"))
+                hi = int(np.searchsorted(p, end, side="left"))
+                if hi > lo:
+                    block[p[lo:hi] - start, j] = val_list[j][lo:hi]
+        for r in range(end - start):
+            row = block[r]
+            valid = np.flatnonzero(~np.isnan(row))
+            if len(valid) == 0:
+                continue
+            if len(valid) <= n:
+                chosen = valid
+            else:
+                order = np.argsort(-row[valid], kind="stable")[:n]
+                chosen = valid[order]
+            t_idx = start + r
+            for j in chosen:
+                picked[j].append(t_idx)
+    by_col = {
+        cols[j]: pl.Series("ts", u[np.array(picked[j], dtype=np.intp)]).cast(pl.Datetime("ns"))
+        for j in range(ncols)
+    }
+    return {k: by_col[k] for k in panel}
+
+
+def _row_average_rank(block):
+    """Normalized average rank [0, 1] per row across non-NaN entries (0.5 for size 1)."""
+    n_rows, n_cols = block.shape
+    out = np.full((n_rows, n_cols), np.nan, dtype=np.float64)
+    for r in range(n_rows):
+        row = block[r]
+        valid = np.flatnonzero(~np.isnan(row))
+        m = len(valid)
+        if m == 0:
+            continue
+        if m == 1:
+            out[r, valid[0]] = 0.5
+            continue
+        vals = row[valid]
+        order = np.argsort(vals, kind="mergesort")
+        svals = vals[order]
+        ranks = np.empty(m, dtype=np.float64)
+        i = 0
+        while i < m:
+            j = i + 1
+            while j < m and svals[j] == svals[i]:
+                j += 1
+            avg_pos = 0.5 * (i + j - 1)
+            ranks[order[i:j]] = avg_pos / (m - 1)
+            i = j
+        out[r, valid] = ranks
+    return out
 
 
 def across(panel, universe, how):
     cols = sorted(panel)
     u = _union_ns(panel)
+    rows, ncols = len(u), len(cols)
     is_stream = how in ("count", "sum", "mean")
-    if len(u) == 0:
+    if rows == 0:
         return _empty_stream() if is_stream else {k: _empty_stream() for k in panel}
-    rows = {k: dict(zip(_ts_ns(panel[k]).tolist(), _vals(panel[k]).tolist())) for k in cols}
-    mem = {
-        k: set(universe[k].cast(pl.Datetime("ns")).cast(pl.Int64).to_list())
-        if k in universe else set()
-        for k in cols
-    }
-    out_stream = []
-    out_sym = {k: {} for k in cols}
-    for t in u.tolist():
-        grp = [(k, rows[k][t]) for k in cols if t in mem[k] and t in rows[k] and not math.isnan(rows[k][t])]
-        vals = np.array([v for _, v in grp], dtype=np.float64)
-        if is_stream:
-            out_stream.append(_agg_slice(how, vals))
-            continue
-        if how == "rank":
-            m = len(vals)
-            for k, v in grp:
-                below = int(np.sum(vals < v))
-                level = int(np.sum(vals == v))
-                pos = below + (level + 1) / 2.0
-                out_sym[k][t] = 0.5 if m == 1 else (pos - 1.0) / (m - 1.0)
-            continue
-        mu = _agg_slice("mean", vals)
-        sd = _agg_slice("std", vals) if how == "zscore" else None
-        for k, v in grp:
-            off = v - mu
-            out_sym[k][t] = off if how == "demean" else (off / sd if (not math.isnan(sd) and sd != 0.0) else float("nan"))
+    pos_list, val_list, mem_list = [], [], []
+    for k in cols:
+        s = panel[k]
+        if len(s):
+            s_ns = _ts_ns(s)
+            p = np.searchsorted(u, s_ns)
+            v = _vals(s)
+            if k in universe and len(universe[k]):
+                u_k = universe[k].cast(pl.Datetime("ns")).cast(pl.Int64).to_numpy()
+                m = np.isin(s_ns, u_k, assume_unique=True)
+            else:
+                m = np.zeros(len(s), dtype=bool)
+            pos_list.append(p)
+            val_list.append(v)
+            mem_list.append(m)
+        else:
+            pos_list.append(np.empty(0, dtype=np.intp))
+            val_list.append(np.empty(0, dtype=np.float64))
+            mem_list.append(np.empty(0, dtype=bool))
+    out_stream = np.full(rows, np.nan, dtype=np.float64) if is_stream else None
+    out_arrays = None if is_stream else [np.full(len(panel[k]), np.nan, dtype=np.float64) for k in cols]
+    with np.errstate(all="ignore"):
+        for start in range(0, rows, _CHUNK):
+            end = min(rows, start + _CHUNK)
+            block = np.full((end - start, ncols), np.nan, dtype=np.float64)
+            slices = []
+            for j in range(ncols):
+                p = pos_list[j]
+                if len(p):
+                    lo = int(np.searchsorted(p, start, side="left"))
+                    hi = int(np.searchsorted(p, end, side="left"))
+                    slices.append((lo, hi))
+                    if hi > lo:
+                        m = mem_list[j][lo:hi]
+                        if m.any():
+                            block[p[lo:hi][m] - start, j] = val_list[j][lo:hi][m]
+                else:
+                    slices.append((0, 0))
+            valid_mask = ~np.isnan(block)
+            size = valid_mask.sum(axis=1)
+            if how == "count":
+                out_stream[start:end] = size.astype(np.float64)
+                continue
+            if how == "sum":
+                s_row = np.nansum(block, axis=1)
+                out_stream[start:end] = np.where(size > 0, s_row, np.nan)
+                continue
+            nonempty = size > 0
+            highest = np.full(len(size), np.nan, dtype=np.float64)
+            lowest = np.full(len(size), np.nan, dtype=np.float64)
+            mean = np.full(len(size), np.nan, dtype=np.float64)
+            if nonempty.any():
+                sub = block[nonempty]
+                highest[nonempty] = np.nanmax(sub, axis=1)
+                lowest[nonempty] = np.nanmin(sub, axis=1)
+                mean[nonempty] = np.nanmean(sub, axis=1)
+            eq = nonempty & (highest == lowest)
+            mean = np.where(eq, highest, mean)
+            if how == "mean":
+                out_stream[start:end] = mean
+                continue
+            if how == "rank":
+                res_arr = _row_average_rank(block)
+            else:
+                res_arr = block - mean[:, None]
+                if how == "zscore":
+                    sd = np.full(len(size), np.nan, dtype=np.float64)
+                    has2 = size >= 2
+                    if has2.any():
+                        sd[has2] = np.nanstd(block[has2], axis=1, ddof=1)
+                    sd = np.where(eq & has2, 0.0, sd)
+                    res_arr = res_arr / sd[:, None]
+            for j in range(ncols):
+                lo, hi = slices[j]
+                if hi > lo:
+                    out_arrays[j][lo:hi] = res_arr[pos_list[j][lo:hi] - start, j]
     if is_stream:
         return _from_arrays(u, out_stream)
-    return {
-        k: _from_arrays(_ts_ns(panel[k]), [out_sym[k].get(t, float("nan")) for t in _ts_ns(panel[k]).tolist()])
-        for k in panel
-    }
+    by_col = {cols[j]: _from_arrays(_ts_ns(panel[cols[j]]), out_arrays[j]) for j in range(ncols)}
+    return {k: by_col[k] for k in panel}

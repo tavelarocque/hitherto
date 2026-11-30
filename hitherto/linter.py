@@ -56,6 +56,7 @@ BACKFILL_METHODS = frozenset({"bfill", "backfill", "backward_fill", "interpolate
 SKIP_DIRS = frozenset({
     ".git", "__pycache__", ".venv", "venv", "node_modules", "_build",
     ".mypy_cache", ".pytest_cache", "dist", "build", ".tox", ".eggs",
+    ".ipynb_checkpoints",
 })
 
 MAX_CALL_DEPTH = 4
@@ -1075,10 +1076,88 @@ def lint(source, path="<python>", ignore_labels=False):
     return _Linter(path, ignored_lines=ignored, ignore_labels=ignore_labels).lint_module(tree)
 
 
+_PYTHON_CELL_MAGICS = frozenset({"%%time", "%%timeit", "%%capture", "%%prun", "%%debug"})
+
+
+def _extract_notebook_source(raw_text):
+    """Extract Python code cells from a Jupyter `.ipynb` JSON document,
+    sanitizing IPython magics (`%...`, `!cmd`) while preserving per-cell
+    line numbers. Returns `(stitched_source, line_map)` where `line_map`
+    maps 1-based stitched line numbers to `(cell_index, cell_line_1based)`."""
+    nb = json.loads(raw_text)
+    stitched = []
+    line_map = {}
+    for cell_idx, cell in enumerate(nb.get("cells", [])):
+        if cell.get("cell_type") != "code":
+            continue
+        src = cell.get("source", "")
+        if isinstance(src, list):
+            src = "".join(src)
+        lines = src.splitlines()
+        if not lines:
+            continue
+        first_stripped = lines[0].lstrip()
+        if first_stripped.startswith("%%"):
+            magic_head = first_stripped.split()[0]
+            if magic_head not in _PYTHON_CELL_MAGICS:
+                continue
+            lines = ["# " + lines[0]] + lines[1:]
+        for cell_line_no, line in enumerate(lines, start=1):
+            stripped = line.lstrip()
+            if stripped.startswith(("%", "!")):
+                indent = line[: len(line) - len(stripped)]
+                line = indent + "# " + stripped
+            stitched.append(line)
+            line_map[len(stitched)] = (cell_idx, cell_line_no)
+    return "\n".join(stitched) + ("\n" if stitched else ""), line_map
+
+
+def lint_notebook(path, ignore_labels=False):
+    """Analyze a Jupyter notebook (`.ipynb`) across its code cells in order,
+    reporting findings with exact `path#cell[N]:line:col` locations."""
+    path_str = str(path)
+    with open(path_str, encoding="utf-8") as f:
+        raw = f.read()
+    try:
+        stitched, line_map = _extract_notebook_source(raw)
+    except (json.JSONDecodeError, TypeError, AttributeError) as err:
+        raise SyntaxError("invalid notebook JSON: %s" % err) from None
+    if not stitched.strip():
+        return []
+    raw_findings = lint(stitched, path=path_str, ignore_labels=ignore_labels)
+    base = os.path.basename(path_str)
+    mapped = []
+    for f in raw_findings:
+        cell_idx, cell_line = line_map.get(f.line, (0, f.line))
+        new_causes = []
+        for c in f.causes:
+            if not c.file or c.file == path_str:
+                c_cell, c_line = line_map.get(c.line, (cell_idx, c.line))
+                c_file = ("%s#cell[%d]" % (base, c_cell)) if c_cell != cell_idx else ""
+                new_causes.append(dataclasses.replace(c, line=c_line, file=c_file))
+            else:
+                new_causes.append(c)
+        mapped.append(
+            Finding(
+                path="%s#cell[%d]" % (path_str, cell_idx),
+                line=cell_line,
+                col=f.col,
+                target=f.target,
+                lag=f.lag,
+                causes=tuple(new_causes),
+            )
+        )
+    return mapped
+
+
 def lint_file(path, ignore_labels=False):
-    """Analyze a single Python file for pandas look-ahead leaks."""
-    with open(path, encoding="utf-8") as f:
-        return lint(f.read(), path=str(path), ignore_labels=ignore_labels)
+    """Analyze a single Python file (`.py`) or Jupyter notebook (`.ipynb`)
+    for look-ahead leaks."""
+    path_str = str(path)
+    if path_str.endswith(".ipynb"):
+        return lint_notebook(path_str, ignore_labels=ignore_labels)
+    with open(path_str, encoding="utf-8") as f:
+        return lint(f.read(), path=path_str, ignore_labels=ignore_labels)
 
 
 def _iter_python_files(root):
@@ -1088,7 +1167,7 @@ def _iter_python_files(root):
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
         for fname in sorted(filenames):
-            if fname.endswith(".py"):
+            if fname.endswith((".py", ".ipynb")):
                 yield os.path.join(dirpath, fname)
 
 

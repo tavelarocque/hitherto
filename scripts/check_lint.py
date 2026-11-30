@@ -659,7 +659,65 @@ PLANTED_BUGS = [
     ("non-chronological splitter check broken", "if name in NON_CHRONO_SPLITTERS:", "if False:"),
     ("cross-file imported function tracing broken", "if func.id in self.imported_functions:", "if False:"),
     ("cross-file imported module tracing broken", "if isinstance(func.value, ast.Name) and func.value.id in self.imported_modules:", "if False:"),
+    ("notebook .ipynb routing broken", "if path_str.endswith(\".ipynb\"):", "if False:"),
+    ("notebook magic sanitization broken", "if stripped.startswith((\"%\", \"!\")):", "if False:"),
 ]
+
+
+def run_notebook_check(lint_file_fn):
+    with tempfile.TemporaryDirectory() as tmp:
+        nb_path = os.path.join(tmp, "research.ipynb")
+        nb = {
+            "cells": [
+                {"cell_type": "markdown", "source": ["# Quant Research\n"]},
+                {
+                    "cell_type": "code",
+                    "source": [
+                        "%matplotlib inline\n",
+                        "!echo setup\n",
+                        'df["a"] = df["close"].shift(-2)\n',
+                        'df["fwd_ret"] = df["close"].shift(-1)\n',
+                        "scaler.fit(X)\n",
+                    ],
+                },
+                {
+                    "cell_type": "code",
+                    "source": [
+                        "%%time\n",
+                        'df["b"] = df["a"].shift(1)\n',
+                        'df["sig"] = df["fwd_ret"] * 2\n',
+                        "X_tr, X_te = train_test_split(X, y, shuffle=False)\n",
+                    ],
+                },
+                {
+                    "cell_type": "code",
+                    "source": ['df["ok"] = df["close"].shift(-1)  # hitherto: ignore\n'],
+                },
+            ],
+            "nbformat": 4,
+            "nbformat_minor": 5,
+        }
+        with open(nb_path, "w", encoding="utf-8") as f:
+            json.dump(nb, f)
+        findings = lint_file_fn(nb_path)
+        targets = [(os.path.basename(f.path), f.line, f.target) for f in findings]
+        want = [
+            ("research.ipynb#cell[1]", 3, "df['a']"),
+            ("research.ipynb#cell[1]", 4, "df['fwd_ret']"),
+            ("research.ipynb#cell[2]", 2, "df['b']"),
+            ("research.ipynb#cell[2]", 3, "df['sig']"),
+            ("research.ipynb#cell[2]", 4, "train_test_split(X, ...)"),
+        ]
+        if targets != want:
+            return "notebook check expected %r, got %r" % (want, targets)
+        if "research.ipynb#cell[1]:3:" not in findings[2].format():
+            return "cross-cell cause not formatted cleanly: %r" % (findings[2].format(),)
+        # ignore_labels=True skips df['fwd_ret'] in cell[1] but still flags df['sig'] in cell[2]
+        ign = lint_file_fn(nb_path, ignore_labels=True)
+        ign_targets = [f.target for f in ign]
+        if "df['fwd_ret']" in ign_targets or "df['sig']" not in ign_targets:
+            return "notebook ignore_labels failed: %r" % (ign_targets,)
+    return None
 
 
 def run_cross_file_check(lint_file_fn):
@@ -711,7 +769,14 @@ def run_planted_bugs():
         mutated = original.replace(old, new, 1)
         ns = {"__package__": "hitherto", "__name__": "hitherto.linter"}
         exec(compile(mutated, "<mutated lint.py>", "exec"), ns)
-        err = run_unit_cases(ns["lint"]) or run_cross_file_check(ns["lint_file"])
+        try:
+            err = (
+                run_unit_cases(ns["lint"])
+                or run_cross_file_check(ns["lint_file"])
+                or run_notebook_check(ns["lint_file"])
+            )
+        except SyntaxError as exc:
+            err = str(exc)
         if err is None:
             return "MISSED planted bug: %s" % desc
     return None
@@ -725,6 +790,10 @@ def main():
     err = run_cross_file_check(hitherto.lint_file)
     if err:
         print("CROSS-FILE CHECK FAILED:", err)
+        return 1
+    err = run_notebook_check(hitherto.lint_file)
+    if err:
+        print("NOTEBOOK CHECK FAILED:", err)
         return 1
     err = run_dynamic_crosscheck(hitherto.lint)
     if err:
@@ -740,7 +809,7 @@ def main():
         return 1
     print(
         "hitherto.lint verified: %d leaky cases caught, %d honest cases clean, "
-        "cross-file tracing passed, %d dynamic changed-future pipelines matched static verdicts, "
+        "cross-file & notebook tracing passed, %d dynamic changed-future pipelines matched static verdicts, "
         "CLI passed, %d of %d planted bugs caught"
         % (len(MUST_CATCH), len(MUST_ALLOW), len(DYNAMIC_PIPELINES), len(PLANTED_BUGS), len(PLANTED_BUGS))
     )

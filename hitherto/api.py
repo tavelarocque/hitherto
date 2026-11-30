@@ -17,6 +17,7 @@ format_json = _lint.format_json
 format_sarif = _lint.format_sarif
 lint = _lint.lint
 lint_file = _lint.lint_file
+lint_notebook = _lint.lint_notebook
 lint_path = _lint.lint_path
 
 

@@ -11,9 +11,6 @@ license = { text = "MIT" }
 authors = [{ name = "Tave La Rocque" }]
 requires-python = ">=3.11"
 dependencies = ["pandas>=2.3"]
-
-[project.optional-dependencies]
-polars = ["polars>=1.0"]
 keywords = ["time-series", "look-ahead", "quant", "backtesting", "pandas", "compiler", "static-analysis", "linter"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -29,6 +26,9 @@ classifiers = [
     "Topic :: Software Development :: Compilers",
     "Topic :: Software Development :: Quality Assurance",
 ]
+
+[project.optional-dependencies]
+polars = ["polars>=1.0"]
 
 [project.urls]
 Homepage = "https://github.com/tavelarocque/hitherto"

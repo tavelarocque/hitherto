@@ -8,6 +8,7 @@ import sys
 from . import checker as _check
 from . import emit as _emit
 from . import emit_polars as _emit_polars
+from . import emit_stream as _emit_stream
 from . import lexer as _lexer
 from . import linter as _lint
 from . import parser as _parser
@@ -66,11 +67,11 @@ def compile(source, name="<program>", backend="pandas"):  # noqa: A001
     """Compile a program given as text. Returns a `Program`. Raises
     CompileError for a program that is refused, and then nothing has been
     generated. `name` is what messages and the generated code call the
-    program. `backend` is `"pandas"` (default) or `"polars"`."""
-    if backend not in ("pandas", "polars"):
-        raise ValueError("unknown backend %r: use 'pandas' or 'polars'" % (backend,))
+    program. `backend` is `"pandas"` (default), `"polars"`, or `"stream"`."""
+    if backend not in ("pandas", "polars", "stream"):
+        raise ValueError("unknown backend %r: use 'pandas', 'polars', or 'stream'" % (backend,))
     checked = _checked(source, name)
-    emitter = _emit_polars if backend == "polars" else _emit
+    emitter = {"pandas": _emit, "polars": _emit_polars, "stream": _emit_stream}[backend]
     return Program(name, checked, emitter.program(os.path.basename(name), checked), backend=backend)
 
 
@@ -81,11 +82,11 @@ def compile_file(path, backend="pandas"):
 
 
 def _find_the_runtime(backend="pandas"):
-    """The generated code imports `hto_rt` (or `hto_rt_polars`). Installed
-    with pip it is on the path already. Run from a copy of the repository
-    it is in the folder `runtime` beside this package, and that folder is
-    added."""
-    mod_name = "hto_rt_polars" if backend == "polars" else "hto_rt"
+    """The generated code imports `hto_rt`, `hto_rt_polars`, or
+    `hto_rt_stream`. Installed with pip it is on the path already. Run
+    from a copy of the repository it is in the folder `runtime` beside
+    this package, and that folder is added."""
+    mod_name = {"pandas": "hto_rt", "polars": "hto_rt_polars", "stream": "hto_rt_stream"}[backend]
     try:
         __import__(mod_name)
     except ModuleNotFoundError as missing:
@@ -118,6 +119,22 @@ class Program:
         self.labels = [decl["name"] for decl, _ in checked if decl["word"] == "label"]
         self.types = {decl["name"]: _check.type_text(value) for decl, value in checked}
         self._function = None
+        self._namespace = None
+
+    def _load(self):
+        if self._namespace is None:
+            _find_the_runtime(self.backend)
+            namespace = {}
+            exec(builtins.compile(self.python, "<hitherto: %s>" % self.name, "exec"), namespace)
+            self._namespace = namespace
+            self._function = namespace["run"]
+        return self._namespace
+
+    def stream(self, **scalars):
+        """Instantiate a live `StreamEngine` for programs compiled with `backend='stream'`."""
+        if self.backend != "stream":
+            raise TypeError("Program.stream() requires backend='stream', got %r" % (self.backend,))
+        return self._load()["StreamEngine"](**scalars)
 
     def __repr__(self):
         return "<hitherto.Program %s: %d inputs, %d features, %d labels>" % (

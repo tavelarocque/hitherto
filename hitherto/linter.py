@@ -19,11 +19,14 @@ helpers and in-place DataFrame column mutations.
 
 import ast
 import dataclasses
+import fnmatch
+import html as _html
 import io
 import json
 import os
 import re
 import tokenize
+import tomllib
 
 from .version import VERSION
 
@@ -348,12 +351,21 @@ def _is_cross_sectional_axis(call):
 
 
 def _col_key(node):
-    """Return a hashable key for a DataFrame column target (`df['col']` or
-    `df.loc[:, 'col']`), or None."""
+    """Return a hashable key for a DataFrame column target (`df['col']`,
+    `self.df['col']`, or `df.loc[:, 'col']`), or None."""
     if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
         col = _const_str(node.slice)
         if col is not None:
             return (node.value.id, col)
+    if (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Attribute)
+        and isinstance(node.value.value, ast.Name)
+        and node.value.value.id in ("self", "cls")
+    ):
+        col = _const_str(node.slice)
+        if col is not None:
+            return ("%s.%s" % (node.value.value.id, node.value.attr), col)
     if (
         isinstance(node, ast.Subscript)
         and isinstance(node.value, ast.Attribute)
@@ -411,6 +423,8 @@ class _Linter:
         self._current_file = path
         self._current_class = None
         self._current_func = None
+        self._class_attrs = {}
+        self._class_cols = {}
         self._call_stack = []
         self._emitting = True
 
@@ -558,7 +572,20 @@ class _Linter:
         if col_key is not None:
             val = _as_series(val)
             env[col_key] = val
+            if self._current_class is not None and col_key[0].startswith(("self.", "cls.")):
+                self._class_cols[(self._current_class, col_key[0], col_key[1])] = val
             self._record(stmt, "%s[%r]" % col_key, val, emit=emit, label_name=col_key[1])
+            return
+        if (
+            isinstance(target, ast.Attribute)
+            and isinstance(target.value, ast.Name)
+            and target.value.id in ("self", "cls")
+        ):
+            env[("__attr__", target.value.id, target.attr)] = val
+            if self._current_class is not None:
+                self._class_attrs[(self._current_class, target.attr)] = val
+            if val.is_leaky:
+                self._record(stmt, "%s.%s" % (target.value.id, target.attr), val, emit=emit, label_name=target.attr)
             return
         if isinstance(target, ast.Name):
             env[target.id] = val
@@ -660,11 +687,23 @@ class _Linter:
             col_key = _col_key(node)
             if col_key is not None and col_key in env:
                 return env[col_key]
+            if (
+                col_key is not None
+                and self._current_class is not None
+                and (self._current_class, col_key[0], col_key[1]) in self._class_cols
+            ):
+                return self._class_cols[(self._current_class, col_key[0], col_key[1])]
             base = self._eval(node.value, env)
             if isinstance(node.slice, ast.Slice):
                 return base
             return _max_lag(base, self._eval(node.slice, env))
         if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id in ("self", "cls"):
+                akey = ("__attr__", node.value.id, node.attr)
+                if akey in env:
+                    return env[akey]
+                if self._current_class is not None and (self._current_class, node.attr) in self._class_attrs:
+                    return self._class_attrs[(self._current_class, node.attr)]
             return self._eval(node.value, env)
         if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
             if not node.elts:
@@ -1160,23 +1199,80 @@ def lint_file(path, ignore_labels=False):
         return lint(f.read(), path=path_str, ignore_labels=ignore_labels)
 
 
-def _iter_python_files(root):
+def load_config(start_path=None):
+    """Load `[tool.hitherto]` configuration from the nearest `pyproject.toml`
+    walking upward from `start_path`. Returns a dict with optional keys:
+    `ignore_labels` (bool), `exclude` (list[str]), and `format` (str)."""
+    cur = os.path.abspath(str(start_path)) if start_path else os.getcwd()
+    if os.path.isfile(cur):
+        cur = os.path.dirname(cur)
+    while True:
+        cand = os.path.join(cur, "pyproject.toml")
+        if os.path.isfile(cand):
+            try:
+                with open(cand, "rb") as f:
+                    data = tomllib.load(f)
+                section = data.get("tool", {}).get("hitherto", {})
+                if isinstance(section, dict) and section:
+                    cfg = {}
+                    if "ignore_labels" in section:
+                        cfg["ignore_labels"] = bool(section["ignore_labels"])
+                    elif "ignore-labels" in section:
+                        cfg["ignore_labels"] = bool(section["ignore-labels"])
+                    if "exclude" in section and isinstance(section["exclude"], list):
+                        cfg["exclude"] = [str(x) for x in section["exclude"]]
+                    if "format" in section and section["format"] in ("text", "json", "sarif", "html"):
+                        cfg["format"] = str(section["format"])
+                    return cfg
+            except (OSError, tomllib.TOMLDecodeError):
+                return {}
+        if os.path.exists(os.path.join(cur, ".git")):
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return {}
+
+
+def _is_excluded(rel_path, name, excludes):
+    for pat in excludes:
+        if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(rel_path.replace("\\", "/"), pat):
+            return True
+    return False
+
+
+def _iter_python_files(root, exclude=None):
+    excludes = list(exclude or [])
     if os.path.isfile(root):
         yield str(root)
         return
+    base = os.path.abspath(str(root))
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
+        rel_dir = os.path.relpath(os.path.abspath(dirpath), base)
+        kept_dirs = []
+        for d in sorted(dirnames):
+            if d in SKIP_DIRS or d.startswith("."):
+                continue
+            rel_d = d if rel_dir == "." else os.path.join(rel_dir, d)
+            if _is_excluded(rel_d, d, excludes):
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         for fname in sorted(filenames):
             if fname.endswith((".py", ".ipynb")):
+                rel_f = fname if rel_dir == "." else os.path.join(rel_dir, fname)
+                if _is_excluded(rel_f, fname, excludes):
+                    continue
                 yield os.path.join(dirpath, fname)
 
 
-def lint_path(path, ignore_labels=False):
-    """Analyze a Python file or recursively analyze all `.py` files under a
-    directory, skipping `.git`, `__pycache__`, `.venv`, `_build`, and other
-    hidden/build directories. Returns a list of `Finding` objects."""
+def lint_path(path, ignore_labels=False, exclude=None):
+    """Analyze a Python file or recursively analyze all `.py`/`.ipynb` files under a
+    directory, skipping `.git`, `__pycache__`, `.venv`, `_build`, and configured
+    exclusions. Returns a list of `Finding` objects."""
     findings = []
-    for fpath in _iter_python_files(str(path)):
+    for fpath in _iter_python_files(str(path), exclude=exclude):
         findings.extend(lint_file(fpath, ignore_labels=ignore_labels))
     return findings
 
@@ -1269,32 +1365,115 @@ def format_sarif(findings, errors=None):
     return json.dumps(sarif, indent=2) + "\n"
 
 
-def run(paths, ignore_labels=False, fmt="text"):
+def format_html(findings, errors=None, scanned_files=None):
+    """Render findings and syntax errors as a standalone dark-mode HTML audit report."""
+    errors = list(errors or [])
+    n_finite = sum(1 for f in findings if f.lag != FUTURE)
+    n_future = sum(1 for f in findings if f.lag == FUTURE)
+    n_files = len(scanned_files) if scanned_files is not None else len({f.path for f in findings})
+    status_badge = (
+        '<span class="badge clean">CLEAN</span>'
+        if (not findings and not errors)
+        else '<span class="badge fail">%d LEAK%s FOUND</span>' % (len(findings), "" if len(findings) == 1 else "S")
+    )
+    rows = []
+    for f in findings:
+        rule_id = "HTO002" if f.lag == FUTURE else "HTO001"
+        cause_html = "<br>".join(
+            "<strong>%s</strong> (%s:%d:%d) &rarr; %s"
+            % (
+                _html.escape(c.what),
+                _html.escape(os.path.basename(c.file) if c.file else os.path.basename(f.path)),
+                c.line,
+                c.col,
+                _html.escape(c.hint),
+            )
+            for c in f.causes
+        )
+        rows.append(
+            "<tr><td><code>%s</code></td><td><code>%s:%d:%d</code></td><td><code>%s</code></td>"
+            "<td><code>%s</code></td><td>%s</td></tr>"
+            % (
+                rule_id,
+                _html.escape(f.path),
+                f.line,
+                f.col,
+                _html.escape(f.target),
+                _html.escape(lag_text(f.lag)),
+                cause_html,
+            )
+        )
+    for err in errors:
+        rows.append(
+            "<tr><td><code>HTO000</code></td><td colspan='4'><code>%s</code></td></tr>"
+            % _html.escape(err)
+        )
+    table_body = "\n".join(rows) if rows else "<tr><td colspan='5' style='color:#6ee7b7'>No look-ahead leaks detected.</td></tr>"
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<title>Hitherto Look-Ahead Audit Report</title><style>"
+        "body{margin:0;background:#0a0a0a;color:#ededed;font-family:ui-sans-serif,system-ui,sans-serif;padding:32px}"
+        ".wrap{max-width:1100px;margin:0 auto}"
+        "h1{margin:0 0 8px;font-size:24px;font-weight:600}"
+        ".sub{color:#8a8a8a;font-size:13px;margin:0 0 24px}"
+        ".badge{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;margin-left:10px}"
+        ".clean{background:#064e3b;color:#6ee7b7}.fail{background:#7f1d1d;color:#fca5a5}"
+        ".kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:24px}"
+        ".kpi{background:#121212;border:1px solid #262626;border-radius:12px;padding:16px}"
+        ".kpi .v{font-size:26px;font-weight:600;font-family:ui-monospace,monospace}"
+        ".kpi .l{font-size:12px;color:#8a8a8a;margin-top:4px}"
+        "table{width:100%%;border-collapse:collapse;background:#121212;border:1px solid #262626;border-radius:12px;overflow:hidden;font-size:13px}"
+        "th{text-align:left;padding:12px 14px;background:#181818;color:#a1a1a1;font-size:11px;text-transform:uppercase;letter-spacing:.06em}"
+        "td{padding:12px 14px;border-top:1px solid #222;vertical-align:top;line-height:1.5}"
+        "code{font-family:ui-monospace,monospace;font-size:12px;color:#fcd34d}"
+        "</style></head><body><div class='wrap'>"
+        "<h1>Hitherto Look-Ahead Audit %s</h1>"
+        "<p class='sub'>Generated by hitherto %s</p>"
+        "<div class='kpis'>"
+        "<div class='kpi'><div class='v'>%d</div><div class='l'>Files Scanned</div></div>"
+        "<div class='kpi'><div class='v'>%d</div><div class='l'>Finite Leaks (HTO001)</div></div>"
+        "<div class='kpi'><div class='v'>%d</div><div class='l'>Whole-Series Leaks (HTO002)</div></div>"
+        "<div class='kpi'><div class='v'>%d</div><div class='l'>Syntax Errors (HTO000)</div></div>"
+        "</div>"
+        "<table><thead><tr><th>Rule</th><th>Location</th><th>Target</th><th>Lag</th><th>Cause &amp; Fix</th></tr></thead>"
+        "<tbody>%s</tbody></table></div></body></html>\n"
+        % (status_badge, _html.escape(VERSION), n_files, n_finite, n_future, len(errors), table_body)
+    )
+
+
+def run(paths, ignore_labels=None, fmt=None):
     """CLI entry point matching lexer/parser/checker/emit: returns
-    (stdout_text, stderr_text, exit_code). Accepts a single `.py` file,
-    a directory, or a sequence of files/directories."""
+    (stdout_text, stderr_text, exit_code). Accepts a single `.py`/`.ipynb` file,
+    a directory, or a sequence of files/directories. Reads `[tool.hitherto]`
+    defaults from `pyproject.toml` when CLI flags are not explicitly passed."""
     if isinstance(paths, (str, os.PathLike)):
         path_list = [str(paths)]
     else:
         path_list = [str(p) for p in paths]
+    cfg = load_config(path_list[0] if path_list else None)
+    eff_ignore_labels = cfg.get("ignore_labels", False) if ignore_labels is None else ignore_labels
+    eff_fmt = cfg.get("format", "text") if fmt is None else fmt
+    excludes = cfg.get("exclude", [])
     files = []
     for p in path_list:
-        files.extend(_iter_python_files(p))
+        files.extend(_iter_python_files(p, exclude=excludes))
     findings = []
     errors = []
     for fpath in files:
         try:
-            findings.extend(lint_file(fpath, ignore_labels=ignore_labels))
+            findings.extend(lint_file(fpath, ignore_labels=eff_ignore_labels))
         except SyntaxError as err:
             errors.append(
                 "%s:%d:%d: error: Python syntax error: %s"
                 % (fpath, err.lineno or 1, err.offset or 1, err.msg)
             )
     code = 0 if (not findings and not errors) else 1
-    if fmt == "json":
+    if eff_fmt == "json":
         return format_json(findings, errors=errors), "", code
-    if fmt == "sarif":
+    if eff_fmt == "sarif":
         return format_sarif(findings, errors=errors), "", code
+    if eff_fmt == "html":
+        return format_html(findings, errors=errors, scanned_files=files), "", code
     if code == 0:
         if len(path_list) == 1 and os.path.isfile(path_list[0]):
             return "%s: no look-ahead leaks found\n" % path_list[0], "", 0

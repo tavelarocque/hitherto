@@ -25,16 +25,19 @@ from .api import (  # noqa: A004
     check,
     compile,
     compile_file,
+    format_html,
     format_json,
     format_sarif,
     lint,
     lint_file,
     lint_notebook,
     lint_path,
+    load_config,
 )
 from .version import VERSION as __version__
 
 __all__ = [
     "CompileError", "Finding", "Program", "check", "compile", "compile_file",
-    "format_json", "format_sarif", "lint", "lint_file", "lint_notebook", "lint_path", "__version__",
+    "format_html", "format_json", "format_sarif", "lint", "lint_file", "lint_notebook",
+    "lint_path", "load_config", "__version__",
 ]

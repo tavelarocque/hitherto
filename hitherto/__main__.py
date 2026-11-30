@@ -41,8 +41,8 @@ def main(arguments=None):
     }
     out_path = None
     if arguments and arguments[0] == "--lint":
-        ignore_labels = False
-        fmt = "text"
+        ignore_labels = None
+        fmt = None
         paths = []
         i = 1
         while i < len(arguments):
@@ -50,14 +50,14 @@ def main(arguments=None):
             if arg == "--ignore-labels":
                 ignore_labels = True
             elif arg == "--format":
-                if i + 1 >= len(arguments) or arguments[i + 1] not in ("text", "json", "sarif"):
+                if i + 1 >= len(arguments) or arguments[i + 1] not in ("text", "json", "sarif", "html"):
                     sys.stderr.write(USAGE)
                     return 2
                 fmt = arguments[i + 1]
                 i += 1
             elif arg.startswith("--format="):
                 fmt = arg.split("=", 1)[1]
-                if fmt not in ("text", "json", "sarif"):
+                if fmt not in ("text", "json", "sarif", "html"):
                     sys.stderr.write(USAGE)
                     return 2
             elif arg.startswith("-"):

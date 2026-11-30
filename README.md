@@ -153,7 +153,7 @@ The two cannot be told apart: the rule trades about once a path and each trade i
 ## Install
 
 ```
-pip install git+https://github.com/tavelarocque/hitherto
+pip install hitherto
 ```
 
 That installs the compiler written in Python, the command `hitherto`, and the one small module the generated code imports. It needs Python 3.11 or later and pandas 2.3 or later, and no OCaml.

@@ -106,7 +106,7 @@ def word(node):
 # What an expression is, as far as the generator needs to know: a number,
 # one stream, a stream for each symbol, or a universe.
 
-NUM, STREAM, PANEL, UNIVERSE = "num", "stream", "panel", "universe"
+NUM, STREAM, PANEL, UNIVERSE, BITEMPORAL = "num", "stream", "panel", "universe", "bitemporal"
 COLLAPSING = ("mean", "sum", "count")
 
 
@@ -148,6 +148,10 @@ def kind_of(env, node):
         return kind_of(env, args[0])
     if f in ("asof", "fill") and len(args) >= 2:
         return wider(kind_of(env, args[0]), kind_of(env, args[1]))
+    if f == "as_of" and len(args) == 2:
+        return kind_of(env, args[0])
+    if f == "latest_revision" and len(args) == 1:
+        return STREAM
     if f == "across" and len(args) == 3:
         return STREAM if word(args[2]) in COLLAPSING else PANEL
     if f in ("present", "top", "ever"):
@@ -216,7 +220,7 @@ def bound_of(env, node):
         return [("barred", reach, width, at_start) for reach in bound_of(env, args[0])]
     # The result has the rows of the first series, so it reaches as far
     # as that one does.
-    if f in ("asof", "fill") and len(args) >= 2:
+    if f in ("asof", "as_of", "fill") and len(args) >= 2:
         return bound_of(env, args[0])
     if f == "across" and len(args) >= 1:
         return bound_of(env, args[0])
@@ -236,7 +240,7 @@ def from_panel(env, node):
     f, args = node.text, node.children
     if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar", "across") and len(args) >= 1:
         return from_panel(env, args[0])
-    if f in ("asof", "fill") and len(args) >= 2:
+    if f in ("asof", "as_of", "fill") and len(args) >= 2:
         return from_panel(env, args[0])
     return False
 
@@ -397,6 +401,14 @@ def call(env, node):
         direction = ', direction="forward"' if len(args) == 3 and word(args[2]) == "forward" else ""
         return over2(env, args[0], args[1],
                      lambda a, b: "hto_rt.asof(%s, %s%s)" % (a(0), b(0), direction), reads=True)
+    if f == "as_of" and len(args) == 2:
+        if kind_of(env, args[0]) == PANEL:
+            return "hto_rt.beside(%s, %s, lambda %s, %s: hto_rt.as_of(%s, %s))" % (
+                expr_at(env, 0, args[0]), expr_at(env, 0, args[1]), LEFT, RIGHT, LEFT, RIGHT
+            )
+        return "hto_rt.as_of(%s, %s)" % (expr_at(env, 0, args[0]), expr_at(env, 0, args[1]))
+    if f == "latest_revision" and len(args) == 1:
+        return "hto_rt.latest_revision(%s)" % expr_at(env, 0, args[0])
     if f in ("zscore", "minmax") and len(args) == 2:
         return over(env, args[0], lambda s: 'hto_rt.%s(%s, "%s")' % (f, s(0), word(args[1])))
     if f == "ewm" and len(args) == 3:
@@ -492,7 +504,7 @@ def program(source, checked):
         if decl["word"] == "input":
             param = py_name(name)
             params.append(param)
-            if value[0] in (STREAM, PANEL, UNIVERSE):
+            if value[0] in (STREAM, PANEL, UNIVERSE, BITEMPORAL):
                 bar = "None" if value[1] is None else timedelta(value[1])
                 checks.append('    %s = hto_rt.as_%s("%s", %s, bar=%s)' % (param, value[0], name, param, bar))
             if value[0] in (STREAM, PANEL):

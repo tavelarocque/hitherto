@@ -779,3 +779,76 @@ def ewm(series, halflife, how):
                     denom = w - (w2 / w)
                     out[i] = math.sqrt(max(0.0, m2 / denom)) if denom > 0.0 else np.nan
     return pd.Series(out, index=series.index, dtype="float64")
+
+
+def as_bitemporal(name, df, bar=None):
+    """Validate a Bitemporal input DataFrame with columns `event_ts`, `known_ts`, `value`."""
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("input `%s` must be a pandas DataFrame, not %s" % (name, type(df).__name__))
+    missing = [c for c in ("event_ts", "known_ts", "value") if c not in df.columns]
+    if missing:
+        raise ValueError("bitemporal input `%s` is missing columns: %s" % (name, ", ".join(missing)))
+    out = df[["event_ts", "known_ts", "value"]].copy()
+    out["event_ts"] = pd.to_datetime(out["event_ts"])
+    out["known_ts"] = pd.to_datetime(out["known_ts"])
+    if hasattr(out["event_ts"].dt, "as_unit"):
+        out["event_ts"] = out["event_ts"].dt.as_unit("ns")
+        out["known_ts"] = out["known_ts"].dt.as_unit("ns")
+    if bar is not None:
+        width = pd.Timedelta(bar).value
+        off = out["event_ts"].astype("int64") % width != 0
+        if off.any():
+            raise ValueError("bitemporal input `%s` has off-grid event_ts for `bar %s`" % (name, bar))
+    return out
+
+
+def as_of(clock, bitemp):
+    """Point-in-time resolution of a Bitemporal series at every timestamp of `clock`.
+
+    At each timestamp t in `clock.index`, picks the row in `bitemp` with
+    `known_ts <= t` and `event_ts <= t` that maximizes `(event_ts, known_ts)`.
+    Revisions published after t are never visible at t.
+    """
+    n = len(clock)
+    if n == 0 or len(bitemp) == 0:
+        return pd.Series(np.nan, index=clock.index, dtype="float64")
+    c_ns = clock.index.as_unit("ns").asi8 if hasattr(clock.index, "as_unit") else clock.index.asi8
+    ev_ns = bitemp["event_ts"].astype("int64").to_numpy()
+    kn_ns = bitemp["known_ts"].astype("int64").to_numpy()
+    vals = bitemp["value"].to_numpy(dtype="float64", copy=False)
+    order = np.argsort(kn_ns, kind="mergesort")
+    ev_ns, kn_ns, vals = ev_ns[order], kn_ns[order], vals[order]
+
+    out = np.full(n, np.nan, dtype="float64")
+    j = 0
+    m = len(kn_ns)
+    known_by_event = {}
+    for i in range(n):
+        t = int(c_ns[i])
+        while j < m and int(kn_ns[j]) <= t:
+            e_t = int(ev_ns[j])
+            k_t = int(kn_ns[j])
+            v = float(vals[j])
+            prev = known_by_event.get(e_t)
+            if prev is None or k_t >= prev[0]:
+                known_by_event[e_t] = (k_t, v)
+            j += 1
+        best_e = None
+        best_v = np.nan
+        for e_t, (_, v) in known_by_event.items():
+            if e_t <= t and (best_e is None or e_t > best_e):
+                best_e = e_t
+                best_v = v
+        if best_e is not None:
+            out[i] = best_v
+    return pd.Series(out, index=clock.index, dtype="float64")
+
+
+def latest_revision(bitemp):
+    """Final restated value per `event_ts` regardless of publication time (lag `future`)."""
+    if len(bitemp) == 0:
+        return pd.Series(dtype="float64", index=pd.DatetimeIndex([], tz="UTC"))
+    ordered = bitemp.sort_values(["event_ts", "known_ts"], kind="mergesort")
+    latest = ordered.drop_duplicates(subset=["event_ts"], keep="last")
+    idx = pd.DatetimeIndex(latest["event_ts"])
+    return pd.Series(latest["value"].to_numpy(dtype="float64"), index=idx, dtype="float64")

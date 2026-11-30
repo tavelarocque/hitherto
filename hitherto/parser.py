@@ -222,6 +222,14 @@ class Parser:
             self.take("DURATION_KW")
             self.type_struct = ("duration",)
             return "Duration"
+        if kind == "IDENT" and self.peek()[3] == "Bitemporal":
+            self.take("IDENT")
+            self.take("LBRACKET")
+            bar_ns = self.grid()
+            self.take("RBRACKET")
+            self.type_struct = ("bitemporal", bar_ns, None)
+            grid_text = "event" if bar_ns is None else "bar " + duration_text(bar_ns)
+            return "Bitemporal[%s]" % grid_text
         word = {"PANEL": "Panel", "UNIVERSE": "Universe"}.get(kind, "Stream")
         self.take(word.upper())
         self.take("LBRACKET")

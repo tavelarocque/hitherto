@@ -135,11 +135,13 @@ def type_text(value):
         return "Num"
     if value[0] == "duration":
         return "Duration"
+    if value[0] == "bitemporal":
+        return "Bitemporal[%s]" % grid_text(value[1])
     return "%s[%s, lag %s]" % (TYPE_WORD[value[0]], grid_text(value[1]), lag_text(value[2]))
 
 
 def kind_name(value):
-    return {"num": "Num", "duration": "Duration"}.get(value[0], value[0])
+    return {"num": "Num", "duration": "Duration", "bitemporal": "Bitemporal"}.get(value[0], value[0])
 
 
 def from_declared(struct, at):
@@ -149,6 +151,8 @@ def from_declared(struct, at):
         return ("duration", None)
     if struct[1] is not None and struct[1] <= 0:
         raise CheckProblem(at, "a bar grid needs a width longer than zero")
+    if struct[0] == "bitemporal":
+        return ("bitemporal", struct[1], FUTURE, ())
     if struct[0] == "universe" and struct[1] is None:
         raise CheckProblem(at, "a universe needs a bar grid, such as `bar 1min`")
     return (struct[0], struct[1], struct[2], ())
@@ -203,7 +207,17 @@ def later(lag, by):
     return FUTURE if lag == FUTURE else clamp(lag + by)
 
 
+def _check_not_bitemporal(at, value):
+    if value[0] == "bitemporal":
+        raise CheckProblem(
+            at,
+            "restatement bias: a Bitemporal series cannot be used directly without resolving its knowledge time\n"
+            "  hint  : use `as_of(clock, ...)` for point-in-time values",
+        )
+
+
 def need_series(fname, position, node, value):
+    _check_not_bitemporal(node.start, value)
     if value[0] not in SERIES:
         raise CheckProblem(
             node.start,
@@ -213,6 +227,7 @@ def need_series(fname, position, node, value):
 
 
 def need_movable(fname, position, node, value):
+    _check_not_bitemporal(node.start, value)
     if value[0] not in TIMED:
         raise CheckProblem(
             node.start,
@@ -314,6 +329,7 @@ def check_expr(env, node):
     if node.kind == "neg":
         (inner,) = node.children
         value = check_expr(env, inner)
+        _check_not_bitemporal(inner.start, value)
         if value[0] == "duration":
             raise CheckProblem(inner.start, "a Duration cannot be used in arithmetic")
         if value[0] == "universe":
@@ -332,6 +348,10 @@ def check_expr(env, node):
         return check_bar(env, node)
     if name == "asof":
         return check_asof(env, node)
+    if name == "as_of":
+        return check_as_of(env, node)
+    if name == "latest_revision":
+        return check_latest_revision(env, node)
     if name in ("zscore", "minmax"):
         return check_scaled(env, node)
     if name == "ewm":
@@ -352,11 +372,44 @@ def check_expr(env, node):
     )
 
 
+def check_as_of(env, node):
+    """as_of(clock, bitemporal): point-in-time resolution of a Bitemporal series."""
+    if len(node.children) != 2:
+        raise CheckProblem(
+            node.start,
+            "`as_of` takes 2 arguments (a clock stream/panel and a Bitemporal series), but got %d"
+            % len(node.children),
+        )
+    clock_node, bt_node = node.children
+    clock = check_expr(env, clock_node)
+    bt = check_expr(env, bt_node)
+    need_series("as_of", "first", clock_node, clock)
+    need_kind("bitemporal", "as_of", "second", bt_node, bt)
+    return clock
+
+
+def check_latest_revision(env, node):
+    """latest_revision(bitemporal): final restated value per event_ts (lag `future`)."""
+    if len(node.children) != 1:
+        raise CheckProblem(
+            node.start,
+            "`latest_revision` takes 1 argument (a Bitemporal series), but got %d"
+            % len(node.children),
+        )
+    bt_node = node.children[0]
+    bt = check_expr(env, bt_node)
+    need_kind("bitemporal", "latest_revision", "first", bt_node, bt)
+    line = placed(node, "latest_revision(...)") + " uses revisions published after the event timestamp"
+    hint = "use `as_of(clock, ...)` for point-in-time values"
+    return ("stream", bt[1], FUTURE, ((line, hint),))
+
+
 def check_arithmetic(env, node):
     left_node, right_node = node.children
     left = check_expr(env, left_node)
     right = check_expr(env, right_node)
     for side_node, side in ((left_node, left), (right_node, right)):
+        _check_not_bitemporal(side_node.start, side)
         if side[0] == "duration":
             raise CheckProblem(side_node.start, "a Duration cannot be used in arithmetic")
     for side_node, side in ((left_node, left), (right_node, right)):
@@ -710,6 +763,7 @@ def checked_program(decls, base_dir=None, source_path=None):
                 if decl["type_struct"] is not None:
                     value = check_annotation(name, decl, value)
             else:
+                _check_not_bitemporal(body.start, value)
                 if value[0] not in SERIES:
                     raise CheckProblem(
                         body.start,

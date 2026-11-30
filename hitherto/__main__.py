@@ -4,7 +4,7 @@ and prints what `htoc` prints."""
 import os
 import sys
 
-from . import checker, emit, lexer, linter, lsp, parser
+from . import checker, emit, emit_polars, lexer, linter, lsp, parser
 from .version import VERSION
 
 USAGE = """usage: hitherto <file.hto>            compile to Python and print it
@@ -76,7 +76,21 @@ def main(arguments=None):
         sys.stderr.buffer.write(stderr_text.encode("utf-8"))
         sys.stdout.buffer.write(stdout_text.encode("utf-8"))
         return code
-    if len(arguments) == 2 and arguments[0] in modes:
+    if len(arguments) >= 3 and arguments[0] == "--backend":
+        backend = arguments[1]
+        if backend not in ("pandas", "polars"):
+            sys.stderr.write(USAGE)
+            return 2
+        emitter = emit_polars.run if backend == "polars" else emit.run
+        rest = arguments[2:]
+        if len(rest) == 1:
+            action, path = emitter, rest[0]
+        elif len(rest) == 3 and rest[1] == "-o":
+            action, path, out_path = emitter, rest[0], rest[2]
+        else:
+            sys.stderr.write(USAGE)
+            return 2
+    elif len(arguments) == 2 and arguments[0] in modes:
         action, path = modes[arguments[0]], arguments[1]
     elif len(arguments) == 1:
         action, path = emit.run, arguments[0]

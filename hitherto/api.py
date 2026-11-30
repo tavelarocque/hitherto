@@ -7,6 +7,7 @@ import sys
 
 from . import checker as _check
 from . import emit as _emit
+from . import emit_polars as _emit_polars
 from . import lexer as _lexer
 from . import linter as _lint
 from . import parser as _parser
@@ -60,32 +61,37 @@ def check(source, name="<program>"):
     return [(decl["word"], decl["name"], _check.type_text(value)) for decl, value in _checked(source, name)]
 
 
-def compile(source, name="<program>"):  # noqa: A001
+def compile(source, name="<program>", backend="pandas"):  # noqa: A001
     """Compile a program given as text. Returns a `Program`. Raises
     CompileError for a program that is refused, and then nothing has been
     generated. `name` is what messages and the generated code call the
-    program."""
+    program. `backend` is `"pandas"` (default) or `"polars"`."""
+    if backend not in ("pandas", "polars"):
+        raise ValueError("unknown backend %r: use 'pandas' or 'polars'" % (backend,))
     checked = _checked(source, name)
-    return Program(name, checked, _emit.program(os.path.basename(name), checked))
+    emitter = _emit_polars if backend == "polars" else _emit
+    return Program(name, checked, emitter.program(os.path.basename(name), checked), backend=backend)
 
 
-def compile_file(path):
+def compile_file(path, backend="pandas"):
     """Compile the program in a file."""
     with open(path, "rb") as f:
-        return compile(f.read(), name=str(path))
+        return compile(f.read(), name=str(path), backend=backend)
 
 
-def _find_the_runtime():
-    """The generated code imports `hto_rt`. Installed with pip it is on
-    the path already. Run from a copy of the repository it is in the
-    folder `runtime` beside this package, and that folder is added."""
+def _find_the_runtime(backend="pandas"):
+    """The generated code imports `hto_rt` (or `hto_rt_polars`). Installed
+    with pip it is on the path already. Run from a copy of the repository
+    it is in the folder `runtime` beside this package, and that folder is
+    added."""
+    mod_name = "hto_rt_polars" if backend == "polars" else "hto_rt"
     try:
-        import hto_rt  # noqa: F401
+        __import__(mod_name)
     except ModuleNotFoundError as missing:
-        if missing.name != "hto_rt":
-            raise  # hto_rt was found, and something it needs was not: pandas, most likely
+        if missing.name != mod_name:
+            raise  # runtime found, and something it needs was not: pandas or polars
         beside = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime")
-        if not os.path.exists(os.path.join(beside, "hto_rt.py")):
+        if not os.path.exists(os.path.join(beside, mod_name + ".py")):
             raise
         sys.path.insert(0, beside)
 
@@ -102,9 +108,10 @@ class Program:
     `run` runs it on pandas data and needs pandas. Everything else,
     compiling included, does not."""
 
-    def __init__(self, name, checked, python):
+    def __init__(self, name, checked, python, backend="pandas"):
         self.name = name
         self.python = python
+        self.backend = backend
         self.inputs = [decl["name"] for decl, _ in checked if decl["word"] == "input"]
         self.features = [decl["name"] for decl, _ in checked if decl["word"] == "feature"]
         self.labels = [decl["name"] for decl, _ in checked if decl["word"] == "label"]
@@ -137,7 +144,7 @@ class Program:
             raise TypeError("%s was not given its input%s %s"
                             % (self.name, "" if len(missing) == 1 else "s", ", ".join("`%s`" % m for m in missing)))
         if self._function is None:
-            _find_the_runtime()
+            _find_the_runtime(self.backend)
             namespace = {}
             exec(builtins.compile(self.python, "<hitherto: %s>" % self.name, "exec"), namespace)
             self._function = namespace["run"]

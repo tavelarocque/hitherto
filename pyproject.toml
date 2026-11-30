@@ -44,7 +44,7 @@ hitherto = "hitherto.__main__:main"
 # same name.
 [tool.setuptools]
 packages = ["hitherto"]
-py-modules = ["hto_rt", "hto_rt_polars"]
+py-modules = ["hto_rt", "hto_rt_polars", "hto_rt_stream"]
 
 [tool.setuptools.package-dir]
 "" = "runtime"

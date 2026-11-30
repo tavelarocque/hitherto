@@ -56,7 +56,7 @@ REFUSED = {
     "bytes_lexer.hto": "input a : Num\nlet b = a + \u00e9\n",
 }
 # What is in a release: the files pyproject.toml needs and no others.
-RELEASE = ["pyproject.toml", "WRITEUP.md", "LICENSE", "hitherto", os.path.join("runtime", "hto_rt.py"), os.path.join("runtime", "hto_rt_polars.py")]
+RELEASE = ["pyproject.toml", "WRITEUP.md", "LICENSE", "hitherto", os.path.join("runtime", "hto_rt.py"), os.path.join("runtime", "hto_rt_polars.py"), os.path.join("runtime", "hto_rt_stream.py")]
 
 
 def htoc(arguments, cwd=None):
@@ -308,7 +308,7 @@ def check_install(tmp):
     # pip set not to compile, so the first run anywhere else, which was
     # the first run on GitHub, failed here on a correct install.
     installed = sorted(name for name in os.listdir(target) if not name.endswith(".dist-info") and name != "__pycache__")
-    if installed != ["bin", "hitherto", "hto_rt.py", "hto_rt_polars.py"]:
+    if installed != ["bin", "hitherto", "hto_rt.py", "hto_rt_polars.py", "hto_rt_stream.py"]:
         return ["pip installed %r, and it should be the package, the runtime module and the command" % installed], None
     pipeline = os.path.join(ROOT, "examples", "pipeline.hto")
     # No OCaml: the path holds nothing but the folder Python itself is in.

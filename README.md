@@ -173,7 +173,7 @@ out["features"]["ret"]
 print(program.python)              # the pandas it compiled to
 ```
 
-A program that reads the future raises `hitherto.CompileError`, and its text is the message shown above: where, what, the cause and a hint. Nothing is generated for it. From a shell, `hitherto file.hto` prints pandas Python, `hitherto --backend polars file.hto` prints Polars Python (`hitherto.compile(..., backend="polars")`), `hitherto --check file.hto` prints each name's type, and `hitherto --lsp` starts a zero-dependency Language Server Protocol server over stdio for live `.py` and `.hto` diagnostics.
+A program that reads the future raises `hitherto.CompileError`, and its text is the message shown above: where, what, the cause and a hint. Nothing is generated for it. From a shell, `hitherto file.hto` prints pandas Python, `hitherto --backend polars file.hto` prints Polars Python, `hitherto --backend stream file.hto` emits a zero-dependency live tick-by-tick `StreamEngine` (`Program.stream()`), `hitherto --backend rust file.hto` emits standalone zero-crate Rust via the optimizing SSA DAG IR (`hitherto --ir file.hto`), `hitherto --check file.hto` prints each name's type, and `hitherto --lsp` starts a zero-dependency Language Server Protocol server over stdio for live `.py` and `.hto` diagnostics. The Python compiler also supports lag-polymorphic `fn` definitions, relative `.hto` module `import`s, and `Bitemporal[GRID]` point-in-time resolution (`as_of` / `latest_revision`), alongside a standalone Lean 4 soundness proof in `proofs/HithertoSoundness.lean`.
 
 There are two compilers here and they are held to each other. `htoc` is written in OCaml and was built first. The package `hitherto` is the same four stages in Python. On every program the two must print the same tokens, the same tree, the same types, the same error at the same place and the same Python, to the character. `docs/23-a-second-generator.md` and `docs/24-a-package.md` have how.
 
@@ -488,6 +488,7 @@ LICENSE               MIT
 | `30-polars-ml-and-ci.md` | Polars rules, cross-file helper tracing, ML split checks, JSON/SARIF output, pre-commit, and version 0.2.0 |
 | `31-lsp-ewm-and-polars-backend.md` | Zero-dependency LSP server (`--lsp`), `ewm(s, halflife, mean \| std)`, Polars codegen backend (`--backend polars`), and version 0.3.0 |
 | `32-jupyter-and-vectorized-polars.md` | Jupyter notebook (`.ipynb`) linting, vectorized Polars runtime (200-stock ITCH parity), and version 0.4.0 |
+| `33-streaming-fn-lean-rust-bitemporal.md` | Live streaming backend (`--backend stream`), `fn`/imports, Lean 4 proof, SSA IR + Rust backend (`--backend rust`), bitemporal types (`as_of`), and version 0.5.0 |
 
 ## Licence
 

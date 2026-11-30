@@ -47,16 +47,25 @@ def check_rust_codegen_and_cli():
             except hitherto.CompileError as e_pd:
                 assert str(e_rs) == str(e_pd), (str(e_rs), str(e_pd))
 
-    # All single-stock pipelines + ewm/zscore/minmax compile cleanly to Rust
-    for name in ("pipeline.hto", "pipeline_carry.hto", "pipeline_fill.hto", "pipeline_enough.hto"):
+    # All accepted pipelines (single-stock + many_stocks panel/universe) + Bitemporal compile cleanly to Rust
+    for name in ("pipeline.hto", "pipeline_carry.hto", "pipeline_fill.hto", "pipeline_enough.hto", "many_stocks.hto"):
         path = os.path.join(ROOT, "examples", name)
         prog = hitherto.compile_file(path, backend="rust")
         assert "pub fn run(" in prog.python and "pub struct Output" in prog.python
         assert "mod hto_rt;" in prog.python
 
+    bt_src = """
+    input px  : Stream[bar 1min, lag 0ms]
+    input gdp : Bitemporal[event]
+    feature pit   = as_of(px, gdp)
+    label   final = latest_revision(gdp)
+    """
+    bt_prog = hitherto.compile(bt_src, name="macro.hto", backend="rust")
+    assert "hto_rt::as_of" in bt_prog.python and "hto_rt::latest_revision" in bt_prog.python
+
     # CLI --ir and --backend rust
     p_ir = subprocess.run(
-        [sys.executable, "-m", "hitherto", "--ir", os.path.join(ROOT, "examples", "pipeline_fill.hto")],
+        [sys.executable, "-m", "hitherto", "--ir", os.path.join(ROOT, "examples", "many_stocks.hto")],
         capture_output=True,
         text=True,
         env=dict(os.environ, PYTHONPATH=ROOT),
@@ -64,12 +73,12 @@ def check_rust_codegen_and_cli():
     assert p_ir.returncode == 0 and "; Hitherto SSA IR" in p_ir.stdout, p_ir.stderr
 
     p_rs = subprocess.run(
-        [sys.executable, "-m", "hitherto", "--backend", "rust", os.path.join(ROOT, "examples", "pipeline_fill.hto")],
+        [sys.executable, "-m", "hitherto", "--backend", "rust", os.path.join(ROOT, "examples", "many_stocks.hto")],
         capture_output=True,
         text=True,
         env=dict(os.environ, PYTHONPATH=ROOT),
     )
-    assert p_rs.returncode == 0 and "pub fn run(" in p_rs.stdout, p_rs.stderr
+    assert p_rs.returncode == 0 and "pub fn run(" in p_rs.stdout and "across_panel" in p_rs.stdout, p_rs.stderr
 
 
 def main():
@@ -77,7 +86,7 @@ def main():
     check_rust_codegen_and_cli()
     print(
         "hitherto --ir & --backend rust verified: constant/algebraic/shift folding, global CSE, DCE, "
-        "6 leak programs refused identically, 4 single-stock pipelines emitted to standalone Rust + CLI passed"
+        "6 leak programs refused identically, all 5 examples (including many_stocks.hto) + Bitemporal emitted to standalone Rust + CLI passed"
     )
     return 0
 

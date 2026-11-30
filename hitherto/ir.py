@@ -73,6 +73,8 @@ class IRProgram:
 def _ir_type_text(kind, grid, lag):
     if kind == "num":
         return "Num"
+    if kind == "bitemporal":
+        return "Bitemporal[%s]" % checker.grid_text(grid)
     word = {"stream": "Stream", "panel": "Panel", "universe": "Universe"}[kind]
     return "%s[%s, lag %s]" % (word, checker.grid_text(grid), checker.lag_text(lag))
 
@@ -193,6 +195,19 @@ class _Lowerer:
             return self.emit_node(
                 "asof", (aid, bid), {"direction": direction}, kind, a.grid, lag, from_panel=a.from_panel
             )
+        if f == "as_of":
+            cid = self.lower_expr(args[0])
+            btid = self.lower_expr(args[1])
+            c = self.get(cid)
+            return self.emit_node(
+                "as_of", (cid, btid), {}, c.kind, c.grid, c.lag, from_panel=c.from_panel
+            )
+        if f == "latest_revision":
+            btid = self.lower_expr(args[0])
+            bt = self.get(btid)
+            return self.emit_node(
+                "latest_revision", (btid,), {}, "stream", bt.grid, checker.FUTURE, from_panel=False
+            )
         if f in ("zscore", "minmax"):
             sid = self.lower_expr(args[0])
             s = self.get(sid)
@@ -207,6 +222,27 @@ class _Lowerer:
             return self.emit_node(
                 "ewm", (sid,), {"halflife_ns": h_ns, "how": how}, s.kind, s.grid, s.lag, from_panel=s.from_panel
             )
+        if f in ("abs", "log", "exp", "sqrt", "sign"):
+            sid = self.lower_expr(args[0])
+            s = self.get(sid)
+            return self.emit_node(
+                "unary_math", (sid,), {"op": f}, s.kind, s.grid, s.lag, from_panel=s.from_panel
+            )
+        if f == "clip":
+            xid = self.lower_expr(args[0])
+            loid = self.lower_expr(args[1])
+            hiid = self.lower_expr(args[2])
+            nodes_c = [self.get(xid), self.get(loid), self.get(hiid)]
+            series = [n for n in nodes_c if n.kind in ("stream", "panel")]
+            if not series:
+                return self.emit_node("clip", (xid, loid, hiid), {}, "num", None, 0)
+            kind = "panel" if any(n.kind == "panel" for n in series) else "stream"
+            grid = series[0].grid
+            lag = series[0].lag
+            for n in series[1:]:
+                lag = n.lag if checker.lag_at_most(lag, n.lag) else lag
+            fp = any(n.from_panel for n in series)
+            return self.emit_node("clip", (xid, loid, hiid), {}, kind, grid, lag, from_panel=fp)
         if f == "fill":
             sid = self.lower_expr(args[0])
             xid = self.lower_expr(args[1])

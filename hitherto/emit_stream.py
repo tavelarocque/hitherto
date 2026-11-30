@@ -167,6 +167,20 @@ class _Builder:
             how = emit.word(args[2])
             v, k = self.build_expr(args[0])
             return self.build_unary(v, k, 'hto_rt_stream.EwmNode(%d, "%s")' % (h_ns, how))
+        if f in ("abs", "log", "exp", "sqrt", "sign") and len(args) == 1:
+            v, k = self.build_expr(args[0])
+            if k == emit.NUM:
+                return 'hto_rt_stream.unary_math_scalar(%s, "%s")' % (v, f), emit.NUM
+            return self.build_unary(v, k, 'hto_rt_stream.UnaryMathNode("%s")' % f)
+        if f == "clip" and len(args) == 3:
+            xv, xk = self.build_expr(args[0])
+            lv, lk = self.build_expr(args[1])
+            hv, hk = self.build_expr(args[2])
+            if xk == emit.NUM and lk == emit.NUM and hk == emit.NUM:
+                return "min(max(%s, %s), %s)" % (xv, lv, hv), emit.NUM
+            if lk == emit.NUM and hk == emit.NUM:
+                return self.build_unary(xv, xk, "hto_rt_stream.ClipScalarNode(%s, %s)" % (lv, hv))
+            raise emit.Unchecked("stream clip currently requires scalar bounds")
         if f == "fill" and len(args) == 2:
             sv, sk = self.build_expr(args[0])
             xv, xk = self.build_expr(args[1])

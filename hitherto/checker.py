@@ -67,6 +67,7 @@ WINDOW_MODES = ("trailing", "centred")
 BAR_STAMPS = ("at_end", "at_start")
 ACROSS_MODES = ("rank", "demean", "zscore", "mean", "sum", "count")
 ONE_NUMBER_PER_BAR = ("mean", "sum", "count")  # these give a stream, the rest a panel
+UNARY_MATH = ("abs", "log", "exp", "sqrt", "sign")
 
 
 class CheckProblem(Exception):
@@ -352,6 +353,10 @@ def check_expr(env, node):
         return check_as_of(env, node)
     if name == "latest_revision":
         return check_latest_revision(env, node)
+    if name in UNARY_MATH:
+        return check_unary_math(env, node)
+    if name == "clip":
+        return check_clip(env, node)
     if name in ("zscore", "minmax"):
         return check_scaled(env, node)
     if name == "ewm":
@@ -402,6 +407,63 @@ def check_latest_revision(env, node):
     line = placed(node, "latest_revision(...)") + " uses revisions published after the event timestamp"
     hint = "use `as_of(clock, ...)` for point-in-time values"
     return ("stream", bt[1], FUTURE, ((line, hint),))
+
+
+def check_unary_math(env, node):
+    fname = node.text
+    if len(node.children) != 1:
+        raise CheckProblem(
+            node.start,
+            "`%s` takes 1 argument (a number, stream or panel), but got %d"
+            % (fname, len(node.children)),
+        )
+    arg_node = node.children[0]
+    val = check_expr(env, arg_node)
+    _check_not_bitemporal(arg_node.start, val)
+    if val[0] not in ("num", "stream", "panel"):
+        raise CheckProblem(
+            arg_node.start,
+            "the argument of `%s` must be a number, a stream or a panel, but this is a %s"
+            % (fname, kind_name(val)),
+        )
+    return val
+
+
+def check_clip(env, node):
+    if len(node.children) != 3:
+        raise CheckProblem(
+            node.start,
+            "`clip` takes 3 arguments (a value, a lower bound and an upper bound), but got %d"
+            % len(node.children),
+        )
+    x_node, lo_node, hi_node = node.children
+    x = check_expr(env, x_node)
+    lo = check_expr(env, lo_node)
+    hi = check_expr(env, hi_node)
+    for nd, v in ((x_node, x), (lo_node, lo), (hi_node, hi)):
+        _check_not_bitemporal(nd.start, v)
+        if v[0] not in ("num", "stream", "panel"):
+            raise CheckProblem(
+                nd.start,
+                "arguments of `clip` must be numbers, streams or panels, but this is a %s"
+                % kind_name(v),
+            )
+    series = [v for v in (x, lo, hi) if v[0] in SERIES]
+    if not series:
+        return ("num",)
+    grid = series[0][1]
+    for s in series[1:]:
+        if s[1] != grid:
+            raise CheckProblem(
+                node.start,
+                "arguments of `clip` are on different grids, `%s` and `%s`"
+                % (grid_text(grid), grid_text(s[1])),
+            )
+    out = series[0]
+    for s in series[1:]:
+        lag = s[2] if lag_at_most(out[2], s[2]) else out[2]
+        out = (together(out, s), grid, lag, causes_of_later(out, s))
+    return out
 
 
 def check_arithmetic(env, node):

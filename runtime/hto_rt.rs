@@ -429,6 +429,90 @@ pub fn each<F: Fn(&Stream) -> Stream>(p: &Panel, f: F) -> Panel {
     p.iter().map(|(k, s)| (k.clone(), f(s))).collect()
 }
 
+pub fn end_of_sample(streams: &[&Stream], panels: &[&Panel]) -> Option<i64> {
+    let mut latest: Option<i64> = None;
+    for s in streams {
+        if let Some(&t) = s.ts.last() {
+            latest = Some(match latest { Some(cur) => cur.max(t), None => t });
+        }
+    }
+    for p in panels {
+        for s in p.values() {
+            if let Some(&t) = s.ts.last() {
+                latest = Some(match latest { Some(cur) => cur.max(t), None => t });
+            }
+        }
+    }
+    latest
+}
+
+pub fn bar_until(s: &Stream, width_ns: i64, how: &str, stamp: &str, until: Option<i64>) -> Stream {
+    let mut b = bar(s, width_ns, how, stamp);
+    if b.is_empty() {
+        return b;
+    }
+    if let Some(u) = until {
+        let offset = if stamp == "at_start" { -width_ns } else { 0 };
+        let last_end = ceil_div_mul(u, width_ns) + offset;
+        let empty_val = if how == "count" { 0.0 } else { f64::NAN };
+        let mut next_ts = *b.ts.last().unwrap() + width_ns;
+        while next_ts <= last_end {
+            b.ts.push(next_ts);
+            b.val.push(empty_val);
+            next_ts += width_ns;
+        }
+    }
+    b
+}
+
+pub fn bar_panel(p: &Panel, width_ns: i64, how: &str, stamp: &str, until: Option<i64>) -> Panel {
+    p.iter()
+        .map(|(k, s)| (k.clone(), bar_until(s, width_ns, how, stamp, until)))
+        .collect()
+}
+
+fn since(stream: &Stream, other: &Stream) -> Stream {
+    if other.is_empty() {
+        return Stream::empty();
+    }
+    let first_t = other.ts[0];
+    let pos = stream.ts.partition_point(|&t| t < first_t);
+    Stream {
+        ts: stream.ts[pos..].to_vec(),
+        val: stream.val[pos..].to_vec(),
+    }
+}
+
+pub fn pair_pp<F: Fn(&Stream, &Stream) -> Stream>(a: &Panel, b: &Panel, f: F) -> Panel {
+    let mut keys: BTreeSet<&String> = BTreeSet::new();
+    for k in a.keys() { keys.insert(k); }
+    for k in b.keys() { keys.insert(k); }
+    let empty = Stream::empty();
+    keys.into_iter()
+        .map(|k| {
+            let sa = a.get(k).unwrap_or(&empty);
+            let sb = b.get(k).unwrap_or(&empty);
+            (k.clone(), f(sa, sb))
+        })
+        .collect()
+}
+
+pub fn pair_ps<F: Fn(&Stream, &Stream) -> Stream>(a: &Panel, b: &Stream, f: F) -> Panel {
+    a.iter()
+        .map(|(k, sa)| (k.clone(), f(sa, &since(b, sa))))
+        .collect()
+}
+
+pub fn pair_sp<F: Fn(&Stream, &Stream) -> Stream>(a: &Stream, b: &Panel, f: F) -> Panel {
+    b.iter()
+        .map(|(k, sb)| (k.clone(), f(&since(a, sb), sb)))
+        .collect()
+}
+
+pub fn beside<F: Fn(&Stream, &Stream) -> Stream>(a: &Panel, b: &Stream, f: F) -> Panel {
+    a.iter().map(|(k, sa)| (k.clone(), f(sa, b))).collect()
+}
+
 pub fn present(p: &Panel) -> Universe {
     p.iter()
         .map(|(k, s)| {
@@ -436,6 +520,47 @@ pub fn present(p: &Panel) -> Universe {
             (k.clone(), mem)
         })
         .collect()
+}
+
+pub fn ever(p: &Panel) -> Universe {
+    let mut all_ts: BTreeSet<i64> = BTreeSet::new();
+    for s in p.values() {
+        for &t in &s.ts { all_ts.insert(t); }
+    }
+    let bars: Vec<i64> = all_ts.into_iter().collect();
+    p.iter()
+        .map(|(k, s)| {
+            let has = s.val.iter().any(|v| !v.is_nan());
+            (k.clone(), if has { bars.clone() } else { Vec::new() })
+        })
+        .collect()
+}
+
+pub fn top(p: &Panel, n: usize) -> Universe {
+    let mut all_ts: BTreeSet<i64> = BTreeSet::new();
+    for s in p.values() {
+        for &t in &s.ts { all_ts.insert(t); }
+    }
+    let mut out: Universe = p.keys().map(|k| (k.clone(), Vec::new())).collect();
+    if n == 0 {
+        return out;
+    }
+    for t in all_ts {
+        let mut row: Vec<(&String, f64)> = Vec::new();
+        for (sym, s) in p {
+            if let Ok(idx) = s.ts.binary_search(&t) {
+                let v = s.val[idx];
+                if !v.is_nan() { row.push((sym, v)); }
+            }
+        }
+        row.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        for (sym, _) in row.into_iter().take(n) {
+            if let Some(vec) = out.get_mut(sym) {
+                vec.push(t);
+            }
+        }
+    }
+    out
 }
 
 pub fn move_universe(u: &Universe, by_ns: i64) -> Universe {
@@ -465,9 +590,165 @@ pub fn across_stream(p: &Panel, u: &Universe, how: &str) -> Stream {
         out.push(match how {
             "count" => n as f64,
             "sum" => if n == 0 { f64::NAN } else { vals.iter().sum() },
-            "mean" => if n == 0 { f64::NAN } else { vals.iter().sum::<f64>() / (n as f64) },
+            "mean" => {
+                if n == 0 {
+                    f64::NAN
+                } else {
+                    let lo = vals.iter().cloned().fold(f64::INFINITY, f64::min);
+                    let hi = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    if lo == hi { lo } else { vals.iter().sum::<f64>() / (n as f64) }
+                }
+            }
             _ => f64::NAN,
         });
     }
     Stream { ts, val: out }
+}
+
+pub fn across_panel(p: &Panel, u: &Universe, how: &str) -> Panel {
+    let mut all_ts: BTreeSet<i64> = BTreeSet::new();
+    for s in p.values() {
+        for &t in &s.ts { all_ts.insert(t); }
+    }
+    let mut out: Panel = p
+        .iter()
+        .map(|(k, s)| (k.clone(), Stream { ts: s.ts.clone(), val: vec![f64::NAN; s.len()] }))
+        .collect();
+    for t in all_ts {
+        let mut group: Vec<(&String, usize, f64)> = Vec::new();
+        for (sym, s) in p {
+            if let Some(u_ts) = u.get(sym) {
+                if u_ts.binary_search(&t).is_ok() {
+                    if let Ok(idx) = s.ts.binary_search(&t) {
+                        let v = s.val[idx];
+                        if !v.is_nan() { group.push((sym, idx, v)); }
+                    }
+                }
+            }
+        }
+        let n = group.len();
+        if n == 0 { continue; }
+        if how == "rank" {
+            if n == 1 {
+                let (sym, idx, _) = group[0];
+                out.get_mut(sym).unwrap().val[idx] = 0.5;
+            } else {
+                group.sort_by(|a, b| a.2.total_cmp(&b.2));
+                let mut i = 0usize;
+                while i < n {
+                    let mut j = i;
+                    while j + 1 < n && group[j + 1].2 == group[i].2 { j += 1; }
+                    let r = 0.5 * ((i + j) as f64) / ((n - 1) as f64);
+                    for k in i..=j {
+                        let (sym, idx, _) = group[k];
+                        out.get_mut(sym).unwrap().val[idx] = r;
+                    }
+                    i = j + 1;
+                }
+            }
+        } else {
+            let lo = group.iter().map(|x| x.2).fold(f64::INFINITY, f64::min);
+            let hi = group.iter().map(|x| x.2).fold(f64::NEG_INFINITY, f64::max);
+            let mean = if lo == hi { lo } else { group.iter().map(|x| x.2).sum::<f64>() / (n as f64) };
+            if how == "demean" {
+                for &(sym, idx, v) in &group {
+                    out.get_mut(sym).unwrap().val[idx] = v - mean;
+                }
+            } else if how == "zscore" && n >= 2 {
+                let sd = if lo == hi {
+                    0.0
+                } else {
+                    let ss: f64 = group.iter().map(|x| (x.2 - mean) * (x.2 - mean)).sum();
+                    (ss / ((n - 1) as f64)).max(0.0).sqrt()
+                };
+                for &(sym, idx, v) in &group {
+                    out.get_mut(sym).unwrap().val[idx] = (v - mean) / sd;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+pub struct Bitemporal {
+    pub event_ts: Vec<i64>,
+    pub known_ts: Vec<i64>,
+    pub val: Vec<f64>,
+}
+
+pub fn as_of(clock: &Stream, bt: &Bitemporal) -> Stream {
+    let m = bt.known_ts.len();
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by_key(|&i| bt.known_ts[i]);
+    let mut known_by_event: BTreeMap<i64, (i64, f64)> = BTreeMap::new();
+    let mut out = vec![f64::NAN; clock.len()];
+    let mut j = 0usize;
+    for (i, &t) in clock.ts.iter().enumerate() {
+        while j < m && bt.known_ts[order[j]] <= t {
+            let idx = order[j];
+            let et = bt.event_ts[idx];
+            let kt = bt.known_ts[idx];
+            let v = bt.val[idx];
+            let replace = match known_by_event.get(&et) {
+                None => true,
+                Some(&(prev_k, _)) => kt >= prev_k,
+            };
+            if replace {
+                known_by_event.insert(et, (kt, v));
+            }
+            j += 1;
+        }
+        if let Some((_, &(_, v))) = known_by_event.range(..=t).next_back() {
+            out[i] = v;
+        }
+    }
+    Stream { ts: clock.ts.clone(), val: out }
+}
+
+pub fn latest_revision(bt: &Bitemporal) -> Stream {
+    let mut by_event: BTreeMap<i64, (i64, f64)> = BTreeMap::new();
+    for i in 0..bt.event_ts.len() {
+        let et = bt.event_ts[i];
+        let kt = bt.known_ts[i];
+        let v = bt.val[i];
+        let replace = match by_event.get(&et) {
+            None => true,
+            Some(&(prev_k, _)) => kt >= prev_k,
+        };
+        if replace {
+            by_event.insert(et, (kt, v));
+        }
+    }
+    let ts: Vec<i64> = by_event.keys().cloned().collect();
+    let val: Vec<f64> = by_event.values().map(|&(_, v)| v).collect();
+    Stream { ts, val }
+}
+
+pub fn unary_math_scalar(v: f64, op: &str) -> f64 {
+    if v.is_nan() {
+        return f64::NAN;
+    }
+    match op {
+        "abs" => v.abs(),
+        "log" => if v > 0.0 { v.ln() } else { f64::NAN },
+        "exp" => v.exp(),
+        "sqrt" => if v >= 0.0 { v.sqrt() } else { f64::NAN },
+        "sign" => if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 },
+        _ => f64::NAN,
+    }
+}
+
+pub fn unary_math(s: &Stream, op: &str) -> Stream {
+    Stream {
+        ts: s.ts.clone(),
+        val: s.val.iter().map(|&v| unary_math_scalar(v, op)).collect(),
+    }
+}
+
+pub fn clip_scalar(s: &Stream, lo: f64, hi: f64) -> Stream {
+    Stream {
+        ts: s.ts.clone(),
+        val: s.val.iter().map(|&v| if v.is_nan() || lo.is_nan() || hi.is_nan() { f64::NAN } else { v.max(lo).min(hi) }).collect(),
+    }
 }

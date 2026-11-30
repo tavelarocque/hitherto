@@ -200,6 +200,45 @@ class FillScalarNode(Node):
         self._emit(ts_ns, self.scalar if _is_nan(val) else val)
 
 
+def unary_math_scalar(v, op):
+    v = float(v)
+    if _is_nan(v):
+        return NAN
+    if op == "abs":
+        return abs(v)
+    if op == "log":
+        return math.log(v) if v > 0.0 else NAN
+    if op == "exp":
+        return math.exp(v)
+    if op == "sqrt":
+        return math.sqrt(v) if v >= 0.0 else NAN
+    if op == "sign":
+        return 1.0 if v > 0.0 else (-1.0 if v < 0.0 else 0.0)
+    raise ValueError("unknown math op %r" % (op,))
+
+
+class UnaryMathNode(Node):
+    def __init__(self, op):
+        super().__init__()
+        self.op = op
+
+    def on_event(self, src, ts_ns, val):
+        self._emit(ts_ns, unary_math_scalar(val, self.op))
+
+
+class ClipScalarNode(Node):
+    def __init__(self, lo, hi):
+        super().__init__()
+        self.lo = float(lo)
+        self.hi = float(hi)
+
+    def on_event(self, src, ts_ns, val):
+        if _is_nan(val) or _is_nan(self.lo) or _is_nan(self.hi):
+            self._emit(ts_ns, NAN)
+        else:
+            self._emit(ts_ns, min(max(val, self.lo), self.hi))
+
+
 class BarNode(Node):
     """Incremental bar aggregation with Kahan sum and Welford spread."""
 

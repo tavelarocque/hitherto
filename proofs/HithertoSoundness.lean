@@ -378,4 +378,74 @@ theorem feature_noninterference {V : Type} {T : Int} {Γ : Nat -> Lag}
   intro t ht_le
   exact expr_sound ht henv t (knownBy_zero hfeat ht_le)
 
+-- ---------------------------------------------------------------------------
+-- Bitemporal / Point-in-Time Soundness (Restatement Non-Interference)
+-- ---------------------------------------------------------------------------
+
+/-- A bitemporal series maps `(event_ts, known_ts)` to an optional published value. -/
+abbrev Bitemporal (V : Type) := Int -> Int -> Option V
+
+/-- Two bitemporal series agree up to cut time `T` iff every revision
+    published at or before `T` (`known_ts <= T`) is identical. -/
+def BitemporalAgree (T : Int) {V : Type} (b1 b2 : Bitemporal V) : Prop :=
+  forall (ev kn : Int), kn <= T -> b1 ev kn = b2 ev kn
+
+/-- Point-in-time `as_of(clock, bt)` reads only `clock t` and revisions with `kn <= t`. -/
+def PointInTimeAsOf {V : Type} (F : Stream V -> Bitemporal V -> Stream V) : Prop :=
+  forall (c1 c2 : Stream V) (b1 b2 : Bitemporal V) (t : Int),
+    c1 t = c2 t ->
+    (forall ev kn : Int, kn <= t -> b1 ev kn = b2 ev kn) ->
+    F c1 b1 t = F c2 b2 t
+
+/-- Theorem: Restatement Non-Interference for `as_of`.
+    If `clock` has lag `l <= 0` (so `t <= T` implies `KnownBy T l t`) and two
+    bitemporal histories agree on all revisions published by `T`, then late
+    revisions (`known_ts > T`) cannot alter `as_of(clock, bt)` at any `t <= T`. -/
+theorem sound_as_of_bitemporal {T : Int} {l : Lag} {V : Type}
+    (F : Stream V -> Bitemporal V -> Stream V) (hF : PointInTimeAsOf F)
+    {c1 c2 : Stream V} {b1 b2 : Bitemporal V}
+    (hc : StreamAgree T l c1 c2)
+    (hl : lagLe l (Lag.finite 0))
+    (hb : BitemporalAgree T b1 b2) :
+    forall t : Int, t <= T -> F c1 b1 t = F c2 b2 t := by
+  intro t ht_le
+  apply hF c1 c2 b1 b2 t (hc t (knownBy_zero hl ht_le))
+  intro ev kn hkn
+  apply hb ev kn
+  omega
+
+-- ---------------------------------------------------------------------------
+-- Pointwise Unary & Ternary Operators (`abs`, `log`, `exp`, `sqrt`, `sign`, `clip`)
+-- ---------------------------------------------------------------------------
+
+/-- Pointwise unary map preserves lag `l` unchanged. -/
+def semUnary {V : Type} (f : Option V -> Option V) (s : Stream V) : Stream V :=
+  fun t => f (s t)
+
+theorem sound_unary_pointwise {T : Int} {l : Lag} {V : Type}
+    (f : Option V -> Option V) {s1 s2 : Stream V}
+    (hs : StreamAgree T l s1 s2) :
+    StreamAgree T l (semUnary f s1) (semUnary f s2) := by
+  intro t hk
+  simp [semUnary, hs t hk]
+
+/-- Pointwise ternary map (`clip` or elementwise `where`) has lag `max(l1, max(l2, l3))`. -/
+def semTernary {V : Type} (f : Option V -> Option V -> Option V -> Option V)
+    (a b c : Stream V) : Stream V :=
+  fun t => f (a t) (b t) (c t)
+
+theorem sound_ternary_pointwise {T : Int} {l1 l2 l3 : Lag} {V : Type}
+    (f : Option V -> Option V -> Option V -> Option V)
+    {a1 a2 b1 b2 c1 c2 : Stream V}
+    (ha : StreamAgree T l1 a1 a2)
+    (hb : StreamAgree T l2 b1 b2)
+    (hc : StreamAgree T l3 c1 c2) :
+    StreamAgree T (lagMax l1 (lagMax l2 l3)) (semTernary f a1 b1 c1) (semTernary f a2 b2 c2) := by
+  intro t hk
+  have hka : KnownBy T l1 t := knownBy_mono (lagLe_max_left l1 (lagMax l2 l3)) hk
+  have hbc : KnownBy T (lagMax l2 l3) t := knownBy_mono (lagLe_max_right l1 (lagMax l2 l3)) hk
+  have hkb : KnownBy T l2 t := knownBy_mono (lagLe_max_left l2 l3) hbc
+  have hkc : KnownBy T l3 t := knownBy_mono (lagLe_max_right l2 l3) hbc
+  simp [semTernary, ha t hka, hb t hkb, hc t hkc]
+
 end Hitherto

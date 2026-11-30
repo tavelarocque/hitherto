@@ -725,3 +725,71 @@ def across(panel, universe, how):
         return _from_arrays(u, out_stream)
     by_col = {cols[j]: _from_arrays(_ts_ns(panel[cols[j]]), out_arrays[j]) for j in range(ncols)}
     return {k: by_col[k] for k in panel}
+
+
+def unary_math(x, op):
+    if isinstance(x, pl.DataFrame):
+        arr = _vals(x)
+        with np.errstate(all="ignore"):
+            if op == "abs":
+                res = np.abs(arr)
+            elif op == "log":
+                res = np.where(arr > 0.0, np.log(arr), np.nan)
+            elif op == "exp":
+                res = np.exp(arr)
+            elif op == "sqrt":
+                res = np.where(arr >= 0.0, np.sqrt(arr), np.nan)
+            elif op == "sign":
+                res = np.sign(arr)
+            else:
+                raise ValueError("unknown math op %r" % (op,))
+        return _from_arrays(_ts_ns(x), res)
+    v = float(x)
+    if v != v:
+        return float("nan")
+    if op == "abs":
+        return abs(v)
+    if op == "log":
+        return math.log(v) if v > 0.0 else float("nan")
+    if op == "exp":
+        return math.exp(v)
+    if op == "sqrt":
+        return math.sqrt(v) if v >= 0.0 else float("nan")
+    if op == "sign":
+        return 1.0 if v > 0.0 else (-1.0 if v < 0.0 else 0.0)
+    raise ValueError("unknown math op %r" % (op,))
+
+
+def clip(x, lo, hi):
+    if isinstance(x, dict) or isinstance(lo, dict) or isinstance(hi, dict):
+        panels = [a for a in (x, lo, hi) if isinstance(a, dict)]
+        keys = sorted(set().union(*(p.keys() for p in panels)))
+        out = {}
+        for k in keys:
+            xk = x[k] if isinstance(x, dict) and k in x else (_empty_stream() if isinstance(x, dict) else x)
+            lok = lo[k] if isinstance(lo, dict) and k in lo else (_empty_stream() if isinstance(lo, dict) else lo)
+            hik = hi[k] if isinstance(hi, dict) and k in hi else (_empty_stream() if isinstance(hi, dict) else hi)
+            out[k] = clip(xk, lok, hik)
+        return out
+    if isinstance(x, pl.DataFrame) and not isinstance(lo, pl.DataFrame) and not isinstance(hi, pl.DataFrame):
+        arr = _vals(x)
+        lv, hv = float(lo), float(hi)
+        if lv != lv or hv != hv:
+            return _from_arrays(_ts_ns(x), np.full(len(arr), np.nan, dtype=np.float64))
+        return _from_arrays(_ts_ns(x), np.clip(arr, lv, hv))
+    if not isinstance(x, pl.DataFrame) and not isinstance(lo, pl.DataFrame) and not isinstance(hi, pl.DataFrame):
+        xv, lv, hv = float(x), float(lo), float(hi)
+        if xv != xv or lv != lv or hv != hv:
+            return float("nan")
+        return min(max(xv, lv), hv)
+    # General multi-stream clip: align timestamps
+    dfs = [a for a in (x, lo, hi) if isinstance(a, pl.DataFrame)]
+    ts = np.unique(np.concatenate([_ts_ns(d) for d in dfs]))
+    def _align(a):
+        if not isinstance(a, pl.DataFrame):
+            return np.full(len(ts), float(a), dtype=np.float64)
+        out = np.full(len(ts), np.nan, dtype=np.float64)
+        pos = np.searchsorted(ts, _ts_ns(a))
+        out[pos] = _vals(a)
+        return out
+    return _from_arrays(ts, np.clip(_align(x), _align(lo), _align(hi)))

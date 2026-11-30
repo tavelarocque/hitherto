@@ -2,7 +2,9 @@
 
 Lowers a type-checked Hitherto program through the optimizing SSA DAG IR
 (`hitherto/ir.py`: constant/algebraic folding, global CSE, DCE) and emits
-standalone zero-crate Rust code targeting `runtime/hto_rt.rs`.
+standalone zero-crate Rust code targeting `runtime/hto_rt.rs`, covering
+streams, panels, universes (`present`, `top`, `ever`, `across`), and
+`Bitemporal` point-in-time resolution (`as_of`, `latest_revision`).
 """
 
 import os
@@ -30,6 +32,7 @@ def _rs_type(kind):
         "stream": "&hto_rt::Stream",
         "panel": "&hto_rt::Panel",
         "universe": "&hto_rt::Universe",
+        "bitemporal": "&hto_rt::Bitemporal",
     }[kind]
 
 
@@ -39,11 +42,24 @@ def _owned_type(kind):
         "stream": "hto_rt::Stream",
         "panel": "hto_rt::Panel",
         "universe": "hto_rt::Universe",
+        "bitemporal": "hto_rt::Bitemporal",
     }[kind]
 
 
 def _var(nid):
     return "v_%d" % nid
+
+
+def _emit_pair(dst, l, r, body_expr, reads=False):
+    lv, rv = _var(l.id), _var(r.id)
+    if l.kind == "panel" and r.kind == "panel":
+        return "    let %s = hto_rt::pair_pp(&%s, &%s, |a, b| %s);" % (dst, lv, rv, body_expr)
+    if l.kind == "panel" and r.kind == "stream":
+        fn = "beside" if reads else "pair_ps"
+        return "    let %s = hto_rt::%s(&%s, &%s, |a, b| %s);" % (dst, fn, lv, rv, body_expr)
+    if l.kind == "stream" and r.kind == "panel":
+        return "    let %s = hto_rt::pair_sp(&%s, &%s, |a, b| %s);" % (dst, lv, rv, body_expr)
+    return "    let %s = %s;" % (dst, body_expr.replace("a", "&" + lv).replace("b", "&" + rv))
 
 
 def _emit_node(node, nodes_by_id):
@@ -90,7 +106,7 @@ def _emit_node(node, nodes_by_id):
             return "    let %s = hto_rt::binop_scalar(&%s, %s, '%s', true);" % (
                 dst, _var(r.id), _var(l.id), bop
             )
-        return "    let %s = hto_rt::binop(&%s, &%s, '%s');" % (dst, _var(l.id), _var(r.id), bop)
+        return _emit_pair(dst, l, r, "hto_rt::binop(a, b, '%s')" % bop, reads=False)
 
     if op == "shift":
         a = nodes_by_id[args[0]]
@@ -105,7 +121,11 @@ def _emit_node(node, nodes_by_id):
         a = nodes_by_id[args[0]]
         w, how, stamp = attrs["width_ns"], attrs["how"], attrs["stamp"]
         if a.kind == "panel":
-            return '    let %s = hto_rt::each(&%s, |s| hto_rt::bar(s, %d_i64, "%s", "%s"));' % (
+            return '    let %s = hto_rt::bar_panel(&%s, %d_i64, "%s", "%s", end_ts);' % (
+                dst, _var(a.id), w, how, stamp
+            )
+        if a.from_panel:
+            return '    let %s = hto_rt::bar_until(&%s, %d_i64, "%s", "%s", end_ts);' % (
                 dst, _var(a.id), w, how, stamp
             )
         return '    let %s = hto_rt::bar(&%s, %d_i64, "%s", "%s");' % (dst, _var(a.id), w, how, stamp)
@@ -125,7 +145,18 @@ def _emit_node(node, nodes_by_id):
     if op == "asof":
         a, b = nodes_by_id[args[0]], nodes_by_id[args[1]]
         direction = attrs["direction"]
-        return '    let %s = hto_rt::asof(&%s, &%s, "%s");' % (dst, _var(a.id), _var(b.id), direction)
+        return _emit_pair(dst, a, b, 'hto_rt::asof(a, b, "%s")' % direction, reads=True)
+
+    if op == "as_of":
+        c, bt = nodes_by_id[args[0]], nodes_by_id[args[1]]
+        if c.kind == "panel":
+            return "    let %s = hto_rt::each(&%s, |s| hto_rt::as_of(s, &%s));" % (
+                dst, _var(c.id), _var(bt.id)
+            )
+        return "    let %s = hto_rt::as_of(&%s, &%s);" % (dst, _var(c.id), _var(bt.id))
+
+    if op == "latest_revision":
+        return "    let %s = hto_rt::latest_revision(&%s);" % (dst, _var(args[0]))
 
     if op in ("zscore", "minmax"):
         a = nodes_by_id[args[0]]
@@ -141,6 +172,27 @@ def _emit_node(node, nodes_by_id):
             return '    let %s = hto_rt::each(&%s, |s| hto_rt::ewm(s, %d_i64, "%s"));' % (dst, _var(a.id), h, how)
         return '    let %s = hto_rt::ewm(&%s, %d_i64, "%s");' % (dst, _var(a.id), h, how)
 
+    if op == "unary_math":
+        a = nodes_by_id[args[0]]
+        mop = attrs["op"]
+        if a.kind == "num":
+            return '    let %s: f64 = hto_rt::unary_math_scalar(%s, "%s");' % (dst, _var(a.id), mop)
+        if a.kind == "panel":
+            return '    let %s = hto_rt::each(&%s, |s| hto_rt::unary_math(s, "%s"));' % (dst, _var(a.id), mop)
+        return '    let %s = hto_rt::unary_math(&%s, "%s");' % (dst, _var(a.id), mop)
+
+    if op == "clip":
+        x, lo, hi = nodes_by_id[args[0]], nodes_by_id[args[1]], nodes_by_id[args[2]]
+        if x.kind == "num" and lo.kind == "num" and hi.kind == "num":
+            return "    let %s: f64 = %s.max(%s).min(%s);" % (dst, _var(x.id), _var(lo.id), _var(hi.id))
+        if x.kind == "panel" and lo.kind == "num" and hi.kind == "num":
+            return "    let %s = hto_rt::each(&%s, |s| hto_rt::clip_scalar(s, %s, %s));" % (
+                dst, _var(x.id), _var(lo.id), _var(hi.id)
+            )
+        return "    let %s = hto_rt::clip_scalar(&%s, %s, %s);" % (
+            dst, _var(x.id), _var(lo.id), _var(hi.id)
+        )
+
     if op == "fill":
         s, x = nodes_by_id[args[0]], nodes_by_id[args[1]]
         if x.kind == "num":
@@ -149,15 +201,22 @@ def _emit_node(node, nodes_by_id):
                     dst, _var(s.id), _var(x.id)
                 )
             return "    let %s = hto_rt::fill_scalar(&%s, %s);" % (dst, _var(s.id), _var(x.id))
-        return "    let %s = hto_rt::fill_stream(&%s, &%s);" % (dst, _var(s.id), _var(x.id))
+        return _emit_pair(dst, s, x, "hto_rt::fill_stream(a, b)", reads=True)
 
     if op == "present":
         return "    let %s = hto_rt::present(&%s);" % (dst, _var(args[0]))
 
+    if op == "ever":
+        return "    let %s = hto_rt::ever(&%s);" % (dst, _var(args[0]))
+
+    if op == "top":
+        return "    let %s = hto_rt::top(&%s, %d_usize);" % (dst, _var(args[0]), attrs["n"])
+
     if op == "across":
         how = attrs["how"]
-        return '    let %s = hto_rt::across_stream(&%s, &%s, "%s");' % (
-            dst, _var(args[0]), _var(args[1]), how
+        fn = "across_stream" if how in ("mean", "sum", "count") else "across_panel"
+        return '    let %s = hto_rt::%s(&%s, &%s, "%s");' % (
+            dst, fn, _var(args[0]), _var(args[1]), how
         )
 
     raise emit.Unchecked("unsupported IR op `%s` in Rust backend" % op)
@@ -194,6 +253,13 @@ def program(source, checked):
         for name, nid in ir_prog.inputs
     )
     lines.append("pub fn run(%s) -> Output {" % params)
+    stream_inputs = [_rs_ident(name) for name, nid in ir_prog.inputs if nodes_by_id[nid].kind == "stream"]
+    panel_inputs = [_rs_ident(name) for name, nid in ir_prog.inputs if nodes_by_id[nid].kind == "panel"]
+    if panel_inputs or any(n.from_panel for n in ir_prog.nodes):
+        lines.append(
+            "    let end_ts = hto_rt::end_of_sample(&[%s], &[%s]);"
+            % (", ".join(stream_inputs), ", ".join(panel_inputs))
+        )
     for node in ir_prog.nodes:
         lines.append(_emit_node(node, nodes_by_id))
     lines.append("    Output {")

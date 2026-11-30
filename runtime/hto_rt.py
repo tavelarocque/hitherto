@@ -852,3 +852,64 @@ def latest_revision(bitemp):
     latest = ordered.drop_duplicates(subset=["event_ts"], keep="last")
     idx = pd.DatetimeIndex(latest["event_ts"])
     return pd.Series(latest["value"].to_numpy(dtype="float64"), index=idx, dtype="float64")
+
+
+def unary_math(x, op):
+    """Elementwise abs, log, exp, sqrt, or sign on a number or pandas Series."""
+    if isinstance(x, pd.Series):
+        arr = x.to_numpy(dtype="float64", copy=False)
+        with np.errstate(all="ignore"):
+            if op == "abs":
+                res = np.abs(arr)
+            elif op == "log":
+                res = np.where(arr > 0.0, np.log(arr), np.nan)
+            elif op == "exp":
+                res = np.exp(arr)
+            elif op == "sqrt":
+                res = np.where(arr >= 0.0, np.sqrt(arr), np.nan)
+            elif op == "sign":
+                res = np.sign(arr)
+            else:
+                raise ValueError("unknown math op %r" % (op,))
+        return pd.Series(res, index=x.index, dtype="float64")
+    v = float(x)
+    if v != v:
+        return np.nan
+    if op == "abs":
+        return abs(v)
+    if op == "log":
+        return math.log(v) if v > 0.0 else np.nan
+    if op == "exp":
+        return math.exp(v)
+    if op == "sqrt":
+        return math.sqrt(v) if v >= 0.0 else np.nan
+    if op == "sign":
+        return 1.0 if v > 0.0 else (-1.0 if v < 0.0 else 0.0)
+    raise ValueError("unknown math op %r" % (op,))
+
+
+def clip(x, lo, hi):
+    """Elementwise clip(x, lo, hi) supporting Num, Series, and Panel combinations."""
+    if isinstance(x, dict) or isinstance(lo, dict) or isinstance(hi, dict):
+        panels = [a for a in (x, lo, hi) if isinstance(a, dict)]
+        keys = sorted(set().union(*(p.keys() for p in panels)))
+        out = {}
+        for k in keys:
+            xk = x[k] if isinstance(x, dict) and k in x else (x.iloc[0:0] if isinstance(x, dict) else x)
+            lok = lo[k] if isinstance(lo, dict) and k in lo else (lo.iloc[0:0] if isinstance(lo, dict) else lo)
+            hik = hi[k] if isinstance(hi, dict) and k in hi else (hi.iloc[0:0] if isinstance(hi, dict) else hi)
+            out[k] = clip(xk, lok, hik)
+        return out
+    if isinstance(x, pd.Series) or isinstance(lo, pd.Series) or isinstance(hi, pd.Series):
+        a = x if isinstance(x, pd.Series) else (lo if isinstance(lo, pd.Series) else hi)
+        s_x = x if isinstance(x, pd.Series) else pd.Series(float(x), index=a.index)
+        s_lo = lo if isinstance(lo, pd.Series) else pd.Series(float(lo), index=a.index)
+        s_hi = hi if isinstance(hi, pd.Series) else pd.Series(float(hi), index=a.index)
+        s_x, s_lo = s_x.align(s_lo, join="outer")
+        s_x, s_hi = s_x.align(s_hi, join="outer")
+        s_lo, s_hi = s_lo.align(s_hi, join="outer")
+        return s_x.clip(lower=s_lo, upper=s_hi)
+    xv, lov, hiv = float(x), float(lo), float(hi)
+    if xv != xv or lov != lov or hiv != hiv:
+        return np.nan
+    return min(max(xv, lov), hiv)

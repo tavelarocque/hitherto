@@ -3044,8 +3044,8 @@ GEN_BUGS = [
     (
         'the Python generator names another version in its first line',
         'hitherto/version.py',
-        'VERSION = "0.3.0"',
-        'VERSION = "0.3.1"',
+        'VERSION = "0.6.0"',
+        'VERSION = "0.6.1"',
     ),
     (
         'the Python generator does not wrap a 64-bit sum',
@@ -3364,7 +3364,7 @@ PACKAGE_BUGS = [
     (
         'pip does not install the module the generated code imports',
         'pyproject.toml',
-        'py-modules = ["hto_rt", "hto_rt_polars"]',
+        'py-modules = ["hto_rt", "hto_rt_polars", "hto_rt_stream"]',
         'py-modules = []',
     ),
     (

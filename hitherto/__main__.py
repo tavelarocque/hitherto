@@ -4,7 +4,7 @@ and prints what `htoc` prints."""
 import os
 import sys
 
-from . import checker, emit, emit_polars, emit_rust, emit_stream, ir, lexer, linter, lsp, parser
+from . import checker, emit, emit_ocaml, emit_polars, emit_rust, emit_stream, ir, lexer, linter, lsp, parser
 from .version import VERSION
 
 USAGE = """usage: hitherto <file.hto>            compile to Python and print it
@@ -79,10 +79,16 @@ def main(arguments=None):
         return code
     if len(arguments) >= 3 and arguments[0] == "--backend":
         backend = arguments[1]
-        if backend not in ("pandas", "polars", "stream", "rust"):
+        if backend not in ("pandas", "polars", "stream", "rust", "ocaml"):
             sys.stderr.write(USAGE)
             return 2
-        emitter = {"pandas": emit.run, "polars": emit_polars.run, "stream": emit_stream.run, "rust": emit_rust.run}[backend]
+        emitter = {
+            "pandas": emit.run,
+            "polars": emit_polars.run,
+            "stream": emit_stream.run,
+            "rust": emit_rust.run,
+            "ocaml": emit_ocaml.run,
+        }[backend]
         rest = arguments[2:]
         if len(rest) == 1:
             action, path = emitter, rest[0]

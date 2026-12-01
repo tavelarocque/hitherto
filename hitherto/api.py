@@ -7,6 +7,7 @@ import sys
 
 from . import checker as _check
 from . import emit as _emit
+from . import emit_ocaml as _emit_ocaml
 from . import emit_polars as _emit_polars
 from . import emit_rust as _emit_rust
 from . import emit_stream as _emit_stream
@@ -75,11 +76,17 @@ def compile(source, name="<program>", backend="pandas", base_dir=None):  # noqa:
     """Compile a program given as text. Returns a `Program`. Raises
     CompileError for a program that is refused, and then nothing has been
     generated. `name` is what messages and the generated code call the
-    program. `backend` is `"pandas"` (default), `"polars"`, `"stream"`, or `"rust"`."""
-    if backend not in ("pandas", "polars", "stream", "rust"):
-        raise ValueError("unknown backend %r: use 'pandas', 'polars', 'stream', or 'rust'" % (backend,))
+    program. `backend` is `"pandas"` (default), `"polars"`, `"stream"`, `"rust"`, or `"ocaml"`."""
+    if backend not in ("pandas", "polars", "stream", "rust", "ocaml"):
+        raise ValueError("unknown backend %r: use 'pandas', 'polars', 'stream', 'rust', or 'ocaml'" % (backend,))
     checked = _checked(source, name, base_dir=base_dir)
-    emitter = {"pandas": _emit, "polars": _emit_polars, "stream": _emit_stream, "rust": _emit_rust}[backend]
+    emitter = {
+        "pandas": _emit,
+        "polars": _emit_polars,
+        "stream": _emit_stream,
+        "rust": _emit_rust,
+        "ocaml": _emit_ocaml,
+    }[backend]
     return Program(name, checked, emitter.program(os.path.basename(name), checked), backend=backend)
 
 
@@ -88,10 +95,16 @@ def compile_file(path, backend="pandas"):
     abs_path = os.path.abspath(str(path))
     with open(abs_path, "rb") as f:
         raw = f.read()
-    if backend not in ("pandas", "polars", "stream", "rust"):
-        raise ValueError("unknown backend %r: use 'pandas', 'polars', 'stream', or 'rust'" % (backend,))
+    if backend not in ("pandas", "polars", "stream", "rust", "ocaml"):
+        raise ValueError("unknown backend %r: use 'pandas', 'polars', 'stream', 'rust', or 'ocaml'" % (backend,))
     checked = _checked(raw, str(path), base_dir=os.path.dirname(abs_path), source_path=abs_path)
-    emitter = {"pandas": _emit, "polars": _emit_polars, "stream": _emit_stream, "rust": _emit_rust}[backend]
+    emitter = {
+        "pandas": _emit,
+        "polars": _emit_polars,
+        "stream": _emit_stream,
+        "rust": _emit_rust,
+        "ocaml": _emit_ocaml,
+    }[backend]
     return Program(str(path), checked, emitter.program(os.path.basename(str(path)), checked), backend=backend)
 
 

@@ -553,6 +553,9 @@ class _Linter:
                 self._lint_block(stmt.body, env_then, top_level=top_level, emit=emit, returns=returns)
                 self._lint_block(stmt.orelse, env_else, top_level=top_level, emit=emit, returns=returns)
                 for k in set(env_then) | set(env_else):
+                    if isinstance(k, tuple) and k[0] == "__fitted__":
+                        env[k] = env_then[k] if k in env_then else env_else[k]
+                        continue
                     a = env_then.get(k, env.get(k, CLEAN))
                     b = env_else.get(k, env.get(k, CLEAN))
                     env[k] = _max_lag(a, b) if a.kind == b.kind else (a if a.is_leaky else b)

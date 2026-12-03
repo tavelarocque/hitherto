@@ -1,4 +1,4 @@
 """The version of the compiler. lib/version.ml says the same, and
 scripts/diff_gen.py fails if the two ever differ."""
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"

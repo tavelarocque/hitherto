@@ -3044,8 +3044,8 @@ GEN_BUGS = [
     (
         'the Python generator names another version in its first line',
         'hitherto/version.py',
-        'VERSION = "0.6.0"',
-        'VERSION = "0.6.1"',
+        'VERSION = "0.7.0"',
+        'VERSION = "0.7.1"',
     ),
     (
         'the Python generator does not wrap a 64-bit sum',

@@ -8,6 +8,11 @@ folding, global CSE, DCE) and emits an idiomatic OCaml module built on
 Each Hitherto `input` stream becomes an `event list Incr.Var.t` fed
 tick-by-tick; each shared SSA node becomes a single DAG node in the
 `Incremental` graph with empty-batch cutoff pruning.
+
+A panel input is a `panel Incr.Var.t` fed one (symbol, row) at a time. Each
+panel operator is one node holding a step per symbol, and `present`, `top`
+and `across` follow `runtime/hto_rt_stream.py`: they hold their bars until
+`flush`.
 """
 
 import os
@@ -51,11 +56,162 @@ def _i64(val):
     return "%dL" % val
 
 
+_RT = "Hto_rt_incr."
+
+
+def _unary_step(node, nodes_by_id):
+    """The step maker for an operator with one stream or panel operand, as an
+    OCaml expression of type `unit -> event list -> bool -> event list`, and
+    that operand. Numbers it needs are already bound in the generated code."""
+    op = node.op
+    attrs = dict(node.attrs)
+    args = node.args
+    src = nodes_by_id[args[0]]
+
+    def plain(expr):
+        return "(fun () -> %signore_flush (%s))" % (_RT, expr)
+
+    if op == "neg":
+        return plain(_RT + "neg_step"), src
+    if op == "shift":
+        return plain("%sshift_step %s" % (_RT, _i64(attrs["by_ns"]))), src
+    if op == "bar":
+        extend = src.kind == "panel" or src.from_panel
+        end_arg = "~end_ns:(fun () -> !max_ts) " if extend else ""
+        return (
+            '(fun () -> %sbar_step %s%s "%s" "%s")'
+            % (_RT, end_arg, _i64(attrs["width_ns"]), attrs["how"], attrs["stamp"]),
+            src,
+        )
+    if op == "rolling":
+        if attrs["mode"] != "trailing":
+            raise emit.Unchecked("OCaml Incremental backend only supports causal trailing rolling windows")
+        mc = attrs["min_count"]
+        mc_s = "(Some %d)" % mc if mc is not None else "None"
+        return plain('%srolling_step %s "%s" %s' % (_RT, _i64(attrs["width_ns"]), attrs["how"], mc_s)), src
+    if op == "ewm":
+        return plain('%sewm_step %s "%s"' % (_RT, _i64(attrs["halflife_ns"]), attrs["how"])), src
+    if op == "zscore":
+        if attrs["mode"] != "expanding":
+            raise emit.Unchecked("OCaml Incremental backend only supports expanding zscore")
+        return plain(_RT + "zscore_expanding_step ()"), src
+    if op == "minmax":
+        if attrs["mode"] != "expanding":
+            raise emit.Unchecked("OCaml Incremental backend only supports expanding minmax")
+        return plain(_RT + "minmax_expanding_step ()"), src
+    if op == "unary_math":
+        return plain('%sunary_math_step "%s"' % (_RT, attrs["op"])), src
+    raise emit.Unchecked("unsupported IR op `%s` on a panel in OCaml Incremental backend" % op)
+
+
+def _pair(dst, a, b, maker, reads):
+    """Two operands at least one of which is a panel, matched symbol by symbol."""
+    if a.kind == "panel" and b.kind == "panel":
+        return "  let %s = %spanel_pair ~flush %s %s %s in" % (dst, _RT, _var(a.id), _var(b.id), maker)
+    if a.kind == "panel" and b.kind == "stream":
+        return "  let %s = %spanel_stream_pair ~flush ~reads:%s ~stream_left:false %s %s %s in" % (
+            dst, _RT, "true" if reads else "false", _var(a.id), _var(b.id), maker
+        )
+    if a.kind == "stream" and b.kind == "panel":
+        return "  let %s = %spanel_stream_pair ~flush ~reads:%s ~stream_left:true %s %s %s in" % (
+            dst, _RT, "true" if reads else "false", _var(b.id), _var(a.id), maker
+        )
+    raise emit.Unchecked("OCaml Incremental backend cannot pair `%s` with `%s`" % (a.kind, b.kind))
+
+
+def _emit_panel_node(node, nodes_by_id):
+    """Panels, universes and `across`, following runtime/hto_rt_stream.py."""
+    op = node.op
+    attrs = dict(node.attrs)
+    args = node.args
+    dst = _var(node.id)
+
+    if op in ("input_panel", "input_universe"):
+        return "  let %s = Incr.Var.watch %s_var in" % (dst, _ml_ident(attrs["name"]))
+
+    if op == "present":
+        return "  let %s = %spresent %s in" % (dst, _RT, _var(args[0]))
+    if op == "top":
+        return "  let %s = %stop ~flush %s %d in" % (dst, _RT, _var(args[0]), attrs["n"])
+    if op == "across":
+        how = attrs["how"]
+        fn = "across_stream" if how in ("mean", "sum", "count") else "across_panel"
+        return '  let %s = %s%s ~flush %s %s "%s" in' % (dst, _RT, fn, _var(args[0]), _var(args[1]), how)
+    if op == "ever":
+        raise emit.Unchecked("`ever` reads the whole sample and has no online form")
+    if node.kind == "universe" and op == "shift":
+        return "  let %s = %smove_universe %s %s in" % (dst, _RT, _var(args[0]), _i64(attrs["by_ns"]))
+
+    if op == "binop":
+        l, r = nodes_by_id[args[0]], nodes_by_id[args[1]]
+        bop = attrs["op"]
+        if r.kind == "num":
+            return "  let %s = %spanel_each ~flush %s (fun () -> %signore_flush (%sbinop_scalar_step %s '%s' false)) in" % (
+                dst, _RT, _var(l.id), _RT, _RT, _var(r.id), bop
+            )
+        if l.kind == "num":
+            return "  let %s = %spanel_each ~flush %s (fun () -> %signore_flush (%sbinop_scalar_step %s '%s' true)) in" % (
+                dst, _RT, _var(r.id), _RT, _RT, _var(l.id), bop
+            )
+        return _pair(dst, l, r, "(fun () -> %sbinop_step '%s')" % (_RT, bop), reads=False)
+
+    if op == "asof":
+        a, b = nodes_by_id[args[0]], nodes_by_id[args[1]]
+        if attrs["direction"] != "backward":
+            raise emit.Unchecked("OCaml Incremental backend only supports causal backward asof")
+        return _pair(dst, a, b, "(fun () -> %signore_flush2 (%sasof_step ()))" % (_RT, _RT), reads=True)
+
+    if op == "fill":
+        s, x = nodes_by_id[args[0]], nodes_by_id[args[1]]
+        if x.kind == "num":
+            return "  let %s = %spanel_each ~flush %s (fun () -> %signore_flush (%sfill_scalar_step %s)) in" % (
+                dst, _RT, _var(s.id), _RT, _RT, _var(x.id)
+            )
+        return _pair(dst, s, x, "(fun () -> %sfill_stream_step ())" % _RT, reads=True)
+
+    if op == "clip":
+        x, lo, hi = nodes_by_id[args[0]], nodes_by_id[args[1]], nodes_by_id[args[2]]
+        if lo.kind != "num" or hi.kind != "num":
+            raise emit.Unchecked("OCaml Incremental backend only supports `clip` with number bounds")
+        return "  let %s = %spanel_each ~flush %s (fun () -> %signore_flush (%sclip_scalar_step %s %s)) in" % (
+            dst, _RT, _var(x.id), _RT, _RT, _var(lo.id), _var(hi.id)
+        )
+
+    if op == "cmp_op":
+        l, r = nodes_by_id[args[0]], nodes_by_id[args[1]]
+        cop = attrs["op"]
+        if r.kind == "num":
+            panel, c, left = l, r, "false"
+        elif l.kind == "num":
+            panel, c, left = r, l, "true"
+        else:
+            raise emit.Unchecked("OCaml Incremental backend only compares a panel with a number")
+        return '  let %s = %spanel_each ~flush %s (fun () -> %signore_flush (%scmp_stream_scalar_step %s "%s" %s)) in' % (
+            dst, _RT, _var(panel.id), _RT, _RT, _var(c.id), cop, left
+        )
+
+    if op == "where":
+        c, a, b = nodes_by_id[args[0]], nodes_by_id[args[1]], nodes_by_id[args[2]]
+        if a.kind != "num" or b.kind != "num":
+            raise emit.Unchecked("OCaml Incremental backend only supports `where` with number branches")
+        return "  let %s = %spanel_each ~flush %s (fun () -> %signore_flush (%swhere_scalar_step %s %s)) in" % (
+            dst, _RT, _var(c.id), _RT, _RT, _var(a.id), _var(b.id)
+        )
+
+    maker, src = _unary_step(node, nodes_by_id)
+    if src.kind != "panel":
+        raise emit.Unchecked("unsupported operand `%s` for `%s` on a panel" % (src.kind, op))
+    return "  let %s = %spanel_each ~flush %s %s in" % (dst, _RT, _var(src.id), maker)
+
+
 def _emit_node(node, nodes_by_id):
     op = node.op
     attrs = dict(node.attrs)
     args = node.args
     dst = _var(node.id)
+
+    if node.kind in ("panel", "universe") or op == "across":
+        return _emit_panel_node(node, nodes_by_id)
 
     if op == "input_stream":
         pname = _ml_ident(attrs["name"])
@@ -67,7 +223,7 @@ def _emit_node(node, nodes_by_id):
 
     if op.startswith("input_"):
         raise emit.Unchecked(
-            "OCaml Incremental backend currently targets Stream/Num inputs; got `%s`" % op
+            "OCaml Incremental backend targets Stream, Panel, Universe and Num inputs; got `%s`" % op
         )
 
     if op == "const_num":
@@ -106,6 +262,10 @@ def _emit_node(node, nodes_by_id):
     if op == "bar":
         a = nodes_by_id[args[0]]
         w, how, stamp = attrs["width_ns"], attrs["how"], attrs["stamp"]
+        if a.from_panel:
+            return '  let %s = Hto_rt_incr.bar_until ~flush ~end_ns:(fun () -> !max_ts) %s %s "%s" "%s" in' % (
+                dst, _var(a.id), _i64(w), how, stamp
+            )
         return '  let %s = Hto_rt_incr.bar ~flush %s %s "%s" "%s" in' % (
             dst, _var(a.id), _i64(w), how, stamp
         )
@@ -185,17 +345,27 @@ def _emit_node(node, nodes_by_id):
     raise emit.Unchecked("unsupported IR op `%s` in OCaml Incremental backend" % op)
 
 
+_VAR_TYPE = {
+    "stream": "Hto_rt_incr.event list",
+    "panel": "Hto_rt_incr.panel",
+    "universe": "Hto_rt_incr.universe",
+}
+
+
 def program(source, checked):
     ir_prog = ir.optimize(ir.lower(source, checked), keep_labels=False)
     nodes_by_id = ir_prog.node_map()
 
-    stream_inputs = [
-        _ml_ident(name) for name, nid in ir_prog.inputs if nodes_by_id[nid].kind == "stream"
+    # (name, kind) for every input that is fed one row at a time
+    fed = [
+        (_ml_ident(name), nodes_by_id[nid].kind)
+        for name, nid in ir_prog.inputs
+        if nodes_by_id[nid].kind in _VAR_TYPE
     ]
     num_inputs = [
         _ml_ident(name) for name, nid in ir_prog.inputs if nodes_by_id[nid].kind == "num"
     ]
-    features = [(_ml_ident(name), nid) for name, nid in ir_prog.features]
+    features = [(_ml_ident(name), nid, nodes_by_id[nid].kind) for name, nid in ir_prog.features]
 
     lines = [
         "(* Generated by hitherto %s (ocaml Incremental backend) from %s. Do not edit. *)"
@@ -213,11 +383,12 @@ def program(source, checked):
         "",
         "type t =",
         "  { flush_var : bool Incr.Var.t",
+        "  ; max_ts : Int64.t ref",
     ]
-    for s in stream_inputs:
-        lines.append("  ; %s_var : Hto_rt_incr.event list Incr.Var.t" % s)
-    for fname, _ in features:
-        lines.append("  ; %s_obs : Hto_rt_incr.event list Incr.Observer.t" % fname)
+    for name, kind in fed:
+        lines.append("  ; %s_var : %s Incr.Var.t" % (name, _VAR_TYPE[kind]))
+    for fname, _, kind in features:
+        lines.append("  ; %s_obs : %s Incr.Observer.t" % (fname, _VAR_TYPE[kind]))
     lines.append("  }")
     lines.append("")
 
@@ -228,40 +399,56 @@ def program(source, checked):
         lines.append("let create () =")
     lines.append("  let flush_var = Incr.Var.create false in")
     lines.append("  let flush = Incr.Var.watch flush_var in")
-    for s in stream_inputs:
-        lines.append("  let %s_var = Incr.Var.create [] in" % s)
+    lines.append("  let max_ts = ref Int64.min_value in")
+    for name, _ in fed:
+        lines.append("  let %s_var = Incr.Var.create [] in" % name)
     for node in ir_prog.nodes:
         lines.append(_emit_node(node, nodes_by_id))
-    for fname, nid in features:
+    for fname, nid, _ in features:
         lines.append("  let %s_obs = Incr.observe %s in" % (fname, _var(nid)))
     lines.append("  Incr.stabilize ();")
     lines.append("  { flush_var")
-    for s in stream_inputs:
-        lines.append("  ; %s_var" % s)
-    for fname, _ in features:
+    lines.append("  ; max_ts")
+    for name, _ in fed:
+        lines.append("  ; %s_var" % name)
+    for fname, _, _ in features:
         lines.append("  ; %s_obs" % fname)
     lines.append("  }")
     lines.append(";;")
     lines.append("")
 
-    for s in stream_inputs:
-        lines.append("let push_%s t ~ts value =" % s)
-        lines.append("  Incr.Var.set t.%s_var [ { Hto_rt_incr.ts; value } ];" % s)
-        for other in stream_inputs:
-            if other != s:
+    def clear_others(me):
+        for other, _ in fed:
+            if other != me:
                 lines.append(
                     "  if not (List.is_empty (Incr.Var.value t.%s_var)) then Incr.Var.set t.%s_var [];"
                     % (other, other)
                 )
+
+    # The end of the sample is the latest row pushed into a stream or panel,
+    # as in the Python streaming engine; universe rows do not move it.
+    for name, kind in fed:
+        if kind == "stream":
+            lines.append("let push_%s t ~ts value =" % name)
+            lines.append("  if Int64.(ts > !(t.max_ts)) then t.max_ts := ts;")
+            lines.append("  Incr.Var.set t.%s_var [ { Hto_rt_incr.ts; value } ];" % name)
+        elif kind == "panel":
+            lines.append("let push_%s t ~sym ~ts value =" % name)
+            lines.append("  if Int64.(ts > !(t.max_ts)) then t.max_ts := ts;")
+            lines.append("  Incr.Var.set t.%s_var [ sym, { Hto_rt_incr.ts; value } ];" % name)
+        else:
+            lines.append("let push_%s t ~sym ~ts =" % name)
+            lines.append("  Incr.Var.set t.%s_var [ sym, ts ];" % name)
+        clear_others(name)
         lines.append("  Incr.stabilize ()")
         lines.append(";;")
         lines.append("")
 
     lines.append("let flush t =")
-    for s in stream_inputs:
+    for name, _ in fed:
         lines.append(
             "  if not (List.is_empty (Incr.Var.value t.%s_var)) then Incr.Var.set t.%s_var [];"
-            % (s, s)
+            % (name, name)
         )
     lines.append("  Incr.Var.set t.flush_var true;")
     lines.append("  Incr.stabilize ();")
@@ -269,16 +456,15 @@ def program(source, checked):
     lines.append(";;")
     lines.append("")
 
-    for fname, _ in features:
+    for fname, _, kind in features:
         lines.append(
-            "let %s t : Hto_rt_incr.event list = Incr.Observer.value_exn t.%s_obs"
-            % (fname, fname)
+            "let %s t : %s = Incr.Observer.value_exn t.%s_obs" % (fname, _VAR_TYPE[kind], fname)
         )
         lines.append(";;")
     lines.append("")
     lines.append("let dispose t =")
     if features:
-        for fname, _ in features:
+        for fname, _, _ in features:
             lines.append("  Incr.Observer.disallow_future_use t.%s_obs;" % fname)
         lines.append("  ()")
     else:

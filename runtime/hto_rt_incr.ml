@@ -8,6 +8,12 @@
  *     subgraphs are pruned automatically during `Incr.stabilize ()`.
  *   - Only causal (`lag <= 0`) features are admitted by the Hitherto type
  *     checker, so every stabilization step is guaranteed look-ahead free.
+ *
+ * Every operator is written once as a step function (`*_step`): state in
+ * closures, a batch of rows in, a batch of rows out. A stream operator is
+ * that step inside one `Incr.t` node. A panel operator keeps one step per
+ * symbol, created when the symbol's first row arrives, inside one `Incr.t`
+ * node per panel (see "Panels and universes" at the end of this file).
  *)
 
 open Core
@@ -37,10 +43,13 @@ let ceil_div_mul (ts : Int64.t) (step : Int64.t) : Int64.t =
   if r = 0L then ts else ts + (step - r)
 ;;
 
+let neg_step : event list -> event list =
+  fun evs ->
+       List.map evs ~f:(fun e -> { e with value = Float.neg e.value })
+;;
+
 let neg (s : event list Incr.t) : event list Incr.t =
-  with_cutoff
-    (Incr.map s ~f:(fun evs ->
-       List.map evs ~f:(fun e -> { e with value = Float.neg e.value })))
+  with_cutoff (Incr.map s ~f:(neg_step))
 ;;
 
 let apply_binop (a : float) (b : float) (op : char) : float =
@@ -52,31 +61,27 @@ let apply_binop (a : float) (b : float) (op : char) : float =
   | _ -> Float.nan
 ;;
 
-let binop_scalar (s : event list Incr.t) (c : float) (op : char) (scalar_left : bool)
-  : event list Incr.t
-  =
-  with_cutoff
-    (Incr.map s ~f:(fun evs ->
+let binop_scalar_step (c : float) (op : char) (scalar_left : bool) : event list -> event list =
+  fun evs ->
        List.map evs ~f:(fun e ->
          let v =
            if scalar_left then apply_binop c e.value op else apply_binop e.value c op
          in
-         { e with value = v })))
+         { e with value = v })
 ;;
 
-let binop
-      ~(flush : bool Incr.t)
-      (a : event list Incr.t)
-      (b : event list Incr.t)
-      (op : char)
+let binop_scalar (s : event list Incr.t) (c : float) (op : char) (scalar_left : bool)
   : event list Incr.t
   =
+  with_cutoff (Incr.map s ~f:(binop_scalar_step c op scalar_left))
+;;
+
+let binop_step (op : char) : event list -> event list -> bool -> event list =
   let qa : event Queue.t = Queue.create () in
   let qb : event Queue.t = Queue.create () in
   let max_a = ref Int64.min_value in
   let max_b = ref Int64.min_value in
-  with_cutoff
-    (Incr.map3 a b flush ~f:(fun ea eb fl ->
+  fun ea eb fl ->
        List.iter ea ~f:(fun e ->
          if Int64.(e.ts > !max_a) then max_a := e.ts;
          Queue.enqueue qa e);
@@ -109,33 +114,43 @@ let binop
            out := { ts = y.ts; value = Float.nan } :: !out
          | _ -> stop := true
        done;
-       List.rev !out))
+       List.rev !out
+;;
+
+let binop
+      ~(flush : bool Incr.t)
+      (a : event list Incr.t)
+      (b : event list Incr.t)
+      (op : char)
+  : event list Incr.t
+  =
+  with_cutoff (Incr.map3 a b flush ~f:(binop_step op))
+;;
+
+let shift_step (by_ns : Int64.t) : event list -> event list =
+  fun evs ->
+       List.map evs ~f:(fun e -> { e with ts = Int64.(e.ts + by_ns) })
 ;;
 
 let shift (s : event list Incr.t) (by_ns : Int64.t) : event list Incr.t =
-  with_cutoff
-    (Incr.map s ~f:(fun evs ->
-       List.map evs ~f:(fun e -> { e with ts = Int64.(e.ts + by_ns) })))
+  with_cutoff (Incr.map s ~f:(shift_step by_ns))
+;;
+
+let fill_scalar_step (c : float) : event list -> event list =
+  fun evs ->
+       List.map evs ~f:(fun e ->
+         if is_nan e.value then { e with value = c } else e)
 ;;
 
 let fill_scalar (s : event list Incr.t) (c : float) : event list Incr.t =
-  with_cutoff
-    (Incr.map s ~f:(fun evs ->
-       List.map evs ~f:(fun e ->
-         if is_nan e.value then { e with value = c } else e)))
+  with_cutoff (Incr.map s ~f:(fill_scalar_step c))
 ;;
 
-let fill_stream
-      ~(flush : bool Incr.t)
-      (s : event list Incr.t)
-      (b : event list Incr.t)
-  : event list Incr.t
-  =
+let fill_stream_step () : event list -> event list -> bool -> event list =
   let qs : event Queue.t = Queue.create () in
   let qb : event Queue.t = Queue.create () in
   let max_b = ref Int64.min_value in
-  with_cutoff
-    (Incr.map3 s b flush ~f:(fun es eb fl ->
+  fun es eb fl ->
        List.iter es ~f:(Queue.enqueue qs);
        List.iter eb ~f:(fun e ->
          if Int64.(e.ts > !max_b) then max_b := e.ts;
@@ -170,15 +185,23 @@ let fill_stream
                out := { x with value = Float.nan } :: !out
              | None -> stop := true)
        done;
-       List.rev !out))
+       List.rev !out
 ;;
 
-let asof (clock : event list Incr.t) (b : event list Incr.t) : event list Incr.t =
+let fill_stream
+      ~(flush : bool Incr.t)
+      (s : event list Incr.t)
+      (b : event list Incr.t)
+  : event list Incr.t
+  =
+  with_cutoff (Incr.map3 s b flush ~f:(fill_stream_step ()))
+;;
+
+let asof_step () : event list -> event list -> event list =
   let qb : event Queue.t = Queue.create () in
   let has_last = ref false in
   let last_val = ref Float.nan in
-  with_cutoff
-    (Incr.map2 clock b ~f:(fun ec eb ->
+  fun ec eb ->
        List.iter eb ~f:(Queue.enqueue qb);
        List.map ec ~f:(fun c ->
          while
@@ -190,20 +213,18 @@ let asof (clock : event list Incr.t) (b : event list Incr.t) : event list Incr.t
            last_val := y.value;
            has_last := true
          done;
-         { ts = c.ts; value = (if !has_last then !last_val else Float.nan) })))
+         { ts = c.ts; value = (if !has_last then !last_val else Float.nan) })
 ;;
 
-let bar
-      ~(flush : bool Incr.t)
-      (s : event list Incr.t)
-      (width_ns : Int64.t)
-      (how : string)
-      (stamp : string)
-  : event list Incr.t
-  =
+let asof (clock : event list Incr.t) (b : event list Incr.t) : event list Incr.t =
+  with_cutoff (Incr.map2 clock b ~f:(asof_step ()))
+;;
+
+let bar_step ?end_ns (width_ns : Int64.t) (how : string) (stamp : string) : event list -> bool -> event list =
   let offset = if String.equal stamp "at_start" then Int64.neg width_ns else 0L in
   let empty_val = if String.equal how "count" then 0.0 else Float.nan in
   let cur_end = ref None in
+  let last_end = ref None in
   let n = ref 0 in
   let ksum = ref 0.0 in
   let kc = ref 0.0 in
@@ -276,8 +297,7 @@ let bar
         if Float.(v > !hi) then hi := v;
         last := v)
   in
-  with_cutoff
-    (Incr.map2 s flush ~f:(fun evs fl ->
+  fun evs fl ->
        let out = ref [] in
        List.iter evs ~f:(fun e ->
          let b_end = ceil_div_mul e.ts width_ns in
@@ -303,16 +323,40 @@ let bar
           cur_end := None;
           reset_bar ()
         | _ -> ());
-       List.rev !out))
+       (match !out with
+        | x :: _ -> last_end := Some Int64.(x.ts - offset)
+        | [] -> ());
+       (* A panel's bars run on to the bar that holds the end of the sample,
+          as in the batch runtime: having a bar must not say the symbol has a
+          later row. `end_ns` reads the latest timestamp pushed so far. *)
+       (match fl, end_ns, !last_end with
+        | true, Some get_end, Some le ->
+          let e = get_end () in
+          if Int64.(e > min_value)
+          then (
+            let final_end = ceil_div_mul e width_ns in
+            let b = ref Int64.(le + width_ns) in
+            while Int64.(!b <= final_end) do
+              out := { ts = Int64.(!b + offset); value = empty_val } :: !out;
+              last_end := Some !b;
+              b := Int64.(!b + width_ns)
+            done)
+        | _ -> ());
+       List.rev !out
 ;;
 
-let rolling
+let bar
+      ~(flush : bool Incr.t)
       (s : event list Incr.t)
       (width_ns : Int64.t)
       (how : string)
-      (min_count : int option)
+      (stamp : string)
   : event list Incr.t
   =
+  with_cutoff (Incr.map2 s flush ~f:(bar_step width_ns how stamp))
+;;
+
+let rolling_step (width_ns : Int64.t) (how : string) (min_count : int option) : event list -> event list =
   let win : event Queue.t = Queue.create () in
   let n_valid = ref 0 in
   let running_sum = ref 0.0 in
@@ -322,8 +366,7 @@ let rolling
     | Some mc -> cnt < mc
     | None -> false
   in
-  with_cutoff
-    (Incr.map s ~f:(fun evs ->
+  fun evs ->
        List.map evs ~f:(fun e ->
          Queue.enqueue win e;
          if not (is_nan e.value)
@@ -424,12 +467,20 @@ let rolling
                !found
              | _ -> Float.nan)
          in
-         { ts = e.ts; value = res })))
+         { ts = e.ts; value = res })
 ;;
 
-let ewm (s : event list Incr.t) (halflife_ns : Int64.t) (how : string)
+let rolling
+      (s : event list Incr.t)
+      (width_ns : Int64.t)
+      (how : string)
+      (min_count : int option)
   : event list Incr.t
   =
+  with_cutoff (Incr.map s ~f:(rolling_step width_ns how min_count))
+;;
+
+let ewm_step (halflife_ns : Int64.t) (how : string) : event list -> event list =
   let ln2_over_h = Float.log 2.0 /. Float.of_int64 halflife_ns in
   let count = ref 0 in
   let w = ref 0.0 in
@@ -439,8 +490,7 @@ let ewm (s : event list Incr.t) (halflife_ns : Int64.t) (how : string)
   let lo = ref 0.0 in
   let hi = ref 0.0 in
   let last_t = ref 0L in
-  with_cutoff
-    (Incr.map s ~f:(fun evs ->
+  fun evs ->
        List.map evs ~f:(fun e ->
          let t = e.ts in
          let v = e.value in
@@ -489,17 +539,22 @@ let ewm (s : event list Incr.t) (halflife_ns : Int64.t) (how : string)
                else Float.nan)
            else Float.nan
          in
-         { ts = t; value = out_v })))
+         { ts = t; value = out_v })
 ;;
 
-let zscore_expanding (s : event list Incr.t) : event list Incr.t =
+let ewm (s : event list Incr.t) (halflife_ns : Int64.t) (how : string)
+  : event list Incr.t
+  =
+  with_cutoff (Incr.map s ~f:(ewm_step halflife_ns how))
+;;
+
+let zscore_expanding_step () : event list -> event list =
   let n = ref 0 in
   let mean = ref 0.0 in
   let m2 = ref 0.0 in
   let lo = ref Float.infinity in
   let hi = ref Float.neg_infinity in
-  with_cutoff
-    (Incr.map s ~f:(fun evs ->
+  fun evs ->
        List.map evs ~f:(fun e ->
          let v = e.value in
          if is_nan v
@@ -518,14 +573,17 @@ let zscore_expanding (s : event list Incr.t) : event list Incr.t =
                if Float.(sd > 0.0) then (v -. !mean) /. sd else Float.nan)
              else Float.nan
            in
-           { ts = e.ts; value = res }))))
+           { ts = e.ts; value = res }))
 ;;
 
-let minmax_expanding (s : event list Incr.t) : event list Incr.t =
+let zscore_expanding (s : event list Incr.t) : event list Incr.t =
+  with_cutoff (Incr.map s ~f:(zscore_expanding_step ()))
+;;
+
+let minmax_expanding_step () : event list -> event list =
   let lo = ref Float.infinity in
   let hi = ref Float.neg_infinity in
-  with_cutoff
-    (Incr.map s ~f:(fun evs ->
+  fun evs ->
        List.map evs ~f:(fun e ->
          let v = e.value in
          if is_nan v
@@ -536,7 +594,11 @@ let minmax_expanding (s : event list Incr.t) : event list Incr.t =
            let res =
              if Float.( <> ) !lo !hi then (v -. !lo) /. (!hi -. !lo) else Float.nan
            in
-           { ts = e.ts; value = res }))))
+           { ts = e.ts; value = res }))
+;;
+
+let minmax_expanding (s : event list Incr.t) : event list Incr.t =
+  with_cutoff (Incr.map s ~f:(minmax_expanding_step ()))
 ;;
 
 let unary_math_scalar (v : float) (op : string) : float =
@@ -553,15 +615,17 @@ let unary_math_scalar (v : float) (op : string) : float =
     | _ -> Float.nan)
 ;;
 
-let unary_math (s : event list Incr.t) (op : string) : event list Incr.t =
-  with_cutoff
-    (Incr.map s ~f:(fun evs ->
-       List.map evs ~f:(fun e -> { e with value = unary_math_scalar e.value op })))
+let unary_math_step (op : string) : event list -> event list =
+  fun evs ->
+       List.map evs ~f:(fun e -> { e with value = unary_math_scalar e.value op })
 ;;
 
-let clip_scalar (s : event list Incr.t) (lo : float) (hi : float) : event list Incr.t =
-  with_cutoff
-    (Incr.map s ~f:(fun evs ->
+let unary_math (s : event list Incr.t) (op : string) : event list Incr.t =
+  with_cutoff (Incr.map s ~f:(unary_math_step op))
+;;
+
+let clip_scalar_step (lo : float) (hi : float) : event list -> event list =
+  fun evs ->
        List.map evs ~f:(fun e ->
          let v = e.value in
          let r =
@@ -569,7 +633,11 @@ let clip_scalar (s : event list Incr.t) (lo : float) (hi : float) : event list I
            then Float.nan
            else Float.min hi (Float.max lo v)
          in
-         { e with value = r })))
+         { e with value = r })
+;;
+
+let clip_scalar (s : event list Incr.t) (lo : float) (hi : float) : event list Incr.t =
+  with_cutoff (Incr.map s ~f:(clip_scalar_step lo hi))
 ;;
 
 let cmp_scalar (a : float) (b : float) (op : string) : float =
@@ -589,6 +657,15 @@ let cmp_scalar (a : float) (b : float) (op : string) : float =
     if ok then 1.0 else 0.0)
 ;;
 
+let cmp_stream_scalar_step (c : float) (op : string) (scalar_left : bool) : event list -> event list =
+  fun evs ->
+       List.map evs ~f:(fun e ->
+         let r =
+           if scalar_left then cmp_scalar c e.value op else cmp_scalar e.value c op
+         in
+         { e with value = r })
+;;
+
 let cmp_stream_scalar
       (s : event list Incr.t)
       (c : float)
@@ -596,18 +673,11 @@ let cmp_stream_scalar
       (scalar_left : bool)
   : event list Incr.t
   =
-  with_cutoff
-    (Incr.map s ~f:(fun evs ->
-       List.map evs ~f:(fun e ->
-         let r =
-           if scalar_left then cmp_scalar c e.value op else cmp_scalar e.value c op
-         in
-         { e with value = r })))
+  with_cutoff (Incr.map s ~f:(cmp_stream_scalar_step c op scalar_left))
 ;;
 
-let where_scalar (cond : event list Incr.t) (a : float) (b : float) : event list Incr.t =
-  with_cutoff
-    (Incr.map cond ~f:(fun evs ->
+let where_scalar_step (a : float) (b : float) : event list -> event list =
+  fun evs ->
        List.map evs ~f:(fun e ->
          let r =
            if is_nan e.value
@@ -616,5 +686,407 @@ let where_scalar (cond : event list Incr.t) (a : float) (b : float) : event list
            then a
            else b
          in
-         { e with value = r })))
+         { e with value = r })
+;;
+
+let where_scalar (cond : event list Incr.t) (a : float) (b : float) : event list Incr.t =
+  with_cutoff (Incr.map cond ~f:(where_scalar_step a b))
+;;
+
+let bar_until
+      ~(flush : bool Incr.t)
+      ~(end_ns : unit -> Int64.t)
+      (s : event list Incr.t)
+      (width_ns : Int64.t)
+      (how : string)
+      (stamp : string)
+  : event list Incr.t
+  =
+  with_cutoff (Incr.map2 s flush ~f:(bar_step ~end_ns width_ns how stamp))
+;;
+
+(* ---------------------------------------------------------------------- *)
+(* Panels and universes                                                    *)
+(*                                                                         *)
+(* A panel batch is the rows one stabilization produced, each tagged with  *)
+(* its symbol, in order. A universe batch is (symbol, bar) memberships.    *)
+(* These follow `runtime/hto_rt_stream.py` operator for operator: per-     *)
+(* symbol steps run online, and `top` and `across` hold their bars until   *)
+(* `flush`, as the Python streaming engine does when it is replayed.       *)
+(* ---------------------------------------------------------------------- *)
+
+type panel = (string * event) list
+type universe = (string * Int64.t) list
+
+let empty_panel_cutoff : panel Incr.Cutoff.t =
+  Incr.Cutoff.create (fun ~old_value ~new_value ->
+    List.is_empty old_value && List.is_empty new_value)
+;;
+
+let with_panel_cutoff (node : panel Incr.t) : panel Incr.t =
+  Incr.set_cutoff node empty_panel_cutoff;
+  node
+;;
+
+let empty_universe_cutoff : universe Incr.Cutoff.t =
+  Incr.Cutoff.create (fun ~old_value ~new_value ->
+    List.is_empty old_value && List.is_empty new_value)
+;;
+
+let with_universe_cutoff (node : universe Incr.t) : universe Incr.t =
+  Incr.set_cutoff node empty_universe_cutoff;
+  node
+;;
+
+let ignore_flush (f : event list -> event list) : event list -> bool -> event list =
+  fun evs _ -> f evs
+;;
+
+let ignore_flush2 (f : event list -> event list -> event list)
+  : event list -> event list -> bool -> event list
+  =
+  fun a b _ -> f a b
+;;
+
+let sorted_keys (tbl : (string, _) Hashtbl.t) : string list =
+  List.sort (Hashtbl.keys tbl) ~compare:String.compare
+;;
+
+(* The rows of a panel batch grouped by symbol, each symbol's rows in order. *)
+let group (batch : panel) : (string, event list) Hashtbl.t =
+  let tbl : (string, event list) Hashtbl.t = Hashtbl.create (module String) in
+  List.iter batch ~f:(fun (sym, e) -> Hashtbl.add_multi tbl ~key:sym ~data:e);
+  Hashtbl.map_inplace tbl ~f:List.rev;
+  tbl
+;;
+
+let rows_of (tbl : (string, event list) Hashtbl.t) (sym : string) : event list =
+  Option.value (Hashtbl.find tbl sym) ~default:[]
+;;
+
+(* A step for each symbol, made on the symbol's first row. *)
+let panel_each
+      ~(flush : bool Incr.t)
+      (p : panel Incr.t)
+      (make : unit -> event list -> bool -> event list)
+  : panel Incr.t
+  =
+  let steps : (string, event list -> bool -> event list) Hashtbl.t =
+    Hashtbl.create (module String)
+  in
+  with_panel_cutoff
+    (Incr.map2 p flush ~f:(fun batch fl ->
+       let out = ref [] in
+       List.iter batch ~f:(fun (sym, e) ->
+         let step = Hashtbl.find_or_add steps sym ~default:make in
+         List.iter (step [ e ] false) ~f:(fun o -> out := (sym, o) :: !out));
+       if fl
+       then
+         List.iter (sorted_keys steps) ~f:(fun sym ->
+           let step = Hashtbl.find_exn steps sym in
+           List.iter (step [] true) ~f:(fun o -> out := (sym, o) :: !out));
+       List.rev !out))
+;;
+
+(* Two panels matched by symbol. A symbol only one side has meets no rows
+   on the other. *)
+let panel_pair
+      ~(flush : bool Incr.t)
+      (a : panel Incr.t)
+      (b : panel Incr.t)
+      (make : unit -> event list -> event list -> bool -> event list)
+  : panel Incr.t
+  =
+  let steps : (string, event list -> event list -> bool -> event list) Hashtbl.t =
+    Hashtbl.create (module String)
+  in
+  with_panel_cutoff
+    (Incr.map3 a b flush ~f:(fun ba bb fl ->
+       let ga = group ba in
+       let gb = group bb in
+       let out = ref [] in
+       let run sym xs ys is_flush =
+         let step = Hashtbl.find_or_add steps sym ~default:make in
+         List.iter (step xs ys is_flush) ~f:(fun o -> out := (sym, o) :: !out)
+       in
+       let touched =
+         List.dedup_and_sort ~compare:String.compare (Hashtbl.keys ga @ Hashtbl.keys gb)
+       in
+       List.iter touched ~f:(fun sym -> run sym (rows_of ga sym) (rows_of gb sym) false);
+       if fl then List.iter (sorted_keys steps) ~f:(fun sym -> run sym [] [] true);
+       List.rev !out))
+;;
+
+(* A panel beside a stream. The stream is used once for each symbol. With
+   `reads = false` (arithmetic) a symbol sees the stream from its own first
+   row on, so a symbol that turns up later is not handed earlier rows that
+   exist only because it turns up. With `reads = true` (`asof`, `fill`) the
+   stream is only looked up and the symbol sees all of it. The stream's
+   history is kept so a symbol that arrives late can be given what it is
+   entitled to. `stream_left` says the stream was the left operand. *)
+let panel_stream_pair
+      ~(flush : bool Incr.t)
+      ~(reads : bool)
+      ~(stream_left : bool)
+      (p : panel Incr.t)
+      (s : event list Incr.t)
+      (make : unit -> event list -> event list -> bool -> event list)
+  : panel Incr.t
+  =
+  let steps : (string, event list -> event list -> bool -> event list) Hashtbl.t =
+    Hashtbl.create (module String)
+  in
+  let first_ts : (string, Int64.t) Hashtbl.t = Hashtbl.create (module String) in
+  let history : event Queue.t = Queue.create () in
+  let wanted sym (e : event) =
+    let first = Hashtbl.find_exn first_ts sym in
+    reads || Int64.(e.ts >= first)
+  in
+  with_panel_cutoff
+    (Incr.map3 p s flush ~f:(fun bp bs fl ->
+       let panel_side = group bp in
+       let stream_side : (string, event list) Hashtbl.t = Hashtbl.create (module String) in
+       if not (List.is_empty bs)
+       then (
+         List.iter (Hashtbl.keys steps) ~f:(fun sym ->
+           Hashtbl.set stream_side ~key:sym ~data:(List.filter bs ~f:(wanted sym)));
+         List.iter bs ~f:(Queue.enqueue history));
+       Hashtbl.iteri panel_side ~f:(fun ~key:sym ~data:evs ->
+         if not (Hashtbl.mem steps sym)
+         then (
+           Hashtbl.set first_ts ~key:sym ~data:(List.hd_exn evs).ts;
+           Hashtbl.set steps ~key:sym ~data:(make ());
+           Hashtbl.set
+             stream_side
+             ~key:sym
+             ~data:(List.filter (Queue.to_list history) ~f:(wanted sym))));
+       let out = ref [] in
+       let run sym ps ss is_flush =
+         let step = Hashtbl.find_exn steps sym in
+         let res = if stream_left then step ss ps is_flush else step ps ss is_flush in
+         List.iter res ~f:(fun o -> out := (sym, o) :: !out)
+       in
+       let touched =
+         List.dedup_and_sort
+           ~compare:String.compare
+           (Hashtbl.keys panel_side @ Hashtbl.keys stream_side)
+       in
+       List.iter touched ~f:(fun sym ->
+         let ps = rows_of panel_side sym in
+         let ss = rows_of stream_side sym in
+         if not (List.is_empty ps && List.is_empty ss) then run sym ps ss false);
+       if fl then List.iter (sorted_keys steps) ~f:(fun sym -> run sym [] [] true);
+       List.rev !out))
+;;
+
+(* The universe of symbols with a value at each bar. *)
+let present (p : panel Incr.t) : universe Incr.t =
+  with_universe_cutoff
+    (Incr.map p ~f:(fun batch ->
+       List.filter_map batch ~f:(fun (sym, e) ->
+         if is_nan e.value then None else Some (sym, e.ts))))
+;;
+
+(* Every membership moved later by `by_ns`, or earlier if it is negative. *)
+let move_universe (u : universe Incr.t) (by_ns : Int64.t) : universe Incr.t =
+  with_universe_cutoff
+    (Incr.map u ~f:(fun batch ->
+       List.map batch ~f:(fun (sym, ts) -> sym, Int64.(ts + by_ns))))
+;;
+
+(* The n symbols with the largest values at each bar; equal values go to the
+   symbol whose name sorts first, and a missing value is never chosen. *)
+let top ~(flush : bool Incr.t) (p : panel Incr.t) (n : int) : universe Incr.t =
+  let by_ts : (Int64.t, (string, float) Hashtbl.t) Hashtbl.t =
+    Hashtbl.create (module Int64)
+  in
+  with_universe_cutoff
+    (Incr.map2 p flush ~f:(fun batch fl ->
+       List.iter batch ~f:(fun (sym, e) ->
+         if not (is_nan e.value)
+         then (
+           let row =
+             Hashtbl.find_or_add by_ts e.ts ~default:(fun () ->
+               Hashtbl.create (module String))
+           in
+           Hashtbl.set row ~key:sym ~data:e.value));
+       if (not fl) || n <= 0
+       then []
+       else (
+         let times = List.sort (Hashtbl.keys by_ts) ~compare:Int64.compare in
+         let chosen =
+           List.concat_map times ~f:(fun t ->
+             let ranked =
+               List.sort
+                 (Hashtbl.to_alist (Hashtbl.find_exn by_ts t))
+                 ~compare:(fun (s1, v1) (s2, v2) ->
+                   let c = Float.compare v2 v1 in
+                   if c <> 0 then c else String.compare s1 s2)
+             in
+             List.map (List.take ranked n) ~f:(fun (sym, _) -> sym, t))
+         in
+         Hashtbl.clear by_ts;
+         chosen)))
+;;
+
+(* Neumaier's compensated sum, for the group statistics of `across`. *)
+let accurate_sum (vals : float list) : float =
+  let s = ref 0.0 in
+  let c = ref 0.0 in
+  List.iter vals ~f:(fun v ->
+    let t = !s +. v in
+    if Float.(abs !s >= abs v)
+    then c := !c +. (!s -. t +. v)
+    else c := !c +. (v -. t +. !s);
+    s := t);
+  let r = !s +. !c in
+  if Float.is_nan r && not (Float.is_nan !s) then !s else r
+;;
+
+(* The bars `across` compares, released at `flush`: each bar's row, sorted
+   by symbol, and the symbols that are members there. *)
+let across_bars ~(flush : bool Incr.t) (p : panel Incr.t) (u : universe Incr.t)
+  : (Int64.t * (string * float) list * String.Hash_set.t) list Incr.t
+  =
+  let pbuf : (Int64.t, (string, float) Hashtbl.t) Hashtbl.t =
+    Hashtbl.create (module Int64)
+  in
+  let ubuf : (Int64.t, String.Hash_set.t) Hashtbl.t = Hashtbl.create (module Int64) in
+  Incr.map3 p u flush ~f:(fun bp bu fl ->
+    List.iter bp ~f:(fun (sym, e) ->
+      let row =
+        Hashtbl.find_or_add pbuf e.ts ~default:(fun () -> Hashtbl.create (module String))
+      in
+      Hashtbl.set row ~key:sym ~data:e.value);
+    List.iter bu ~f:(fun (sym, t) ->
+      let members =
+        Hashtbl.find_or_add ubuf t ~default:(fun () -> String.Hash_set.create ())
+      in
+      Hash_set.add members sym);
+    if not fl
+    then []
+    else (
+      let times = List.sort (Hashtbl.keys pbuf) ~compare:Int64.compare in
+      let bars =
+        List.map times ~f:(fun t ->
+          let row =
+            List.sort
+              (Hashtbl.to_alist (Hashtbl.find_exn pbuf t))
+              ~compare:(fun (a, _) (b, _) -> String.compare a b)
+          in
+          let members =
+            match Hashtbl.find ubuf t with
+            | Some m -> m
+            | None -> String.Hash_set.create ()
+          in
+          t, row, members)
+      in
+      Hashtbl.clear pbuf;
+      Hashtbl.clear ubuf;
+      bars))
+;;
+
+let group_values row members =
+  List.filter row ~f:(fun (sym, v) -> Hash_set.mem members sym && not (is_nan v))
+;;
+
+let low_high (vals : float list) : float * float =
+  ( List.fold vals ~init:Float.infinity ~f:Float.min
+  , List.fold vals ~init:Float.neg_infinity ~f:Float.max )
+;;
+
+(* `across` with "count", "sum" or "mean": one stream, a row at every bar
+   any symbol has. A group whose values are all equal has exactly that mean. *)
+let across_stream
+      ~(flush : bool Incr.t)
+      (p : panel Incr.t)
+      (u : universe Incr.t)
+      (how : string)
+  : event list Incr.t
+  =
+  with_cutoff
+    (Incr.map (across_bars ~flush p u) ~f:(fun bars ->
+       List.map bars ~f:(fun (t, row, members) ->
+         let vals = List.map (group_values row members) ~f:snd in
+         let n = List.length vals in
+         let value =
+           match how with
+           | "count" -> Float.of_int n
+           | "sum" -> if n = 0 then Float.nan else accurate_sum vals
+           | "mean" ->
+             if n = 0
+             then Float.nan
+             else (
+               let lo, hi = low_high vals in
+               if Float.( = ) lo hi then lo else accurate_sum vals /. Float.of_int n)
+           | _ -> Float.nan
+         in
+         { ts = t; value })))
+;;
+
+(* `across` with "rank", "demean" or "zscore": a panel with the rows of `p`,
+   missing where the symbol is not in the group. A rank runs from 0 to 1,
+   equal values share the mean of their places, and a group of one gets 0.5. *)
+let across_panel
+      ~(flush : bool Incr.t)
+      (p : panel Incr.t)
+      (u : universe Incr.t)
+      (how : string)
+  : panel Incr.t
+  =
+  with_panel_cutoff
+    (Incr.map (across_bars ~flush p u) ~f:(fun bars ->
+       List.concat_map bars ~f:(fun (t, row, members) ->
+         let grp = group_values row members in
+         let n = List.length grp in
+         let result : (string, float) Hashtbl.t = Hashtbl.create (module String) in
+         (if n > 0
+          then (
+            match how with
+            | "rank" ->
+              if n = 1
+              then Hashtbl.set result ~key:(fst (List.hd_exn grp)) ~data:0.5
+              else (
+                let ordered =
+                  Array.of_list
+                    (List.stable_sort grp ~compare:(fun (_, a) (_, b) -> Float.compare a b))
+                in
+                let i = ref 0 in
+                while !i < n do
+                  let j = ref !i in
+                  while !j + 1 < n && Float.( = ) (snd ordered.(!j + 1)) (snd ordered.(!i)) do
+                    incr j
+                  done;
+                  let r = 0.5 *. Float.of_int (!i + !j) /. Float.of_int (n - 1) in
+                  for k = !i to !j do
+                    Hashtbl.set result ~key:(fst ordered.(k)) ~data:r
+                  done;
+                  i := !j + 1
+                done)
+            | "demean" | "zscore" ->
+              let vals = List.map grp ~f:snd in
+              let lo, hi = low_high vals in
+              let mean =
+                if Float.( = ) lo hi then lo else accurate_sum vals /. Float.of_int n
+              in
+              if String.equal how "demean"
+              then List.iter grp ~f:(fun (sym, v) -> Hashtbl.set result ~key:sym ~data:(v -. mean))
+              else if n >= 2
+              then (
+                let spread =
+                  if Float.( = ) lo hi
+                  then 0.0
+                  else
+                    Float.sqrt
+                      (Float.max
+                         0.0
+                         (accurate_sum (List.map vals ~f:(fun v -> (v -. mean) *. (v -. mean)))
+                          /. Float.of_int (n - 1)))
+                in
+                List.iter grp ~f:(fun (sym, v) ->
+                  Hashtbl.set result ~key:sym ~data:((v -. mean) /. spread)))
+            | _ -> ()));
+         List.map row ~f:(fun (sym, _) ->
+           ( sym
+           , { ts = t; value = Option.value (Hashtbl.find result sym) ~default:Float.nan } )))))
 ;;

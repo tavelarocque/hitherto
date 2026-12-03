@@ -295,6 +295,8 @@ Compiled to standalone zero-crate Rust (`--backend rust`, `rustc -O`, single-thr
 
 Compiled to OCaml against Jane Street's `Incremental` (`--backend ocaml`, `dune build --profile release`, `core v0.17.2`, `incremental v0.17.0`) and replayed tick-by-tick over real `2020-01-30` NASDAQ TotalView-ITCH `MSFT` (`107,931` ticks, `scripts/bench_ocaml_incr.py`), `examples/pipeline_fill.hto` runs in 0.0863 s best / 0.1250 s median (1,250,576 ticks/s, 9.7x faster than the Python streaming engine at 0.8397 s / 128,541 ticks/s), with 0 NaN differences against pandas, bit-for-bit `0.00e+00` on `imbalance` (23,400 rows), and `4.73e-14` max abs / `1.05e-13` max rel diff on `momentum` (23,401 rows).
 
+The OCaml backend also compiles programs over many stocks (`scripts/check_ocaml_panels.py`): on invented data for six stocks that start and stop at different times, `examples/many_stocks.hto` matches pandas on all 9,944 feature rows within 1e-9 relative. Per-stock features update as rows arrive; `top` and `across` release their bars at `flush`.
+
 Compiled to C++20 (`--backend cpp`, `g++ -O3`) and linked with `itchbook`'s `FastBook` order book (`scripts/bench_cpp_itchbook.py`), `examples/pipeline_fill.hto` runs as a `StreamEngine` fed from the book's executions: on an invented one-symbol workload of 1,000,010 book messages, book and features together took 27.1 ns per message and the engine alone 22.8 ns per event, on one Linux machine. Against pandas on the same 500,000 events, `imbalance` is identical to the bit on 1,502 rows and `momentum` is within 1.41e-15 relative on 1,503 rows, with no missing-value differences. The workload is not a replay of a real ITCH day; `docs/37-cpp-backend-and-itchbook-bridge.md` says what it is.
 
 All of this was measured on one Linux machine with OCaml 4.14.1 and pandas 3.0.5. The tests of the generated code, on invented and real data, were repeated on pandas 2.3.3 and 3.1.1.
@@ -499,6 +501,7 @@ LICENSE               MIT
 | `35-oss-quant-audit.md` | 25-repo open-source quant/indicator/backtesting look-ahead audit (4,455 raw findings, 4 dynamically verified zero-FP upstream bugs) |
 | `36-ocaml-incremental-backend.md` | Jane Street `Incremental` OCaml backend (`--backend ocaml`) with empty-batch cutoff pruning and 1.25M ticks/s `MSFT` ITCH benchmark |
 | `37-cpp-backend-and-itchbook-bridge.md` | C++20 backend (`--backend cpp`), its checks, and a bridge that feeds `itchbook`'s `FastBook` into the generated `StreamEngine` |
+| `38-ocaml-incremental-panels.md` | Panels, universes, `top` and `across` in the OCaml `Incremental` backend, and version 0.7.0 |
 
 ## Licence
 

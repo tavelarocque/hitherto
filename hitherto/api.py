@@ -7,6 +7,7 @@ import sys
 
 from . import checker as _check
 from . import emit as _emit
+from . import emit_cpp as _emit_cpp
 from . import emit_ocaml as _emit_ocaml
 from . import emit_polars as _emit_polars
 from . import emit_rust as _emit_rust
@@ -76,9 +77,9 @@ def compile(source, name="<program>", backend="pandas", base_dir=None):  # noqa:
     """Compile a program given as text. Returns a `Program`. Raises
     CompileError for a program that is refused, and then nothing has been
     generated. `name` is what messages and the generated code call the
-    program. `backend` is `"pandas"` (default), `"polars"`, `"stream"`, `"rust"`, or `"ocaml"`."""
-    if backend not in ("pandas", "polars", "stream", "rust", "ocaml"):
-        raise ValueError("unknown backend %r: use 'pandas', 'polars', 'stream', 'rust', or 'ocaml'" % (backend,))
+    program. `backend` is `"pandas"` (default), `"polars"`, `"stream"`, `"rust"`, `"ocaml"`, or `"cpp"`."""
+    if backend not in ("pandas", "polars", "stream", "rust", "ocaml", "cpp"):
+        raise ValueError("unknown backend %r: use 'pandas', 'polars', 'stream', 'rust', 'ocaml', or 'cpp'" % (backend,))
     checked = _checked(source, name, base_dir=base_dir)
     emitter = {
         "pandas": _emit,
@@ -86,6 +87,7 @@ def compile(source, name="<program>", backend="pandas", base_dir=None):  # noqa:
         "stream": _emit_stream,
         "rust": _emit_rust,
         "ocaml": _emit_ocaml,
+        "cpp": _emit_cpp,
     }[backend]
     return Program(name, checked, emitter.program(os.path.basename(name), checked), backend=backend)
 
@@ -95,8 +97,8 @@ def compile_file(path, backend="pandas"):
     abs_path = os.path.abspath(str(path))
     with open(abs_path, "rb") as f:
         raw = f.read()
-    if backend not in ("pandas", "polars", "stream", "rust", "ocaml"):
-        raise ValueError("unknown backend %r: use 'pandas', 'polars', 'stream', 'rust', or 'ocaml'" % (backend,))
+    if backend not in ("pandas", "polars", "stream", "rust", "ocaml", "cpp"):
+        raise ValueError("unknown backend %r: use 'pandas', 'polars', 'stream', 'rust', 'ocaml', or 'cpp'" % (backend,))
     checked = _checked(raw, str(path), base_dir=os.path.dirname(abs_path), source_path=abs_path)
     emitter = {
         "pandas": _emit,
@@ -104,6 +106,7 @@ def compile_file(path, backend="pandas"):
         "stream": _emit_stream,
         "rust": _emit_rust,
         "ocaml": _emit_ocaml,
+        "cpp": _emit_cpp,
     }[backend]
     return Program(str(path), checked, emitter.program(os.path.basename(str(path)), checked), backend=backend)
 

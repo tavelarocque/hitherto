@@ -14,6 +14,4 @@
 
 **Limits.** The compiler checks declared lags and not reality: an input declared with the wrong lag compiles. It sees one kind of leak. Survivorship in a data file, restated data and a model fitted on its own test period all pass. "Tested" is the right word for the generated code, not "proven". The real data is three symbol-days and one day of 200 stocks, all from one exchange.
 
-**How it was built.** With an AI coding assistant, which wrote most of the code, the tests and the walkthroughs. The checks above are the reason to believe it works.
-
 The README has the language, the commands and the full list of limits. `docs/` has one walkthrough for each step, mistakes included.

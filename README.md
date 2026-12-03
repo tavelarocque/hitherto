@@ -173,7 +173,7 @@ out["features"]["ret"]
 print(program.python)              # the pandas it compiled to
 ```
 
-A program that reads the future raises `hitherto.CompileError`, and its text is the message shown above: where, what, the cause and a hint. Nothing is generated for it. From a shell, `hitherto file.hto` prints pandas Python, `hitherto --backend polars file.hto` prints Polars Python, `hitherto --backend stream file.hto` emits a zero-dependency live tick-by-tick `StreamEngine` (`Program.stream()`), `hitherto --backend rust file.hto` emits standalone zero-crate Rust via the optimizing SSA DAG IR (`hitherto --ir file.hto`), `hitherto --backend ocaml file.hto` lowers the same SSA DAG onto Jane Street's `Incremental` library (`Core` + `Incremental.Make ()`), `hitherto --check file.hto` prints each name's type, and `hitherto --lsp` starts a zero-dependency Language Server Protocol server over stdio for live `.py` and `.hto` diagnostics. The Python compiler also supports lag-polymorphic `fn` definitions, relative `.hto` module `import`s, and `Bitemporal[GRID]` point-in-time resolution (`as_of` / `latest_revision`), alongside a standalone Lean 4 soundness proof in `proofs/HithertoSoundness.lean`.
+A program that reads the future raises `hitherto.CompileError`, and its text is the message shown above: where, what, the cause and a hint. Nothing is generated for it. From a shell, `hitherto file.hto` prints pandas Python, `hitherto --backend polars file.hto` prints Polars Python, `hitherto --backend stream file.hto` emits a zero-dependency live tick-by-tick `StreamEngine` (`Program.stream()`), `hitherto --backend rust file.hto` emits standalone zero-crate Rust via the optimizing SSA DAG IR (`hitherto --ir file.hto`), `hitherto --backend ocaml file.hto` lowers the same SSA DAG onto Jane Street's `Incremental` library (`Core` + `Incremental.Make ()`), `hitherto --backend cpp file.hto` emits a zero-dependency C++20 header with a batch `run` and, for stream pipelines, a tick-by-tick `StreamEngine` (`runtime/hto_rt.hpp`), `hitherto --check file.hto` prints each name's type, and `hitherto --lsp` starts a zero-dependency Language Server Protocol server over stdio for live `.py` and `.hto` diagnostics. The Python compiler also supports lag-polymorphic `fn` definitions, relative `.hto` module `import`s, and `Bitemporal[GRID]` point-in-time resolution (`as_of` / `latest_revision`), alongside a standalone Lean 4 soundness proof in `proofs/HithertoSoundness.lean`.
 
 There are two compilers here and they are held to each other. `htoc` is written in OCaml and was built first. The package `hitherto` is the same four stages in Python. On every program the two must print the same tokens, the same tree, the same types, the same error at the same place and the same Python, to the character. `docs/23-a-second-generator.md` and `docs/24-a-package.md` have how.
 
@@ -295,11 +295,11 @@ Compiled to standalone zero-crate Rust (`--backend rust`, `rustc -O`, single-thr
 
 Compiled to OCaml against Jane Street's `Incremental` (`--backend ocaml`, `dune build --profile release`, `core v0.17.2`, `incremental v0.17.0`) and replayed tick-by-tick over real `2020-01-30` NASDAQ TotalView-ITCH `MSFT` (`107,931` ticks, `scripts/bench_ocaml_incr.py`), `examples/pipeline_fill.hto` runs in 0.0863 s best / 0.1250 s median (1,250,576 ticks/s, 9.7x faster than the Python streaming engine at 0.8397 s / 128,541 ticks/s), with 0 NaN differences against pandas, bit-for-bit `0.00e+00` on `imbalance` (23,400 rows), and `4.73e-14` max abs / `1.05e-13` max rel diff on `momentum` (23,401 rows).
 
+Compiled to C++20 (`--backend cpp`, `g++ -O3`) and linked with `itchbook`'s `FastBook` order book (`scripts/bench_cpp_itchbook.py`), `examples/pipeline_fill.hto` runs as a `StreamEngine` fed from the book's executions: on an invented one-symbol workload of 1,000,010 book messages, book and features together took 27.1 ns per message and the engine alone 22.8 ns per event, on one Linux machine. Against pandas on the same 500,000 events, `imbalance` is identical to the bit on 1,502 rows and `momentum` is within 1.41e-15 relative on 1,503 rows, with no missing-value differences. The workload is not a replay of a real ITCH day; `docs/37-cpp-backend-and-itchbook-bridge.md` says what it is.
+
 All of this was measured on one Linux machine with OCaml 4.14.1 and pandas 3.0.5. The tests of the generated code, on invented and real data, were repeated on pandas 2.3.3 and 3.1.1.
 
 The sum, the mean and the standard deviation of a bar are added up by the runtime and not by pandas. In pandas 3.1 a grouped sum depends, in its last digit, on whether the series has a missing value anywhere, including later, and with the sums left to pandas the test above failed there. `docs/27-sums-of-its-own.md` has the account. The runtime's method is the one pandas used up to 3.0, so on those versions every digit is what it was.
-
-The project was built with an AI coding assistant, which wrote most of the code, the tests and the walkthroughs. The checks above are the reason to believe it works.
 
 ## Limits
 
@@ -307,7 +307,7 @@ The compiler checks declared lags, not reality. An input declared with the wrong
 
 It sees one kind of leak. Survivorship bias, restated data, a model fitted on its own test period and a language model that memorised the answer all pass.
 
-The core lag calculus and bitemporal `as_of` rules are machine-checked in Lean 4 (`proofs/HithertoSoundness.lean`, zero `sorry`), while the generated pandas, Polars, streaming and Rust runtimes are verified by differential and changed-future testing rather than formal extraction: "tested" is the right word for the generated runtimes, not "proven".
+The core lag calculus and bitemporal `as_of` rules are machine-checked in Lean 4 (`proofs/HithertoSoundness.lean`, zero `sorry`), while the generated pandas, Polars, streaming, Rust and C++ runtimes are verified by differential and changed-future testing rather than formal extraction: "tested" is the right word for the generated runtimes, not "proven".
 
 The changed-future test holds two things fixed: the moment the sample as a whole ends, and for each single stream the moment that stream ends. A leak that worked only through those would not be seen. Where a stock's rows stop, and where a panel's rows stop, is not held fixed.
 
@@ -320,6 +320,8 @@ A universe built from the whole sample is refused in a feature. That is the only
 Adding a bar up in the runtime costs time. On two million rows that step takes 0.2 to 0.4 seconds where pandas alone takes 0.03, and the day of 200 stocks runs in 8.3 seconds where it ran in 6.9. Rolling windows are still pandas' own. Those were tested for the same fault on pandas 3.1.1 and did not show it, which is not a promise about the next version.
 
 How far a series reaches is worked out in 64-bit arithmetic that wraps round, in both generators. Two shifts of 292 years each would give a wrong moment. No run can reach it, since pandas refuses the first of those shifts with an overflow error.
+
+`pip install hitherto` ships the Python runtimes only. Output from `--backend cpp`, `--backend rust` and `--backend ocaml` needs `runtime/hto_rt.hpp`, `runtime/hto_rt.rs` or `runtime/hto_rt_incr.ml` from this repository.
 
 Three single-stock days and one day of 200 stocks is all the real data it has seen, and that data is a tape of executions, so the mid-quote is known only at the moments something traded.
 
@@ -496,6 +498,7 @@ LICENSE               MIT
 | `34-rust-panels-math-conditionals-and-html-audit.md` | Full Rust panel/bitemporal backend, math & conditional intrinsics (`abs`/`log`/`exp`/`sqrt`/`sign`/`clip`/`gt`..`ne`/`where`), Lean 4 extensions, `self.*`/`[tool.hitherto]`/`--format html` linter upgrades, and version 0.6.0 |
 | `35-oss-quant-audit.md` | 25-repo open-source quant/indicator/backtesting look-ahead audit (4,455 raw findings, 4 dynamically verified zero-FP upstream bugs) |
 | `36-ocaml-incremental-backend.md` | Jane Street `Incremental` OCaml backend (`--backend ocaml`) with empty-batch cutoff pruning and 1.25M ticks/s `MSFT` ITCH benchmark |
+| `37-cpp-backend-and-itchbook-bridge.md` | C++20 backend (`--backend cpp`), its checks, and a bridge that feeds `itchbook`'s `FastBook` into the generated `StreamEngine` |
 
 ## Licence
 

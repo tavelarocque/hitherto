@@ -4,7 +4,7 @@ and prints what `htoc` prints."""
 import os
 import sys
 
-from . import checker, emit, emit_ocaml, emit_polars, emit_rust, emit_stream, ir, lexer, linter, lsp, parser
+from . import checker, emit, emit_cpp, emit_ocaml, emit_polars, emit_rust, emit_stream, ir, lexer, linter, lsp, parser
 from .version import VERSION
 
 USAGE = """usage: hitherto <file.hto>            compile to Python and print it
@@ -79,7 +79,7 @@ def main(arguments=None):
         return code
     if len(arguments) >= 3 and arguments[0] == "--backend":
         backend = arguments[1]
-        if backend not in ("pandas", "polars", "stream", "rust", "ocaml"):
+        if backend not in ("pandas", "polars", "stream", "rust", "ocaml", "cpp"):
             sys.stderr.write(USAGE)
             return 2
         emitter = {
@@ -88,6 +88,7 @@ def main(arguments=None):
             "stream": emit_stream.run,
             "rust": emit_rust.run,
             "ocaml": emit_ocaml.run,
+            "cpp": emit_cpp.run,
         }[backend]
         rest = arguments[2:]
         if len(rest) == 1:

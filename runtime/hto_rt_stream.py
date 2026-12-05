@@ -314,6 +314,9 @@ class WhereAlignNode(Node):
         if self._wms[src] is None or wm_ns > self._wms[src]:
             self._wms[src] = wm_ns
         self._drain()
+        active = [self._wms[s] for s in self._bufs if not self._flushed[s]]
+        if active and all(w is not None for w in active):
+            self._advance_wm(min(active))
 
     def on_flush(self, src, end_ns):
         self._flushed[src] = True
@@ -432,18 +435,30 @@ class BarNode(Node):
         self._add(val)
 
     def on_watermark(self, src, wm_ns):
-        # A bar ending at `b` is complete as soon as the source watermark is strictly > b.
-        if self._cur_end is not None and wm_ns > self._cur_end:
+        # A watermark W says every row stamped at or before W has arrived, so
+        # a bar ending at or before W is complete.
+        if self._cur_end is not None and wm_ns >= self._cur_end:
             self._emit_bar(self._cur_end, self._finish_acc())
             self._reset_acc()
             self._cur_end = None
-        if self._last_emitted_end is not None:
-            out_wm = (
-                self._last_emitted_end - self.width_ns
-                if self.stamp == "at_start"
-                else self._last_emitted_end
-            )
-            self._advance_wm(out_wm)
+        if self.extend_to_end:
+            # A panel's bars run on through quiet time, as in the batch
+            # runtime, but only once that time has passed.
+            if self._cur_end is None and self._last_emitted_end is not None:
+                empty = 0.0 if self.how == "count" else NAN
+                b = self._last_emitted_end + self.width_ns
+                while b <= wm_ns:
+                    self._emit_bar(b, empty)
+                    b += self.width_ns
+            # Every bar ending at or before W has now been emitted.
+            out_end = wm_ns
+        elif self._last_emitted_end is not None:
+            # Empty bars in a gap are emitted only when the next row arrives,
+            # so nothing past the last emitted bar can be vouched for.
+            out_end = self._last_emitted_end
+        else:
+            return
+        self._advance_wm(out_end - self.width_ns if self.stamp == "at_start" else out_end)
 
     def on_flush(self, src, end_ns):
         if self._cur_end is not None:
@@ -531,6 +546,15 @@ class RollingNode(Node):
                 self._win.popleft()
             valid = [v for u, v in self._win if lo_t <= u <= hi_t and not _is_nan(v)]
             self._emit(t, self._eval_values(valid))
+
+    def on_watermark(self, src, wm_ns):
+        if self.mode == "trailing":
+            self._advance_wm(wm_ns)
+            return
+        # A centred value at t needs every row up to t + half.
+        half = self.width_ns // 2
+        self._drain_centred(wm_ns - half)
+        self._advance_wm(wm_ns - half)
 
     def on_flush(self, src, end_ns):
         if self.mode != "trailing" and self._pending:
@@ -749,6 +773,7 @@ class FillStreamNode(Node):
         self.right_src = right_src
         self._lbuf = deque()  # (ts_ns, val)
         self._rbuf = {}
+        self._lwm = None
         self._rwm = None
         self._lflushed = False
         self._rflushed = False
@@ -777,6 +802,8 @@ class FillStreamNode(Node):
     def on_event(self, src, ts_ns, val):
         if src is self.left_src:
             self._lbuf.append((ts_ns, val))
+            if self._lwm is None or ts_ns > self._lwm:
+                self._lwm = ts_ns
         if src is self.right_src:
             self._rbuf[ts_ns] = val
             if self._rwm is None or ts_ns > self._rwm:
@@ -784,9 +811,14 @@ class FillStreamNode(Node):
         self._drain()
 
     def on_watermark(self, src, wm_ns):
+        if src is self.left_src and (self._lwm is None or wm_ns > self._lwm):
+            self._lwm = wm_ns
         if src is self.right_src and (self._rwm is None or wm_ns > self._rwm):
             self._rwm = wm_ns
         self._drain()
+        # Every left row up to both watermarks has been emitted.
+        if self._lwm is not None and self._rwm is not None:
+            self._advance_wm(min(self._lwm, self._rwm))
 
     def on_flush(self, src, end_ns):
         if src is self.left_src:
@@ -809,6 +841,7 @@ class AsofNode(Node):
         self._hist_b = deque()  # (ts_ns, val)
         self._last_b_val = NAN
         self._has_b = False
+        self._lwm = None
         self._rwm = None
         self._lflushed = False
         self._rflushed = False
@@ -830,6 +863,8 @@ class AsofNode(Node):
     def on_event(self, src, ts_ns, val):
         if src is self.left_src:
             self._pending_a.append(ts_ns)
+            if self._lwm is None or ts_ns > self._lwm:
+                self._lwm = ts_ns
         if src is self.right_src:
             self._hist_b.append((ts_ns, val))
             if self._rwm is None or ts_ns > self._rwm:
@@ -837,9 +872,14 @@ class AsofNode(Node):
         self._drain()
 
     def on_watermark(self, src, wm_ns):
+        if src is self.left_src and (self._lwm is None or wm_ns > self._lwm):
+            self._lwm = wm_ns
         if src is self.right_src and (self._rwm is None or wm_ns > self._rwm):
             self._rwm = wm_ns
         self._drain()
+        # Every clock row up to both watermarks has been emitted.
+        if self._lwm is not None and self._rwm is not None:
+            self._advance_wm(min(self._lwm, self._rwm))
 
     def on_flush(self, src, end_ns):
         if src is self.left_src:
@@ -867,8 +907,8 @@ class PanelNode:
         return child
 
     def _emit_sym(self, sym, ts_ns, val):
-        if self.wm is None or ts_ns > self.wm:
-            self.wm = ts_ns
+        # One symbol's row says nothing about the others, so it does not move
+        # the panel's watermark; only advance() and _advance_wm() do.
         for child in self.downstream:
             child.on_panel_event(self, sym, ts_ns, val)
 
@@ -953,6 +993,30 @@ class _SymForwarder(Node):
         pass
 
 
+def _wm_offset(node):
+    """How far a node moves time from its input to its output. A symbol that
+    first appears after a watermark W has its first output row after W plus
+    this, which is what lets a panel vouch for symbols it has not seen yet."""
+    if isinstance(node, ShiftNode):
+        return node.by_ns
+    if isinstance(node, BarNode):
+        return -node.width_ns if node.stamp == "at_start" else 0
+    if isinstance(node, RollingNode) and node.mode != "trailing":
+        return -(node.width_ns // 2)
+    return 0
+
+
+def _panel_wm(bound, nodes):
+    """A panel's watermark: the bound for symbols not seen yet, capped by
+    each symbol's own. A symbol with no watermark yet holds the panel back."""
+    out = bound
+    for node in nodes:
+        if node.wm is None:
+            return None
+        out = min(out, node.wm)
+    return out
+
+
 class PanelEachNode(PanelNode):
     """Lifts any unary StreamNode factory over each symbol of a panel."""
 
@@ -960,6 +1024,7 @@ class PanelEachNode(PanelNode):
         super().__init__()
         self._factory = factory
         self._nodes = {}
+        self._offset = _wm_offset(factory())
         src_panel.connect(self)
 
     def _get(self, sym):
@@ -976,7 +1041,9 @@ class PanelEachNode(PanelNode):
     def on_watermark(self, src, wm_ns):
         for node in self._nodes.values():
             node.on_watermark(None, wm_ns)
-        self._advance_wm(wm_ns)
+        out = _panel_wm(wm_ns + self._offset, self._nodes.values())
+        if out is not None:
+            self._advance_wm(out)
 
     def on_flush(self, src, end_ns):
         for sym in sorted(self._nodes):
@@ -1036,15 +1103,13 @@ class PanelPairNode(PanelNode):
         return entry
 
     def on_panel_event(self, src, sym, ts_ns, val):
+        # A row of one symbol is not a watermark for the panel, so _lwm and
+        # _rwm move here only for a stream side (on_event) or on_watermark.
         in_l, in_r, _ = self._get_sym(sym, first_ts=ts_ns)
         if src is self.left_src:
             in_l._emit(ts_ns, val)
-            if self._lwm is None or ts_ns > self._lwm:
-                self._lwm = ts_ns
         if src is self.right_src:
             in_r._emit(ts_ns, val)
-            if self._rwm is None or ts_ns > self._rwm:
-                self._rwm = ts_ns
 
     def on_event(self, src, ts_ns, val):
         # Stream side event
@@ -1073,6 +1138,10 @@ class PanelPairNode(PanelNode):
                 self._rwm = wm_ns
             for _, in_r, _ in self._per_sym.values():
                 in_r._advance_wm(wm_ns)
+        if self._lwm is not None and self._rwm is not None:
+            out = _panel_wm(min(self._lwm, self._rwm), (op for _, _, op in self._per_sym.values()))
+            if out is not None:
+                self._advance_wm(out)
 
     def on_flush(self, src, end_ns):
         if src is self.left_src:
@@ -1182,7 +1251,7 @@ class TopNode(UniverseNode):
             self._by_ts.setdefault(ts_ns, {})[sym] = val
 
     def on_watermark(self, src, wm_ns):
-        ready = sorted(t for t in self._by_ts if t < wm_ns)
+        ready = sorted(t for t in self._by_ts if t <= wm_ns)
         for t in ready:
             self._emit_bar(t, self._by_ts.pop(t))
         self._advance_wm(wm_ns)
@@ -1275,14 +1344,14 @@ class AcrossNode(PanelNode, Node):
             if self._pwm is None or self._uwm is None:
                 return
             limit = min(self._pwm, self._uwm)
-            ready = sorted(t for t in self._pbuf if t < limit)
+            ready = sorted(t for t in self._pbuf if t <= limit)
         for t in ready:
             row = self._pbuf.pop(t)
             members = self._ubuf.pop(t, set())
             self._eval_bar(t, row, members)
         if not (self._pflushed and self._uflushed) and self._pwm is not None and self._uwm is not None:
             limit = min(self._pwm, self._uwm)
-            stale = [t for t in self._ubuf if t < limit]
+            stale = [t for t in self._ubuf if t <= limit]
             for t in stale:
                 del self._ubuf[t]
 
@@ -1325,12 +1394,32 @@ class BaseStreamEngine:
         self._feature_sinks = {}
         self._max_ts = None
         self._flushed = False
+        # In live mode rows must come in time order across all inputs, and
+        # each row later than the last tells every operator that all rows up
+        # to the last one have arrived. That watermark is what lets bars of
+        # quiet symbols close and `top` and `across` release a bar before the
+        # end of the stream.
+        self.live = False
+        self._clock = None
+
+    def _tick(self, ts_ns):
+        if not self.live:
+            return
+        if self._clock is not None:
+            if ts_ns < self._clock:
+                raise ValueError(
+                    "live mode needs rows in time order: got %d after %d" % (ts_ns, self._clock)
+                )
+            if ts_ns > self._clock:
+                self.advance(self._clock)
+        self._clock = ts_ns
 
     def push(self, name, ts_ns, value, symbol=None):
         """Push one tick into a stream or panel input."""
         if self._flushed:
             raise RuntimeError("cannot push into a flushed StreamEngine")
         ts_ns = to_ns(ts_ns)
+        self._tick(ts_ns)
         if self._max_ts is None or ts_ns > self._max_ts:
             self._max_ts = ts_ns
         if symbol is not None:
@@ -1350,6 +1439,7 @@ class BaseStreamEngine:
             raise RuntimeError("cannot push into a flushed StreamEngine")
         if name not in self._universe_inputs:
             raise KeyError("no universe input named `%s`" % name)
+        self._tick(to_ns(ts_ns))
         self._universe_inputs[name].push(symbol, ts_ns)
 
     def advance(self, wm_ns):
@@ -1440,6 +1530,9 @@ class BaseStreamEngine:
                         events.append((to_ns(t), seq, "u", name, sym, None))
                         seq += 1
         events.sort(key=lambda e: (e[0], e[1]))
+        # The rows go in in time order, so replay runs in live mode: bars,
+        # `top` and `across` release as soon as time has passed them.
+        self.live = True
         for ts_ns, _, kind, name, sym, val in events:
             if kind == "s":
                 self.push(name, ts_ns, val)

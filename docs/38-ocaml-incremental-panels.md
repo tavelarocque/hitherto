@@ -35,7 +35,7 @@ On the Mac (Apple Silicon, `core` and `incremental` v0.17, `dune build --profile
 
 ## What this does not show
 
-- `top` and `across` are not live. Their results come out at `flush`, as in the Python streaming backend when it is replayed. Making them live needs a watermark, carried through every operator, that says time has passed.
+- `top` and `across` are not live here. Their results come out at `flush`. The Python streaming backend has since been made live with watermarks (`docs/39-live-across.md`); this backend has not.
 - The panel check uses invented data, a few thousand rows. It has not been run on the 200-stock ITCH day.
 - The history kept for a stream beside a panel grows through the day.
 - The 0.0174 s for 2,446 rows is one run on a small input, not a benchmark.

@@ -48,6 +48,12 @@ def as_stream(name, df, bar=None):
         raise TypeError("input `%s` must be a polars DataFrame, not %s" % (name, type(df).__name__))
     if "ts" not in df.columns or "value" not in df.columns:
         raise ValueError("input `%s` must have columns `ts` and `value`" % name)
+    if df["ts"].dtype == pl.Object:
+        # numpy hands back Python objects for a time-zone-aware pandas index
+        raise TypeError(
+            "input `%s` has a `ts` column of Python objects; build it with "
+            "pl.Series(index) or from integer nanoseconds, not index.to_numpy()" % name
+        )
     ts = df["ts"].cast(pl.Datetime("ns"))
     ns = ts.cast(pl.Int64).to_numpy()
     if len(ns) > 1 and not np.all(ns[1:] > ns[:-1]):

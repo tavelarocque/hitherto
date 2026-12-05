@@ -73,7 +73,7 @@ def check_parity():
     try:
         import polars as pl
         p_pl = hitherto.compile(src, name="cond.hto", backend="polars")
-        pl_px = pl.DataFrame({"ts": px.index.as_unit("ns").to_numpy(), "value": px.to_numpy(dtype="float64")})
+        pl_px = pl.DataFrame({"ts": pl.Series("ts", px.index), "value": px.to_numpy(dtype="float64")})
         out_pl = p_pl.run(px=pl_px)["features"]
         for name in out_pd:
             for a, b in zip(out_pd[name].tolist(), out_pl[name]["value"].to_list()):

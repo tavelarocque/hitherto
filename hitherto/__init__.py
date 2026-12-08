@@ -21,6 +21,8 @@ the message the command line prints: where, what, the cause and a hint.
 from .api import (  # noqa: A004
     CompileError,
     Finding,
+    LeakySplit,
+    PurgedSplit,
     Program,
     check,
     compile,
@@ -28,16 +30,18 @@ from .api import (  # noqa: A004
     format_html,
     format_json,
     format_sarif,
+    frame,
     lint,
     lint_file,
     lint_notebook,
     lint_path,
     load_config,
+    reach,
 )
 from .version import VERSION as __version__
 
 __all__ = [
-    "CompileError", "Finding", "Program", "check", "compile", "compile_file",
+    "CompileError", "Finding", "LeakySplit", "Program", "PurgedSplit", "check", "compile", "compile_file",
     "format_html", "format_json", "format_sarif", "lint", "lint_file", "lint_notebook",
-    "lint_path", "load_config", "__version__",
+    "lint_path", "load_config", "frame", "reach", "__version__",
 ]

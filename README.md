@@ -191,6 +191,12 @@ hitherto --lint --format sarif path/to/repo/ > hitherto.sarif
 
 It also lints Jupyter notebooks (`.ipynb`) across cells (sanitizing magic/shell lines and reporting `path#cell[N]:line:col`), traces local same-repo imported helper modules (`from .helpers import ...`, `import helpers`), and flags scikit-learn time-series split leaks (`train_test_split(...)` without `shuffle=False`, `KFold` / `ShuffleSplit`, and `fit(X)` called before `train_test_split(X, ...)`). Add `# hitherto: ignore` on a line to suppress an intentional look-ahead (such as a back-adjusted roll or training target), or pass `--ignore-labels` (`ignore_labels=True` in Python) to skip assignments to label-named targets (`fwd_ret`, `target`, `label`, `y`, `future_*`) while still flagging any feature that reads them downstream. Pass `--format json` or `--format sarif` for machine-readable output or GitHub Code Scanning annotations, or wire `.pre-commit-hooks.yaml` (`id: hitherto-lint`) into pre-commit. From Python, `hitherto.lint(source)`, `hitherto.lint_file(path)`, `hitherto.lint_notebook(path)`, `hitherto.lint_path(path)`, `hitherto.format_json(...)`, and `hitherto.format_sarif(...)` expose the same analyzer and formatters. `scripts/check_lint.py` checks 36 leaky cases (including finta's `STOCHRSI`, freqtrade's whole-table minmax, Polars pipelines, and ML split leaks), 23 honest cases, cross-file and notebook tracing, 16 dynamic changed-future pipelines, the CLI on files, notebooks, directories, JSON/SARIF, and multi-path invocations, and 34 planted bugs. Third-party installed libraries and dynamic imports are not traced across modules.
 
+## Cross-validation that cannot leak
+
+A label is allowed to read the future, so the training rows beside a test fold read the same future prices the fold is scored on. `hitherto.PurgedSplit(program)` makes folds by time with those rows taken out, and works out how many from the program: how far its label reads ahead and how far its features read back. It plugs into scikit-learn as a `cv=`, and `check(X, train, test)` refuses any split, made anywhere, whose training rows read what the test labels read. `scripts/check_purged_cv.py` changes every input row in each test fold's stretch and requires every kept training row to come out the same.
+
+On the 200 stocks of 30 January 2020, a gradient-boosted model of `many_stocks.hto`'s features scores an out-of-sample IC of +0.051 under shuffled k-fold and +0.033 under `PurgedSplit` walk-forward, with R² +0.0016 against −0.0131. The walkthrough is [docs/40](docs/40-purged-cv.md).
+
 ## Try it
 
 ```
@@ -307,7 +313,7 @@ The sum, the mean and the standard deviation of a bar are added up by the runtim
 
 The compiler checks declared lags, not reality. An input declared with the wrong lag still compiles.
 
-It sees one kind of leak. Survivorship bias, restated data, a model fitted on its own test period and a language model that memorised the answer all pass.
+It sees one kind of leak in features. `PurgedSplit` adds a second, in splits: training rows that read what a test fold is scored on. Survivorship bias, restated data, a model tuned by hand on its test folds and a language model that memorised the answer all pass.
 
 The core lag calculus and bitemporal `as_of` rules are machine-checked in Lean 4 (`proofs/HithertoSoundness.lean`, zero `sorry`), while the generated pandas, Polars, streaming, Rust and C++ runtimes are verified by differential and changed-future testing rather than formal extraction: "tested" is the right word for the generated runtimes, not "proven".
 
@@ -503,6 +509,7 @@ LICENSE               MIT
 | `37-cpp-backend-and-itchbook-bridge.md` | C++20 backend (`--backend cpp`), its checks, and a bridge that feeds `itchbook`'s `FastBook` into the generated `StreamEngine` |
 | `38-ocaml-incremental-panels.md` | Panels, universes, `top` and `across` in the OCaml `Incremental` backend, and version 0.7.0 |
 | `39-live-across.md` | Watermarks in the Python streaming backend, so `top` and `across` release each bar as soon as it is complete |
+| `40-purged-cv.md` | `PurgedSplit` and `reach`: cross-validation folds purged by how far the program's labels read ahead and its features read back, checked by changing each test fold's data |
 
 ## Licence
 

@@ -16,6 +16,7 @@ from . import ir as _ir
 from . import lexer as _lexer
 from . import linter as _lint
 from . import parser as _parser
+from . import splits as _splits
 
 Finding = _lint.Finding
 format_html = _lint.format_html
@@ -26,6 +27,10 @@ lint_file = _lint.lint_file
 lint_notebook = _lint.lint_notebook
 lint_path = _lint.lint_path
 load_config = _lint.load_config
+LeakySplit = _splits.LeakySplit
+PurgedSplit = _splits.PurgedSplit
+frame = _splits.frame
+reach = _splits.reach
 
 
 class CompileError(Exception):
@@ -148,6 +153,7 @@ class Program:
         self.features = [decl["name"] for decl, _ in checked if decl["word"] == "feature"]
         self.labels = [decl["name"] for decl, _ in checked if decl["word"] == "label"]
         self.types = {decl["name"]: _check.type_text(value) for decl, value in checked}
+        self._checked = checked
         self._function = None
         self._namespace = None
 

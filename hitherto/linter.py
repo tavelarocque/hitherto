@@ -767,7 +767,7 @@ class _Linter:
                 call.lineno,
                 call.col_offset + 1,
                 "%s(...)" % name,
-                "use TimeSeriesSplit (or purged walk-forward splits) instead of %s on time series" % name,
+                "use hitherto.PurgedSplit (or TimeSeriesSplit with a gap of at least the label horizon) instead of %s on time series" % name,
             )
             self._record(call, "%s(...)" % name, LagVal(FUTURE, (cause,), "series"), emit=self._emitting)
             return CLEAN

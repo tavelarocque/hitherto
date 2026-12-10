@@ -17,6 +17,7 @@ from . import lexer as _lexer
 from . import linter as _lint
 from . import parser as _parser
 from . import splits as _splits
+from . import support as _support
 
 Finding = _lint.Finding
 format_html = _lint.format_html
@@ -86,6 +87,10 @@ def compile(source, name="<program>", backend="pandas", base_dir=None):  # noqa:
     if backend not in ("pandas", "polars", "stream", "rust", "ocaml", "cpp"):
         raise ValueError("unknown backend %r: use 'pandas', 'polars', 'stream', 'rust', 'ocaml', or 'cpp'" % (backend,))
     checked = _checked(source, name, base_dir=base_dir)
+    found = _support.first_unsupported(_as_bytes_seen(source), backend, base_dir=base_dir)
+    if found:
+        line, col, what = found
+        raise CompileError(name, line, col, _support.message(backend, what))
     emitter = {
         "pandas": _emit,
         "polars": _emit_polars,
@@ -105,6 +110,12 @@ def compile_file(path, backend="pandas"):
     if backend not in ("pandas", "polars", "stream", "rust", "ocaml", "cpp"):
         raise ValueError("unknown backend %r: use 'pandas', 'polars', 'stream', 'rust', 'ocaml', or 'cpp'" % (backend,))
     checked = _checked(raw, str(path), base_dir=os.path.dirname(abs_path), source_path=abs_path)
+    found = _support.first_unsupported(
+        _as_bytes_seen(raw), backend, base_dir=os.path.dirname(abs_path), source_path=abs_path
+    )
+    if found:
+        line, col, what = found
+        raise CompileError(str(path), line, col, _support.message(backend, what))
     emitter = {
         "pandas": _emit,
         "polars": _emit_polars,

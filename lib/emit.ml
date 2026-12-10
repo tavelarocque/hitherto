@@ -174,6 +174,7 @@ let rec kind_of (env : env) (e : expr) : kind =
       match (f.v, args) with
       | ("shift" | "lead" | "rolling" | "bar" | "zscore" | "minmax" | "ewm"), s :: _ -> kind_of env s
       | ("asof" | "fill"), a :: b :: _ -> wider (kind_of env a) (kind_of env b)
+      | "paired", l :: r :: _ -> wider (kind_of env l) (kind_of env r)
       | "across", [ _; _; how ] -> if List.mem (word how) collapsing then KStream else KPanel
       | ("present" | "top" | "ever"), _ -> KUniverse
       | _, _ -> unchecked ("a call to `" ^ f.v ^ "` in this form"))
@@ -191,6 +192,8 @@ let rec bound_of (env : env) (e : expr) : bound =
       | "shift", [ s; d ] -> moved (duration_value env.known d) (bound_of env s)
       | "lead", [ s; d ] -> moved (Int64.neg (duration_value env.known d)) (bound_of env s)
       | ("rolling" | "zscore" | "minmax" | "ewm"), s :: _ -> bound_of env s
+      (* The rows of a + b, so as far as either reaches. *)
+      | "paired", a :: b :: _ -> latest (bound_of env a) (bound_of env b)
       | "bar", s :: d :: _ :: stamp ->
           let at_start = match stamp with [ st ] -> String.equal (word st) "at_start" | _ -> false in
           let width = duration_value env.known d in
@@ -218,6 +221,7 @@ let rec from_panel (env : env) (e : expr) : bool =
       | ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "ewm" | "bar" | "across"), s :: _ -> from_panel env s
       (* The result has the rows of the first series. *)
       | ("asof" | "fill"), a :: _ :: _ -> from_panel env a
+      | "paired", a :: b :: _ -> from_panel env a || from_panel env b
       | _, _ -> false)
 
 (* A bound as Python: a timestamp, or None when the sample has no rows. *)
@@ -342,10 +346,11 @@ and call (env : env) (f : string located) (args : expr list) : string =
               centre
               (match least with Some n when counted -> ", min_periods=" ^ n | _ -> "")
           in
-          (* A standard deviation goes through the runtime module, which makes
-             it exactly zero for a window whose values are all the same. Left
-             to itself pandas can return about 1e-11 there, depending on its
-             version and on how much data came before the window.
+          (* A sum, a mean and a standard deviation go through the runtime
+             module, which works each window out from its own rows. pandas
+             adds and takes off as the window slides, so its last bits depend
+             on every row before the window, and a spread that should be zero
+             can come out near 1e-11.
 
              So does a count with a minimum. For a count, pandas applies
              `min_periods` to the rows in the window, missing or not, which
@@ -354,6 +359,8 @@ and call (env : env) (f : string located) (args : expr list) : string =
           | "std", _ -> Printf.sprintf "hto_rt.rolling_std(%s)" (window ~counted:true)
           | "count", Some n ->
               Printf.sprintf "hto_rt.rolling_count(%s, %s)" (window ~counted:false) n
+          | (("sum" | "mean") as how), _ ->
+              Printf.sprintf "hto_rt.rolling_%s(%s)" how (window ~counted:true)
           | how, _ -> window ~counted:true ^ aggregate how)
   (* The rest go through the runtime module. The end stamp for a bar and
      the backward direction for an asof are its defaults, so they are
@@ -393,6 +400,19 @@ and call (env : env) (f : string located) (args : expr list) : string =
       in
       over2 ~reads:true env a b (fun a b ->
           Printf.sprintf "hto_rt.asof(%s, %s%s)" (a 0) (b 0) direction)
+  (* Two series over a window: the runtime module lines them up as a + b
+     would and works each window out from its own rows. *)
+  | "paired", a :: b :: w :: mode :: how :: least ->
+      let width = timedelta (duration_value known w) in
+      let centre = if String.equal "centred" (word mode) then ", centred=True" else "" in
+      let least =
+        match least with
+        | [ { v = Number text; _ } ] -> ", at_least=" ^ number text
+        | _ -> ""
+      in
+      over2 env a b (fun a b ->
+          Printf.sprintf "hto_rt.paired(%s, %s, %s, \"%s\"%s%s)" (a 0) (b 0) width (word how) centre
+            least)
   | (("zscore" | "minmax") as f), [ s; mode ] ->
       over env s (fun s -> Printf.sprintf "hto_rt.%s(%s, \"%s\")" f (s 0) (word mode))
   | "ewm", [ s; h; how ] ->
@@ -438,7 +458,7 @@ let rec used_vars (e : expr) : string list =
       match (f.v, args) with
       | ("shift" | "lead" | "rolling" | "bar" | "zscore" | "minmax" | "ewm" | "present" | "ever" | "top"), s :: _ ->
           used_vars s
-      | ("asof" | "fill" | "across"), a :: b :: _ -> used_vars a @ used_vars b
+      | ("asof" | "fill" | "across" | "paired"), a :: b :: _ -> used_vars a @ used_vars b
       | _, _ -> [])
 
 (* --- the program --- *)

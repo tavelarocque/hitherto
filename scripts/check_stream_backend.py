@@ -241,6 +241,55 @@ def check_extra_operators():
     _compare_outputs("extra.hto", out_pd, out_st)
 
 
+PAIRED_STREAMS = """
+input mid  : Stream[event, lag 0ms]
+input flow : Stream[event, lag 0ms]
+let mid_1s  = bar(mid, 1s, last)
+let flow_1s = bar(flow, 1s, sum)
+feature cov_ev  = paired(mid, asof(mid, flow), 10s, trailing, cov)
+feature corr_ev = paired(mid, asof(mid, flow), 30s, trailing, corr, 3)
+feature beta_1s = paired(flow_1s, mid_1s, 20s, trailing, beta)
+feature self_1s = paired(mid_1s, shift(mid_1s, 1s), 10s, trailing, corr)
+label   centred = paired(mid_1s, flow_1s, 10s, centred, cov)
+"""
+
+PAIRED_PANEL = """
+input mid   : Panel[event, lag 0ms]
+input index : Stream[event, lag 0ms]
+let ret   = bar(mid, 5s, last)
+let mkt   = bar(index, 5s, last)
+feature beta  = paired(ret, mkt, 60s, trailing, beta)
+feature corr  = paired(mkt, ret, 60s, trailing, corr, 3)
+feature resid = ret - paired(ret, mkt, 60s, trailing, beta) * mkt
+"""
+
+
+def check_paired():
+    """`paired` in the streaming backend against pandas: events and bars,
+    each aggregation, a centred window, and a panel against a stream."""
+    mid, flow = _make_single_stock_data()
+    p_pd = hitherto.compile(PAIRED_STREAMS, name="paired.hto", backend="pandas")
+    p_st = hitherto.compile(PAIRED_STREAMS, name="paired.hto", backend="stream")
+    _compare_outputs("paired.hto", p_pd.run(mid=mid, flow=flow), p_st.run(mid=mid, flow=flow))
+
+    base = pd.Timestamp("2026-01-05 14:30:00", tz="UTC")
+    rng = __import__("random").Random(3)
+    panel = {}
+    for k, (start, stop) in {"A": (0, 600), "B": (100, 600), "C": (0, 300), "D": (200, 450)}.items():
+        seconds = sorted(rng.sample(range(start, stop), (stop - start) // 4))
+        level, values = 100.0, []
+        for _ in seconds:
+            level += rng.gauss(0, 0.3)
+            values.append(level)
+        panel[k] = pd.Series(values, index=pd.DatetimeIndex([base + pd.Timedelta(x, unit="s") for x in seconds]))
+    seconds = sorted(rng.sample(range(0, 600), 200))
+    index = pd.Series([4000 + rng.gauss(0, 5) for _ in seconds],
+                      index=pd.DatetimeIndex([base + pd.Timedelta(x, unit="s") for x in seconds]))
+    q_pd = hitherto.compile(PAIRED_PANEL, name="paired_panel.hto", backend="pandas")
+    q_st = hitherto.compile(PAIRED_PANEL, name="paired_panel.hto", backend="stream")
+    _compare_outputs("paired_panel.hto", q_pd.run(mid=panel, index=index), q_st.run(mid=panel, index=index))
+
+
 def check_live_causality():
     mid, flow = _make_single_stock_data()
     prog = hitherto.compile_file(os.path.join(ROOT, "examples", "pipeline_fill.hto"), backend="stream")
@@ -308,11 +357,12 @@ def main():
     check_single_stock_parity()
     check_panel_and_universe_parity()
     check_extra_operators()
+    check_paired()
     check_live_causality()
     check_zero_dependency()
     print(
         "hitherto --backend stream verified: %d examples compiled + CLI passed, %d leak programs refused identically, "
-        "exact row-for-row pandas parity on single-stock, panel/universe, and ewm/zscore/minmax/shifted-lead pipelines, "
+        "exact row-for-row pandas parity on single-stock, panel/universe, ewm/zscore/minmax/shifted-lead and paired pipelines, "
         "live causality and zero-dependency execution passed"
         % (n_examples, n_leaks)
     )

@@ -41,7 +41,7 @@
       "patterns": [
         {
           "name": "support.function.hitherto",
-          "match": "\\b(shift|lead|rolling|bar|asof|zscore|minmax|ewm|fill|across|present|top|ever)\\b"
+          "match": "\\b(shift|lead|rolling|paired|bar|asof|zscore|minmax|ewm|fill|across|present|top|ever)\\b"
         }
       ]
     },

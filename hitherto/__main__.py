@@ -4,7 +4,7 @@ and prints what `htoc` prints."""
 import os
 import sys
 
-from . import checker, emit, emit_cpp, emit_ocaml, emit_polars, emit_rust, emit_stream, ir, lexer, linter, lsp, parser
+from . import checker, emit, emit_cpp, emit_ocaml, emit_polars, emit_rust, emit_stream, ir, lexer, linter, lsp, parser, support
 from .version import VERSION
 
 USAGE = """usage: hitherto <file.hto>            compile to Python and print it
@@ -90,6 +90,7 @@ def main(arguments=None):
             "ocaml": emit_ocaml.run,
             "cpp": emit_cpp.run,
         }[backend]
+        emitter = support.guarded(backend, emitter)
         rest = arguments[2:]
         if len(rest) == 1:
             action, path = emitter, rest[0]

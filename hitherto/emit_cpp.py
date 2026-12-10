@@ -185,6 +185,18 @@ def _emit_batch_node(node, nodes_by_id):
             dst, _var(a.id), w, mode, how, mc_s
         )
 
+    if op == "paired":
+        a, b = nodes_by_id[args[0]], nodes_by_id[args[1]]
+        w, mode, how, mc = _i64(attrs["width_ns"]), attrs["mode"], attrs["how"], attrs["min_count"]
+        mc_s = "std::optional<std::size_t>{%d}" % mc if mc is not None else "std::nullopt"
+        return _emit_pair(
+            dst,
+            a,
+            b,
+            'hto_rt::paired(a, b, %s, "%s", "%s", %s)' % (w, mode, how, mc_s),
+            reads=False,
+        )
+
     if op == "asof":
         a, b = nodes_by_id[args[0]], nodes_by_id[args[1]]
         direction = attrs["direction"]
@@ -318,6 +330,8 @@ def _can_emit_stream_engine(ir_causal):
             return False
         if node.op == "rolling" and attrs["mode"] != "trailing":
             return False
+        if node.op == "paired" and attrs["mode"] != "trailing":
+            return False
         if node.op == "asof" and attrs["direction"] != "backward":
             return False
         if node.op in ("zscore", "minmax") and attrs["mode"] != "expanding":
@@ -421,6 +435,15 @@ def _emit_stream_engine(ir_causal):
                 nid, _i64(attrs["width_ns"]), attrs["how"], mc_s
             ))
             step_lines.append("    op_%d_.step(b_%d_, b_%d_);" % (nid, args[0], nid))
+        elif op == "paired":
+            mc = attrs["min_count"]
+            mc_s = "std::optional<std::size_t>{%d}" % mc if mc is not None else "std::nullopt"
+            members.append('  hto_rt::stream::OnlinePaired op_%d_{%s, "%s", %s};' % (
+                nid, _i64(attrs["width_ns"]), attrs["how"], mc_s
+            ))
+            step_lines.append("    op_%d_.step(b_%d_, b_%d_, flush_flag, b_%d_);" % (
+                nid, args[0], args[1], nid
+            ))
         elif op == "asof":
             members.append("  hto_rt::stream::OnlineAsof op_%d_;" % nid)
             step_lines.append("    op_%d_.step(b_%d_, b_%d_, b_%d_);" % (nid, args[0], args[1], nid))
@@ -504,6 +527,7 @@ def _emit_stream_engine(ir_causal):
     lines.append("")
     lines.append(" private:")
     lines.append("  void step(bool flush_flag) {")
+    lines.append("    (void)flush_flag;")
     lines.extend(step_lines)
     lines.append("  }")
     lines.append("")
@@ -547,7 +571,11 @@ def program(source, checked):
     lines.append("inline Output run(%s) {" % params)
     stream_inputs = ["&" + _cpp_ident(name) for name, nid in ir_full.inputs if nodes_by_id[nid].kind == "stream"]
     panel_inputs = ["&" + _cpp_ident(name) for name, nid in ir_full.inputs if nodes_by_id[nid].kind == "panel"]
-    if panel_inputs or any(n.from_panel for n in ir_full.nodes):
+    needs_end_ts = any(
+        n.op == "bar" and (nodes_by_id[n.args[0]].kind == "panel" or nodes_by_id[n.args[0]].from_panel)
+        for n in ir_full.nodes
+    )
+    if needs_end_ts:
         lines.append(
             "  const auto end_ts = hto_rt::end_of_sample({%s}, {%s});"
             % (", ".join(stream_inputs), ", ".join(panel_inputs))

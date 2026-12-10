@@ -848,12 +848,12 @@ let%expect_test "an unknown function is reported at its name" =
   check (inputs ^ "let a = mystery(x)");
   [%expect {|
     t.hto:3:9: error: unknown function `mystery`
-      hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, `minmax`, `ewm`, `fill`, `across`, `present`, `top` and `ever`
+      hint  : the functions are `shift`, `lead`, `rolling`, `paired`, `bar`, `asof`, `zscore`, `minmax`, `ewm`, `fill`, `across`, `present`, `top` and `ever`
     |}];
   check (inputs ^ "let a = shift((mystery(x)), 1s)");
   [%expect {|
     t.hto:3:16: error: unknown function `mystery`
-      hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, `minmax`, `ewm`, `fill`, `across`, `present`, `top` and `ever`
+      hint  : the functions are `shift`, `lead`, `rolling`, `paired`, `bar`, `asof`, `zscore`, `minmax`, `ewm`, `fill`, `across`, `present`, `top` and `ever`
     |}]
 
 let%expect_test "each kind of step that raises a lag is named as a cause" =
@@ -2149,3 +2149,55 @@ let%expect_test "the leak of the published strategies is refused as its file say
 let%expect_test "the stochastic RSI of a published library is refused as its file says" =
   against_expected "leak_stochrsi";
   [%expect {| leak_stochrsi.hto is rejected exactly as leak_stochrsi.expected says |}]
+
+let%expect_test "paired relates two series over a window, as late as the later of them" =
+  check (inputs ^ "let a = paired(x, shift(x, 1s), 10s, trailing, cov)");
+  [%expect {|
+    input x : Stream[event, lag 0s]
+    input late : Stream[bar 1s, lag 5ms]
+    let a : Stream[event, lag 0s]
+    |}];
+  check (inputs ^ "let a = paired(late, shift(late, 2s), 2s, trailing, beta, 3)");
+  [%expect {|
+    input x : Stream[event, lag 0s]
+    input late : Stream[bar 1s, lag 5ms]
+    let a : Stream[bar 1s, lag 5ms]
+    |}];
+  check (inputs ^ "feature f = paired(x, lead(x, 2s), 10s, trailing, corr)");
+  [%expect {|
+    t.hto:3:13: error: feature reads the future
+      feature `f` has lag +2s, and a feature needs a lag of zero or less
+      cause : lead(..., 2s) at 3:23 adds +2s
+      hint  : shift the result back by 2s, or make this a `label`
+    |}];
+  check (inputs ^ "feature f = paired(shift(x, 5s), x, 10s, centred, corr)");
+  [%expect {|
+    t.hto:3:13: error: feature reads the future
+      feature `f` has lag +5s, and a feature needs a lag of zero or less
+      cause : paired(..., 10s, centred, ...) at 3:13 adds +5s
+      hint  : use `trailing`, or shift the inputs back by 5s
+    |}];
+  check (inputs ^ "feature f = paired(shift(late, 3s), shift(late, 4s), 4s, centred, beta)");
+  [%expect {|
+    input x : Stream[event, lag 0s]
+    input late : Stream[bar 1s, lag 5ms]
+    feature f : Stream[bar 1s, lag -995ms]
+    |}]
+
+let%expect_test "what paired refuses" =
+  check (inputs ^ "let a = paired(x, late, 10s, trailing, corr)");
+  [%expect {| t.hto:3:9: error: the two series of `paired` are on different grids, `event` and `bar 1s`: bring them to one grid with `bar` or `asof` first |}];
+  check (inputs ^ "let a = paired(x, x, 10s, trailing)");
+  [%expect {| t.hto:3:9: error: `paired` takes 5 or 6 arguments (two streams, a window, a window mode, a pair aggregation and an optional minimum count), but got 4 |}];
+  check (inputs ^ "let a = paired(x, x, 10s, trailing, mean)");
+  [%expect {| t.hto:3:37: error: `mean` is not a pair aggregation: use `cov`, `corr` or `beta` |}];
+  check (inputs ^ "let a = paired(x, 1, 10s, trailing, cov)");
+  [%expect {| t.hto:3:19: error: the second argument of `paired` must be a stream or a panel, but this is a Num |}];
+  check (inputs ^ "let a = paired(late, late, 1500ms, trailing, cov)");
+  [%expect {| t.hto:3:28: error: on grid `bar 1s`, the window in `paired` must be a whole number of bars, but 1500ms is not |}];
+  check (inputs ^ "let a = paired(x, x, 10s, trailing, cov, 0)");
+  [%expect {| t.hto:3:42: error: the sixth argument of `paired` must be a minimum count: a whole number from 1 to 999999999, such as `10` |}];
+  check (inputs ^ "let a = paired(x, x, 0s, trailing, cov)");
+  [%expect {| t.hto:3:22: error: the window in `paired` must be longer than zero |}];
+  check (inputs ^ "let a = paired(x, x, 10s, both, cov)");
+  [%expect {| t.hto:3:27: error: `both` is not a window mode: use `trailing` or `centred` |}]

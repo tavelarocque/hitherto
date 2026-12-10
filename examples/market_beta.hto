@@ -1,0 +1,30 @@
+# Each stock's beta to the market over the last hour, and the part of its
+# move that the market does not explain.
+#
+# Prices are carried forward, as in pipeline_carry.hto: `clock` has a row
+# for every minute of each stock, and `asof(clock, mid)` reads the latest
+# price at or before it, so a quiet minute has a return of zero and not a
+# missing one. One-minute returns, and not one-second ones, because a
+# stock that trades a few times a minute has a price that lags the
+# market's by seconds, and over one second that lag drags its beta
+# towards zero.
+#
+# `paired` pairs each stock's return with the index return at the minutes
+# where both have one, and needs thirty such pairs in its hour.
+input mid   : Panel[event, lag 0ms]
+input index : Stream[event, lag 0ms]
+
+let clock     = bar(mid, 1min, count)
+let px        = asof(clock, mid)
+let ret       = px / shift(px, 1min) - 1
+
+let index_px  = asof(bar(index, 1min, count), index)
+let index_ret = index_px / shift(index_px, 1min) - 1
+
+let beta = paired(ret, index_ret, 60min, trailing, beta, 30)
+
+feature exposure = beta
+feature residual = ret - beta * index_ret
+feature fit      = paired(ret, index_ret, 60min, trailing, corr, 30)
+
+label fwd_ret = lead(px, 1min) / px - 1

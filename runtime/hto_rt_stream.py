@@ -562,6 +562,97 @@ class RollingNode(Node):
         self.flush(end_ns)
 
 
+def _deviations(values):
+    """Each value less the mean, exactly zero when all are the same."""
+    if min(values) == max(values):
+        return [0.0] * len(values)
+    mean = math.fsum(values) / len(values)
+    return [v - mean for v in values]
+
+
+def paired_value(pairs, how, min_count=None):
+    """cov, corr or beta of the (x, y) pairs of one window. Pairs with a
+    missing side are left out; fewer than two, or fewer than min_count,
+    or an infinite value among them, gives a missing value."""
+    pairs = [(x, y) for x, y in pairs if not _is_nan(x) and not _is_nan(y)]
+    n = len(pairs)
+    if n < 2 or (min_count is not None and n < min_count):
+        return NAN
+    if any(math.isinf(x) or math.isinf(y) for x, y in pairs):
+        return NAN
+    dx = _deviations([x for x, _ in pairs])
+    dy = _deviations([y for _, y in pairs])
+    cxy = math.fsum(u * v for u, v in zip(dx, dy))
+    cyy = math.fsum(v * v for v in dy)
+    if how == "cov":
+        return cxy / (n - 1)
+    if how == "beta":
+        return cxy / cyy if cyy > 0 else NAN
+    cxx = math.fsum(u * u for u in dx)
+    if cxx > 0 and cyy > 0 and n == 2:
+        return math.copysign(1.0, cxy)  # two points lie on a line
+    if cxx > 0 and cyy > 0:
+        return min(1.0, max(-1.0, cxy / math.sqrt(cxx * cyy)))
+    return NAN
+
+
+class PairedRollingNode(Node):
+    """cov, corr or beta over a window of (x, y) rows from a zipping
+    BinaryAlignNode. A trailing window (t - w, t] is released with its
+    row; a centred one (t - w/2, t + w/2] once every row up to t + w/2
+    has arrived."""
+
+    def __init__(self, width_ns, mode, how, min_count=None):
+        super().__init__()
+        self.width_ns = int(width_ns)
+        self.mode = mode
+        self.how = how
+        self.min_count = min_count
+        self._win = deque()  # (ts_ns, (x, y))
+        self._pending = deque()  # centred rows not yet released
+
+    def on_event(self, src, ts_ns, val):
+        self._win.append((ts_ns, val))
+        if self.mode == "trailing":
+            cutoff = ts_ns - self.width_ns
+            while self._win and self._win[0][0] <= cutoff:
+                self._win.popleft()
+            self._emit(ts_ns, paired_value([v for _, v in self._win], self.how, self.min_count))
+        else:
+            self._pending.append(ts_ns)
+            self._drain_centred(ts_ns - (self.width_ns + 1) // 2)
+
+    def _drain_centred(self, ready_up_to):
+        w = self.width_ns
+        while self._pending and self._pending[0] <= ready_up_to:
+            t = self._pending.popleft()
+            while self._win and -w >= 2 * (self._win[0][0] - t):
+                self._win.popleft()
+            inside = [v for u, v in self._win if -w < 2 * (u - t) <= w]
+            self._emit(t, paired_value(inside, self.how, self.min_count))
+
+    def on_watermark(self, src, wm_ns):
+        if self.mode == "trailing":
+            self._advance_wm(wm_ns)
+            return
+        reach = (self.width_ns + 1) // 2  # the furthest row a centred window reads
+        self._drain_centred(wm_ns - reach)
+        self._advance_wm(wm_ns - reach)
+
+    def on_flush(self, src, end_ns):
+        if self.mode != "trailing" and self._pending:
+            self._drain_centred(self._pending[-1])
+        self.flush(end_ns)
+
+
+def paired_node(left_src, right_src, width_ns, mode, how, min_count=None):
+    """`paired` of two streams: their rows side by side, as for a + b,
+    then the window."""
+    window = PairedRollingNode(width_ns, mode, how, min_count)
+    BinaryAlignNode(left_src, right_src, "zip").connect(window)
+    return window
+
+
 class ExpandingZScoreNode(Node):
     """O(1)-per-tick expanding z-score via Welford's recurrence."""
 
@@ -729,7 +820,11 @@ class BinaryAlignNode(Node):
             has_r = t in self._rbuf
             vl = self._lbuf.pop(t, NAN)
             vr = self._rbuf.pop(t, NAN)
-            if has_l and has_r:
+            if self.op == "zip":
+                # The two values side by side, for `paired`: a side with
+                # no row here is missing.
+                self._emit(t, (vl, vr))
+            elif has_l and has_r:
                 self._emit(t, _binop(vl, vr, self.op))
             else:
                 self._emit(t, NAN)

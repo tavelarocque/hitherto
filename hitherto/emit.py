@@ -148,7 +148,7 @@ def kind_of(env, node):
         return kind_of(env, args[0])
     if f in ("clip", "where") and len(args) == 3:
         return wider(kind_of(env, args[0]), wider(kind_of(env, args[1]), kind_of(env, args[2])))
-    if f in ("asof", "fill", "gt", "ge", "lt", "le", "eq", "ne") and len(args) >= 2:
+    if f in ("asof", "fill", "paired", "gt", "ge", "lt", "le", "eq", "ne") and len(args) >= 2:
         return wider(kind_of(env, args[0]), kind_of(env, args[1]))
     if f == "as_of" and len(args) == 2:
         return kind_of(env, args[0])
@@ -220,6 +220,9 @@ def bound_of(env, node):
         return latest(bound_of(env, args[0]), latest(bound_of(env, args[1]), bound_of(env, args[2])))
     if f in ("gt", "ge", "lt", "le", "eq", "ne") and len(args) == 2:
         return latest(bound_of(env, args[0]), bound_of(env, args[1]))
+    # The rows of a + b, so as far as either reaches.
+    if f == "paired" and len(args) >= 2:
+        return latest(bound_of(env, args[0]), bound_of(env, args[1]))
     if f == "bar" and len(args) >= 3:
         at_start = len(args) == 4 and word(args[3]) == "at_start"
         width = duration_value(env.known, args[1])
@@ -246,7 +249,7 @@ def from_panel(env, node):
     f, args = node.text, node.children
     if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar", "across", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:
         return from_panel(env, args[0])
-    if f in ("gt", "ge", "lt", "le", "eq", "ne") and len(args) == 2:
+    if f in ("gt", "ge", "lt", "le", "eq", "ne", "paired") and len(args) >= 2:
         return from_panel(env, args[0]) or from_panel(env, args[1])
     if f in ("clip", "where") and len(args) == 3:
         return from_panel(env, args[0]) or from_panel(env, args[1]) or from_panel(env, args[2])
@@ -384,12 +387,15 @@ def call(env, node):
                     s(RECEIVER_STRENGTH), width, centre,
                     ", min_periods=" + least if least is not None and counted else "")
 
-            # A standard deviation goes through the runtime module, and so
-            # does a count with a minimum.
+            # A sum, a mean and a standard deviation go through the runtime
+            # module, which works each window out from its own rows; so does
+            # a count with a minimum.
             if how == "std":
                 return "hto_rt.rolling_std(%s)" % window(True)
             if how == "count" and least is not None:
                 return "hto_rt.rolling_count(%s, %s)" % (window(False), least)
+            if how in ("sum", "mean"):
+                return "hto_rt.rolling_%s(%s)" % (how, window(True))
             return window(True) + aggregate(how)
 
         return over(env, args[0], body)
@@ -419,6 +425,15 @@ def call(env, node):
         return "hto_rt.as_of(%s, %s)" % (expr_at(env, 0, args[0]), expr_at(env, 0, args[1]))
     if f == "latest_revision" and len(args) == 1:
         return "hto_rt.latest_revision(%s)" % expr_at(env, 0, args[0])
+    # Two series over a window: the runtime module lines them up as a + b
+    # would and works each window out from its own rows.
+    if f == "paired" and len(args) >= 5:
+        width = timedelta(duration_value(known, args[2]))
+        centre = ", centred=True" if word(args[3]) == "centred" else ""
+        least = ", at_least=" + number(args[5].text) if len(args) == 6 and args[5].kind == "number" else ""
+        how = word(args[4])
+        return over2(env, args[0], args[1],
+                     lambda a, b: 'hto_rt.paired(%s, %s, %s, "%s"%s%s)' % (a(0), b(0), width, how, centre, least))
     if f in ("zscore", "minmax") and len(args) == 2:
         return over(env, args[0], lambda s: 'hto_rt.%s(%s, "%s")' % (f, s(0), word(args[1])))
     if f == "ewm" and len(args) == 3:
@@ -461,7 +476,7 @@ def used_vars(node):
     f, args = node.text, node.children
     if f in ("shift", "lead", "rolling", "bar", "zscore", "minmax", "ewm", "present", "ever", "top", "latest_revision", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:
         return used_vars(args[0])
-    if f in ("asof", "as_of", "fill", "across", "gt", "ge", "lt", "le", "eq", "ne") and len(args) >= 2:
+    if f in ("asof", "as_of", "fill", "across", "paired", "gt", "ge", "lt", "le", "eq", "ne") and len(args) >= 2:
         return used_vars(args[0]) + used_vars(args[1])
     if f in ("clip", "where") and len(args) == 3:
         return used_vars(args[0]) + used_vars(args[1]) + used_vars(args[2])

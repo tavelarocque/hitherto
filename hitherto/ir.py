@@ -169,6 +169,28 @@ class _Lowerer:
                 lag,
                 from_panel=s.from_panel,
             )
+        if f == "paired":
+            aid = self.lower_expr(args[0])
+            bid = self.lower_expr(args[1])
+            a, b = self.get(aid), self.get(bid)
+            w_ns = self.dur_ns(args[2])
+            mode = emit.word(args[3])
+            how = emit.word(args[4])
+            min_c = int(args[5].text) if len(args) == 6 else None
+            kind = "panel" if "panel" in (a.kind, b.kind) else "stream"
+            lag = b.lag if checker.lag_at_most(a.lag, b.lag) else a.lag
+            if mode == "centred":
+                reach = -(-w_ns // 2) if a.grid is None else a.grid * ((w_ns // 2) // a.grid)
+                lag = checker.later(lag, reach)
+            return self.emit_node(
+                "paired",
+                (aid, bid),
+                {"width_ns": w_ns, "mode": mode, "how": how, "min_count": min_c},
+                kind,
+                a.grid,
+                lag,
+                from_panel=a.from_panel or b.from_panel,
+            )
         if f == "bar":
             sid = self.lower_expr(args[0])
             s = self.get(sid)

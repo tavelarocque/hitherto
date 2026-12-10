@@ -223,6 +223,27 @@ feature g = rolling(fill(b, 0), 3s, trailing, %(how)s, 3)
     for how in ("sum", "mean", "std", "min", "max", "count", "first", "last")
 ]
 
+# Two series over a window, in every aggregation: events and bars, both
+# modes, a series with itself, with one side moved, and minimum counts.
+FIXED += [
+    """input a : Stream[event, lag 0ms]
+input b : Stream[event, lag 0ms]
+input c : Stream[bar 1s, lag 0ms]
+input d : Stream[bar 1s, lag 0ms]
+label ab = paired(a, b, 3s, trailing, %(how)s)
+label self = paired(a, a, 3s, trailing, %(how)s)
+label cd = paired(c, d, 3s, trailing, %(how)s)
+label centred = paired(c, d, 4s, centred, %(how)s)
+label events = paired(a, b, 3s, centred, %(how)s, 3)
+feature back = paired(d, shift(c, 1s), 5s, trailing, %(how)s, 4)
+feature f = paired(shift(c, 2s), shift(d, 1s), 3s, centred, %(how)s)
+label wide = paired(c * 2, fill(d, 0), 60s, trailing, %(how)s, 999999999)
+label ahead = paired(lead(c, 1s), d, 2s, trailing, %(how)s)
+feature nested = paired(paired(c, d, 3s, trailing, %(how)s), c, 4s, trailing, %(how)s)
+""" % {"how": how}
+    for how in ("cov", "corr", "beta")
+]
+
 # The example programs that type check are run as well.
 for _name in ("pipeline.hto", "pipeline_carry.hto", "pipeline_fill.hto", "pipeline_enough.hto"):
     with open(os.path.join(ROOT, "examples", _name), encoding="utf-8") as _f:
@@ -367,6 +388,17 @@ label bars = bar(bar(lead(p, 1s), 5s, sum) + shift(bar(q, 5s, count), 10s), 10s,
 label one = bar(across(bar(q, 5s, sum), present(bar(p, 5s, count)), mean) + shift(across(bar(p, 5s, sum), present(bar(p, 5s, count)), sum), 15s), 10s, max)
 """,
 ]
+FIXED_PANELS.append("""input p : Panel[bar 1s, lag 0ms]
+input q : Panel[bar 1s, lag 0ms]
+input m : Stream[bar 1s, lag 0ms]
+let market = across(p, present(p), mean)
+feature beta = paired(p, m, 5s, trailing, beta)
+feature pq = paired(p, q, 4s, trailing, corr, 3)
+feature mp = paired(m, p, 4s, trailing, cov)
+label ahead = paired(p, market, 4s, centred, beta)
+feature residual = p - paired(p, market, 6s, trailing, beta) * market
+label reach = bar(paired(p, shift(q, 3s), 4s, trailing, cov), 5s, count)
+""")
 with open(os.path.join(ROOT, "examples", "many_stocks.hto"), encoding="utf-8") as _f:
     FIXED_PANELS.append(_f.read())
 
@@ -1307,6 +1339,49 @@ TEN_ROWS = [-1.533, 7.881, -3.354, -6.015, -8.62, -1.021, 3.899, 0.404, 0.42, 6.
 TEN_ROWS_SUM = -1.3229999999999986  # carried left to right; the exactly rounded sum ends in 88
 
 
+def check_infinite_windows():
+    """Trailing sums, means, spreads and `paired` on data with +inf and -inf.
+
+    The programs above set such data aside, because pandas' own windows
+    (min, max, centred ones) pass over infinite values. The runtime's own
+    trailing windows do not, and must give what exact arithmetic gives: a
+    window holding +inf has a sum and a mean of +inf, missing with -inf
+    there too, and a spread that is missing. One infinite value once made
+    every later window of its block missing, including windows it had
+    left.
+    """
+    rng = random.Random(41)
+    rows = 0
+    for trial in range(200):
+        n = rng.randint(1, 60)
+        seconds = sorted(rng.sample(range(1, 100_000), n))
+        values = [eval_ref.NAN if rng.random() < 0.1 else round(rng.gauss(0, 1), 2) for _ in seconds]
+        for _ in range(rng.randint(1, 3)):
+            values[rng.randrange(n)] = rng.choice([math.inf, -math.inf])
+        if trial % 9 == 0:
+            values = [math.inf] * n
+        other = [eval_ref.NAN if rng.random() < 0.1 else round(rng.gauss(0, 1), 2) for _ in seconds]
+        stream = [(BASE + ms * 10**6, v) for ms, v in zip(seconds, values)]
+        paired_with = [(t, v) for (t, _), v in zip(stream, other) if rng.random() < 0.8]
+        series = to_series(stream)
+        width = pd.Timedelta(("1s", "5s", "30s")[trial % 3])
+        windows = series.rolling(width, closed="right")
+        cases = [("rolling %s" % how, getattr(hto_rt, "rolling_" + how)(windows),
+                  eval_ref.rolling(stream, width.value, "trailing", how)) for how in ("sum", "mean", "std")]
+        cases += [("paired %s" % how, hto_rt.paired(series, to_series(paired_with), width, how),
+                   eval_ref.paired(stream, paired_with, width.value, "trailing", how)) for how in ("cov", "corr", "beta")]
+        for what, got, want in cases:
+            got = from_series(got)
+            if not same_stream(got, want, exact=False):
+                print("INFINITE VALUES: `%s` over %s differs from the reference" % (what, width))
+                print("  data:      " + show(stream, 12))
+                print("  generated: " + show(got, 12))
+                print("  reference: " + show(want, 12))
+                return False
+            rows += len(want)
+    return rows
+
+
 def check_bars_are_added_up_here():
     """The sum, mean and standard deviation of a bar are worked out by the
     runtime and not by pandas. Returns a sentence saying what was found,
@@ -1755,6 +1830,8 @@ def main():
         return 2
 
     if not check_runtime():
+        return 1
+    if not check_infinite_windows():
         return 1
     added_up = check_bars_are_added_up_here()
     if added_up is None:

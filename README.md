@@ -195,7 +195,7 @@ It also lints Jupyter notebooks (`.ipynb`) across cells (sanitizing magic/shell 
 
 A label is allowed to read the future, so the training rows beside a test fold read the same future prices the fold is scored on. `hitherto.PurgedSplit(program)` makes folds by time with those rows taken out, and works out how many from the program: how far its label reads ahead and how far its features read back. It plugs into scikit-learn as a `cv=`, and `check(X, train, test)` refuses any split, made anywhere, whose training rows read what the test labels read. `scripts/check_purged_cv.py` changes every input row in each test fold's stretch and requires every kept training row to come out the same.
 
-On the 200 stocks of 30 January 2020, a gradient-boosted model of `many_stocks.hto`'s features scores an out-of-sample IC of +0.051 under shuffled k-fold and +0.033 under `PurgedSplit` walk-forward, with R² +0.0016 against −0.0131. The walkthrough is [docs/40](docs/40-purged-cv.md).
+On the 200 stocks of 30 January 2020, a gradient-boosted model of `many_stocks.hto`'s features scores an out-of-sample IC of +0.051 under shuffled k-fold and +0.033 under `PurgedSplit` walk-forward, with R² +0.0016 against −0.0119. The walkthrough is [docs/40](docs/40-purged-cv.md).
 
 ## Try it
 
@@ -218,6 +218,8 @@ Every stream carries an availability lag in its type: how long after a row's tim
 | `rolling(s, w, trailing, f)` | Unchanged |
 | `rolling(s, w, centred, f)` | Lag plus half of w; on a bar grid, plus the whole bars that fit in half of w |
 | `rolling(s, w, MODE, f, n)` | The same as without the minimum count n |
+| `paired(a, b, w, trailing, h)` (same grid) | The larger of the two lags |
+| `paired(a, b, w, centred, h)` | The larger of the two lags plus half of w, as for `rolling` |
 | `bar(s, d, f)` | Unchanged, on the grid `bar d` |
 | `bar(s, d, f, at_start)` | Lag plus d, on the grid `bar d` |
 | `asof(a, b)` | The larger of the two lags, on the grid of a |
@@ -260,13 +262,14 @@ A panel is one stream for each symbol. Every function below takes a panel wherev
 
 In generated code a panel is a dict from symbol to pandas Series, and a universe a dict from symbol to the DatetimeIndex of the bars at which it is a member. Four things hold for panels that a single stream never needed. A symbol with no rows and a symbol that is not there are the same thing. Two panels are matched over every symbol either has. A stream that gives rows beside a panel, as in arithmetic, is cut for each symbol to start at that symbol's first row, and a stream a panel only reads, as in `asof(panel, stream)`, is read whole. And the bars of a panel, or of a stream made from one, run from each symbol's first row to a moment worked out from the end of the whole sample, not to where that symbol's rows or that panel's rows stop. Each of these is there because the more obvious definition let the future show through which rows exist. `docs/19-panels-that-run.md` has the cases, and `docs/20-real-stocks.md` the one real data corrected.
 
-Expressions are numbers, names, `+ - * /`, a leading minus, brackets, and calls to eleven functions.
+Expressions are numbers, names, `+ - * /`, a leading minus, brackets, and calls to thirteen functions.
 
 | Function | Meaning |
 | --- | --- |
 | `shift(s, d)` | Every row of s moved later by d |
 | `lead(s, d)` | Every row of s moved earlier by d |
 | `rolling(s, w, MODE, AGG)` | At each row, AGG over a window of width w. MODE is `trailing` or `centred`. A fifth argument, a whole number n, makes the result missing unless the window holds at least n values |
+| `paired(a, b, w, MODE, HOW)` | At each row of a or b, the covariance (`cov`), correlation (`corr`) or beta of a against b (`beta`) over the pairs in a window of width w: the rows where both have a value. MODE and a sixth argument n are as for `rolling`, with n counting pairs. Two event streams rarely share a timestamp, so put one on the other's clock with `asof` first |
 | `bar(s, d, AGG)` | One row per bar of width d, stamped at its end. A fourth argument `at_start` stamps the start |
 | `asof(a, b)` | At each row of a, the latest value of b at or before it. A third argument `forward` reads the next one |
 | `zscore(s, MODE)` | Each value less the mean, over the spread. MODE is `expanding` or `full_sample` |
@@ -285,7 +288,7 @@ A duration is not a number. `5s * 2` is an error, and a negative shift is writte
 
 The compiler was built in twenty steps, and each step had to pass the same four kinds of check before the next began.
 
-**Expect tests.** 198 of them, recording the exact output for small programs, including every error message.
+**Expect tests.** 201 of them, recording the exact output for small programs, including every error message.
 
 **Independent references.** The lexer, the parser and the type checker each have a second implementation in Python, written separately. The two are compared on thousands of random programs, valid and invalid, down to the position and text of every error. The code generator has a second implementation in Python too. That one is a port and not an independent design, and it has to write the same Python as the OCaml one, character for character, on every program.
 
@@ -298,6 +301,8 @@ It has also been run on real data: three symbol-days from NASDAQ TotalView-ITCH,
 The program for many stocks has been run on one real day of 200 NASDAQ stocks, chosen by a fixed rule to run from the least traded to the most. A hand-written version on one table agrees on all 31,363,813 output rows, the reference interpreter agrees on short stretches, and with the day changed after each of ten cut times, stocks stopping and vanishing among the changes, every row known by the cut stayed identical. `docs/20-real-stocks.md` has it, with a measurement of what a list of stocks made with hindsight knows.
 
 Compiled to standalone zero-crate Rust (`--backend rust`, `rustc -O`, single-threaded) and run on the same 200-stock NASDAQ TotalView-ITCH day (`scripts/bench_rust_panel.py`), `examples/many_stocks.hto` produces all 31,363,813 rows in 1.89 s best / 1.94 s median (16.62M rows/s) versus 3.64 s in pandas 3.1.1 and 7.76 s in Polars, with 0 NaN differences, bit-for-bit `0.00e+00` agreement on 6 of 7 outputs (`imbalance`, `excess`, `relative`, `vs_market`, `strength`, `fwd_ret`), and `6.76e-12` max relative difference on `momentum`.
+
+Since trailing sums, means and spreads were worked out from each window's own rows in Rust and C++ as in pandas (docs/43), all 7 outputs match pandas to the bit on all 31,363,813 rows, `momentum` included (`scripts/bench_rust_panel.py --verify`, on an Apple M5 Pro). `paired` compiles to Rust and C++ too, and `examples/market_beta.hto` on the same day matches pandas to the bit in both on all 301,412 output rows (`scripts/bench_market_beta_real_day.py`).
 
 Compiled to OCaml against Jane Street's `Incremental` (`--backend ocaml`, `dune build --profile release`, `core v0.17.2`, `incremental v0.17.0`) and replayed tick-by-tick over real `2020-01-30` NASDAQ TotalView-ITCH `MSFT` (`107,931` ticks, `scripts/bench_ocaml_incr.py`), `examples/pipeline_fill.hto` runs in 0.0863 s best / 0.1250 s median (1,250,576 ticks/s, 9.7x faster than the Python streaming engine at 0.8397 s / 128,541 ticks/s), with 0 NaN differences against pandas, bit-for-bit `0.00e+00` on `imbalance` (23,400 rows), and `4.73e-14` max abs / `1.05e-13` max rel diff on `momentum` (23,401 rows).
 
@@ -325,7 +330,7 @@ Programs with many stocks have run on one real day: the 200-stock check runs in 
 
 A universe built from the whole sample is refused in a feature. That is the only kind of survivorship caught. Which symbols a panel holds comes from the data and is outside the checker: a file of survivors gives a panel of survivors, and a universe input with a false declared lag is believed.
 
-Adding a bar up in the runtime costs time. On two million rows that step takes 0.2 to 0.4 seconds where pandas alone takes 0.03, and the day of 200 stocks runs in 8.3 seconds where it ran in 6.9. Rolling windows are still pandas' own. Those were tested for the same fault on pandas 3.1.1 and did not show it, which is not a promise about the next version.
+Adding a bar up in the runtime costs time. On two million rows that step takes 0.2 to 0.4 seconds where pandas alone takes 0.03, and the day of 200 stocks runs in 8.3 seconds where it ran in 6.9. Trailing rolling sums, means and spreads are worked out from each window's own rows (docs/41), so their last bits do not depend on data before the window; that costs about 45% on the 200-stock day. Centred windows are still pandas' own, `paired` ones included. The Polars and OCaml backends refuse a program that uses `paired`.
 
 How far a series reaches is worked out in 64-bit arithmetic that wraps round, in both generators. Two shifts of 292 years each would give a wrong moment. No run can reach it, since pandas refuses the first of those shifts with an overflow error.
 
@@ -368,6 +373,8 @@ python3 scripts/diff_itch.py        # the compiled pipelines on every exported d
 python3 scripts/demo_itch.py        # compile a pipeline and run it on a real day
 python3 scripts/export_panel.py     # write demo/data/panels/: 200 stocks of one day (needs the tape)
 python3 scripts/diff_panel.py       # the many-stocks program on those 200, checked five ways
+python3 scripts/check_beta_real_day.py          # market_beta.hto on those 200, by hand and with the day changed
+python3 scripts/bench_market_beta_real_day.py   # the same in Rust and C++, to the bit against pandas
 python3 scripts/demo_universe.py    # what a list of stocks made with hindsight knows
 python3 scripts/fair_baseline.py    # the same against looser honest lists, with a second route
 python3 scripts/shipped_leak.py     # the leak of four published strategies, on invented days (no tape needed)
@@ -397,6 +404,8 @@ The generated file defines one function, `run`, which takes a pandas Series inde
 `examples/pipeline_enough.hto` is the first program again, repaired a different way. Its spread needs ten returns, taken over a minute and, where a minute has too few, over ten minutes. On the thin stock where the first program gave infinite values, it gives none.
 
 `examples/many_stocks.hto` is the filled program with panels for inputs and one index stream beside them, followed by two universes built from the data and three features that compare stocks with `across`. It has been run on 200 real stocks.
+
+`examples/market_beta.hto` gives each stock's beta and correlation to the index over the last hour, from one-minute returns of carried prices, and the part of its return the market does not explain. It has been run on the same 200 stocks (docs/42).
 
 `examples/whole_day_universe.hto` makes three lists of active stocks from the same trades: active now, active so far today, and active at some point in the whole day. The third is refused in a feature. `scripts/demo_universe.py` measures what it knows that the other two do not, and `scripts/fair_baseline.py` repeats that with the honest lists given looser tests.
 
@@ -456,6 +465,8 @@ scripts/demo_itch.py  a pipeline, compiled and run on a real day
 scripts/export_panel.py  many stocks of one day from a tape, chosen by a fixed rule
 scripts/many_by_hand.py  the many-stocks program written by hand on one table
 scripts/diff_panel.py  the many-stocks program on real stocks, checked five ways
+scripts/check_beta_real_day.py  market_beta.hto on real stocks, by hand and with the day changed
+scripts/bench_market_beta_real_day.py  market_beta.hto in Rust and C++ on real stocks, to the bit
 scripts/demo_universe.py  what a list of stocks made with hindsight knows
 scripts/fair_baseline.py  the same at looser tests, with a second route and an interval
 scripts/shipped_leak.py  the leak of four published strategies, measured on invented days
@@ -510,6 +521,9 @@ LICENSE               MIT
 | `38-ocaml-incremental-panels.md` | Panels, universes, `top` and `across` in the OCaml `Incremental` backend, and version 0.7.0 |
 | `39-live-across.md` | Watermarks in the Python streaming backend, so `top` and `across` release each bar as soon as it is complete |
 | `40-purged-cv.md` | `PurgedSplit` and `reach`: cross-validation folds purged by how far the program's labels read ahead and its features read back, checked by changing each test fold's data |
+| `41-rolling-from-own-rows.md` | Trailing rolling sums, means and spreads worked out from each window's own rows, so k-fold is exact to the bit and a value does not depend on where the data starts |
+| `42-paired.md` | `paired`: covariance, correlation and beta of two series over one window, its lag and row rules, and betas on the 200-stock day, where one-second returns show the Epps effect |
+| `43-own-rows-in-rust-and-cpp.md` | The same own-rows arithmetic in the Rust and C++ backends, which now match pandas to the bit on trailing sums, means and spreads |
 
 ## Licence
 

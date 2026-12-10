@@ -30,6 +30,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 namespace hto_rt {
 
 inline constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
@@ -76,6 +80,27 @@ inline std::int64_t ceil_div_mul(std::int64_t ts, std::int64_t step) noexcept {
   std::int64_t r = ts % step;
   if (r < 0) r += step;
   return r == 0 ? ts : ts + (step - r);
+}
+
+inline std::int64_t block_of(std::int64_t t, std::int64_t w) noexcept {
+  // Matches Python `-(-t // w) - 1`: t in (k * w, (k + 1) * w] is in block k.
+  std::int64_t q = t / w;
+  std::int64_t r = t % w;
+  if (r < 0) {
+    r += w;
+    --q;
+  }
+  return r == 0 ? q - 1 : q;
+}
+
+inline double kahan_step(double& s, double& c, double v) noexcept {
+  // Matches pandas `Series.groupby(label).cumsum()`.
+  if (std::isnan(v)) return kNaN;
+  const double y = v - c;
+  const double t = s + y;
+  c = (t - s) - y;
+  s = t;
+  return t;
 }
 
 inline bool is_nan(double v) noexcept { return std::isnan(v); }
@@ -351,6 +376,312 @@ inline double slice_agg(const double* data, std::size_t len, std::string_view ho
   return kNaN;
 }
 
+inline Stream rolling_own_rows(const Stream& s, std::int64_t width_ns, std::string_view how,
+                               std::optional<std::size_t> min_count) {
+  const std::size_t n_rows = s.size();
+  if (n_rows == 0) return Stream::empty();
+  const std::size_t least = min_count.value_or(1);
+
+  Stream out;
+  out.ts = s.ts;
+  out.val.reserve(n_rows);
+
+  std::vector<std::size_t> prev_count_b;
+  std::vector<std::size_t> prev_up_b;
+  std::vector<std::size_t> prev_down_b;
+  std::vector<double> prev_sum_b;
+  std::vector<double> prev_qb;
+  std::vector<double> prev_min_b;
+  std::vector<double> prev_max_b;
+  double prev_c_b = 0.0;
+
+  bool has_prev = false;
+  bool prev_has_inf = false;
+  std::size_t prev_start = 0;
+  std::size_t prev_end = 0;
+  std::size_t left = 0;
+
+  const bool is_sum = (how == "sum");
+  const bool is_mean = (how == "mean");
+
+  std::size_t b_start = 0;
+  while (b_start < n_rows) {
+    const std::int64_t cur_blk = block_of(s.ts[b_start], width_ns);
+    std::size_t b_end = b_start + 1;
+    while (b_end < n_rows && block_of(s.ts[b_end], width_ns) == cur_blk) ++b_end;
+
+    const bool need_prev = has_prev && (s.ts[b_start] - width_ns < s.ts[prev_end - 1]);
+    if (need_prev) {
+      const std::size_t m = prev_end - prev_start;
+      prev_count_b.resize(m);
+      prev_sum_b.resize(m);
+      if (prev_has_inf) {
+        prev_up_b.resize(m);
+        prev_down_b.resize(m);
+      }
+      if (is_sum) {
+        std::size_t nb = 0, upb = 0, dnb = 0;
+        double sb = 0.0, csb = 0.0;
+        for (std::size_t k = m; k-- > 0;) {
+          const double v = s.val[prev_start + k];
+          double x = 0.0;
+          if (std::isfinite(v)) {
+            ++nb;
+            x = v;
+          } else if (v == kInf) {
+            ++upb;
+          } else if (v == -kInf) {
+            ++dnb;
+          }
+          prev_sum_b[k] = kahan_step(sb, csb, x);
+          prev_count_b[k] = nb;
+          if (prev_has_inf) {
+            prev_up_b[k] = upb;
+            prev_down_b[k] = dnb;
+          }
+        }
+      } else if (is_mean) {
+        prev_min_b.resize(m);
+        prev_max_b.resize(m);
+        std::size_t nb = 0, upb = 0, dnb = 0;
+        double sb = 0.0, csb = 0.0, lo = kInf, hi = -kInf;
+        for (std::size_t k = m; k-- > 0;) {
+          const double v = s.val[prev_start + k];
+          double x = 0.0;
+          if (std::isfinite(v)) {
+            ++nb;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+            x = v;
+          } else if (v == kInf) {
+            ++upb;
+          } else if (v == -kInf) {
+            ++dnb;
+          }
+          prev_sum_b[k] = kahan_step(sb, csb, x);
+          prev_count_b[k] = nb;
+          prev_min_b[k] = lo;
+          prev_max_b[k] = hi;
+          if (prev_has_inf) {
+            prev_up_b[k] = upb;
+            prev_down_b[k] = dnb;
+          }
+        }
+      } else {
+        prev_qb.resize(m);
+        prev_min_b.resize(m);
+        prev_max_b.resize(m);
+        bool has_cb = false;
+        double c_b = 0.0;
+        std::size_t nb = 0, upb = 0, dnb = 0;
+        double sb = 0.0, csb = 0.0, qb = 0.0, cqb = 0.0, lo = kInf, hi = -kInf;
+        for (std::size_t k = m; k-- > 0;) {
+          const double v = s.val[prev_start + k];
+          double yb = 0.0, yb2 = 0.0;
+          if (std::isfinite(v)) {
+            if (!has_cb) {
+              c_b = v;
+              has_cb = true;
+            }
+            ++nb;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+            yb = v - c_b;
+            yb2 = yb * yb;
+          } else if (v == kInf) {
+            ++upb;
+          } else if (v == -kInf) {
+            ++dnb;
+          }
+          prev_sum_b[k] = kahan_step(sb, csb, yb);
+          prev_qb[k] = kahan_step(qb, cqb, yb2);
+          prev_count_b[k] = nb;
+          prev_min_b[k] = lo;
+          prev_max_b[k] = hi;
+          if (prev_has_inf) {
+            prev_up_b[k] = upb;
+            prev_down_b[k] = dnb;
+          }
+        }
+        prev_c_b = c_b;
+      }
+    }
+
+    std::size_t cur_up = 0, cur_down = 0;
+
+    if (is_sum) {
+      std::size_t n2 = 0;
+      double s2_acc = 0.0, cs2 = 0.0;
+      for (std::size_t i = b_start; i < b_end; ++i) {
+        const std::int64_t cutoff = s.ts[i] - width_ns;
+        while (left <= i && s.ts[left] <= cutoff) ++left;
+        const double v = s.val[i];
+        double x = 0.0;
+        if (std::isfinite(v)) {
+          ++n2;
+          x = v;
+        } else if (v == kInf) {
+          ++cur_up;
+        } else if (v == -kInf) {
+          ++cur_down;
+        }
+        const double sum_f = kahan_step(s2_acc, cs2, x);
+        std::size_t n1 = 0, up1 = 0, dn1 = 0;
+        double part1 = 0.0;
+        if (left < b_start) {
+          const std::size_t k = left - prev_start;
+          n1 = prev_count_b[k];
+          part1 = prev_sum_b[k];
+          if (prev_has_inf) {
+            up1 = prev_up_b[k];
+            dn1 = prev_down_b[k];
+          }
+        }
+        const std::size_t n = n1 + n2;
+        const std::size_t up = up1 + cur_up;
+        const std::size_t down = dn1 + cur_down;
+        const std::size_t present = n + up + down;
+        double res = kNaN;
+        if (present >= least) {
+          if (up > 0 && down > 0) res = kNaN;
+          else if (up > 0) res = kInf;
+          else if (down > 0) res = -kInf;
+          else res = part1 + sum_f;
+        }
+        out.val.push_back(res);
+      }
+    } else if (is_mean) {
+      std::size_t n2 = 0;
+      double s2_acc = 0.0, cs2 = 0.0, lo_f = kInf, hi_f = -kInf;
+      for (std::size_t i = b_start; i < b_end; ++i) {
+        const std::int64_t cutoff = s.ts[i] - width_ns;
+        while (left <= i && s.ts[left] <= cutoff) ++left;
+        const double v = s.val[i];
+        double x = 0.0;
+        if (std::isfinite(v)) {
+          ++n2;
+          if (v < lo_f) lo_f = v;
+          if (v >= hi_f) hi_f = v;
+          x = v;
+        } else if (v == kInf) {
+          ++cur_up;
+        } else if (v == -kInf) {
+          ++cur_down;
+        }
+        const double sum_f = kahan_step(s2_acc, cs2, x);
+        std::size_t n1 = 0, up1 = 0, dn1 = 0;
+        double part1 = 0.0, lo = lo_f, hi = hi_f;
+        if (left < b_start) {
+          const std::size_t k = left - prev_start;
+          n1 = prev_count_b[k];
+          part1 = prev_sum_b[k];
+          if (prev_min_b[k] < lo) lo = prev_min_b[k];
+          if (prev_max_b[k] > hi) hi = prev_max_b[k];
+          if (prev_has_inf) {
+            up1 = prev_up_b[k];
+            dn1 = prev_down_b[k];
+          }
+        }
+        const std::size_t n = n1 + n2;
+        const std::size_t up = up1 + cur_up;
+        const std::size_t down = dn1 + cur_down;
+        const std::size_t present = n + up + down;
+        double res = kNaN;
+        if (present >= least) {
+          if (up > 0 && down > 0) res = kNaN;
+          else if (up > 0) res = kInf;
+          else if (down > 0) res = -kInf;
+          else if (present == 0) res = kNaN;
+          else if (lo == hi) res = hi;
+          else res = (part1 + sum_f) / static_cast<double>(present);
+        }
+        out.val.push_back(res);
+      }
+    } else {
+      bool has_cf = false;
+      double c_f = 0.0;
+      std::size_t n2 = 0;
+      double s2_acc = 0.0, cs2 = 0.0, q2_acc = 0.0, cq2 = 0.0, lo_f = kInf, hi_f = -kInf;
+      for (std::size_t i = b_start; i < b_end; ++i) {
+        const std::int64_t cutoff = s.ts[i] - width_ns;
+        while (left <= i && s.ts[left] <= cutoff) ++left;
+        const double v = s.val[i];
+        double yf = 0.0, yf2 = 0.0;
+        if (std::isfinite(v)) {
+          if (!has_cf) {
+            c_f = v;
+            has_cf = true;
+          }
+          ++n2;
+          if (v < lo_f) lo_f = v;
+          if (v > hi_f) hi_f = v;
+          yf = v - c_f;
+          yf2 = yf * yf;
+        } else if (v == kInf) {
+          ++cur_up;
+        } else if (v == -kInf) {
+          ++cur_down;
+        }
+        const double s2 = kahan_step(s2_acc, cs2, yf);
+        const double q2 = kahan_step(q2_acc, cq2, yf2);
+        std::size_t n1 = 0, up1 = 0, dn1 = 0;
+        double s1 = 0.0, q1 = 0.0, lo = lo_f, hi = hi_f;
+        if (left < b_start) {
+          const std::size_t k = left - prev_start;
+          n1 = prev_count_b[k];
+          s1 = prev_sum_b[k];
+          q1 = prev_qb[k];
+          if (prev_min_b[k] < lo) lo = prev_min_b[k];
+          if (prev_max_b[k] > hi) hi = prev_max_b[k];
+          if (prev_has_inf) {
+            up1 = prev_up_b[k];
+            dn1 = prev_down_b[k];
+          }
+        }
+        const std::size_t n = n1 + n2;
+        const std::size_t up = up1 + cur_up;
+        const std::size_t down = dn1 + cur_down;
+        const std::size_t present = n + up + down;
+        double res = kNaN;
+        if (present >= least) {
+          if (up + down > 0) {
+            if (n == 0 && ((up >= 2 && down == 0) || (down >= 2 && up == 0))) {
+              res = 0.0;
+            }
+          } else if (n >= 2) {
+            if (lo == hi) {
+              res = 0.0;
+            } else {
+              const double n1f = static_cast<double>(n1);
+              const double n2f = static_cast<double>(n2);
+              const double nf = static_cast<double>(n);
+              const double m2_1 = (n1 > 0) ? (q1 - (s1 * s1) / n1f) : 0.0;
+              const double m2_2 = (n2 > 0) ? (q2 - (s2 * s2) / n2f) : 0.0;
+              double term = 0.0;
+              if (n1 > 0 && n2 > 0) {
+                const double delta = (c_f - prev_c_b) + (s2 / n2f - s1 / n1f);
+                term = (((delta * delta) * n1f) * n2f) / nf;
+              }
+              const double joined = (m2_1 + m2_2) + term;
+              const double clamped = (joined <= 0.0) ? 0.0 : joined;
+              res = std::sqrt(clamped / static_cast<double>(n - 1));
+            }
+          }
+        }
+        out.val.push_back(res);
+      }
+    }
+
+    has_prev = true;
+    prev_has_inf = (cur_up + cur_down) > 0;
+    prev_start = b_start;
+    prev_end = b_end;
+    b_start = b_end;
+  }
+
+  return out;
+}
+
 inline Stream rolling(const Stream& s, std::int64_t width_ns, std::string_view mode,
                       std::string_view how, std::optional<std::size_t> min_count) {
   const std::size_t n_rows = s.size();
@@ -359,45 +690,20 @@ inline Stream rolling(const Stream& s, std::int64_t width_ns, std::string_view m
   out.val.reserve(n_rows);
 
   if (mode == "trailing") {
-    if (how == "count" || how == "sum") {
-      std::size_t left = 0, n_valid = 0, steps = 0;
-      double sum = 0.0;
+    if (how == "sum" || how == "mean" || how == "std") {
+      return rolling_own_rows(s, width_ns, how, min_count);
+    }
+    if (how == "count") {
+      std::size_t left = 0, n_valid = 0;
       for (std::size_t i = 0; i < n_rows; ++i) {
         const std::int64_t t = s.ts[i];
-        const double v_in = s.val[i];
-        if (!is_nan(v_in)) {
-          ++n_valid;
-          sum += v_in;
-        }
+        if (!is_nan(s.val[i])) ++n_valid;
         const std::int64_t cutoff = t - width_ns;
-        bool evicted = false;
         while (left <= i && s.ts[left] <= cutoff) {
-          const double v_out = s.val[left];
-          if (!is_nan(v_out)) {
-            --n_valid;
-            sum -= v_out;
-            evicted = true;
-          }
+          if (!is_nan(s.val[left])) --n_valid;
           ++left;
         }
-        if (evicted && how == "sum") {
-          ++steps;
-          if (steps >= std::max<std::size_t>(n_valid, 256) * 8) {
-            double exact = 0.0;
-            for (std::size_t k = left; k <= i; ++k) {
-              if (!is_nan(s.val[k])) exact += s.val[k];
-            }
-            sum = exact;
-            steps = 0;
-          }
-        }
-        if (how == "count") {
-          out.val.push_back((min_count && n_valid < *min_count) ? kNaN : static_cast<double>(n_valid));
-        } else if (n_valid == 0 || (min_count && n_valid < *min_count)) {
-          out.val.push_back(kNaN);
-        } else {
-          out.val.push_back(sum);
-        }
+        out.val.push_back((min_count && n_valid < *min_count) ? kNaN : static_cast<double>(n_valid));
       }
       return out;
     }
@@ -454,6 +760,370 @@ inline Stream rolling(const Stream& s, std::int64_t width_ns, std::string_view m
     out.val.push_back(slice_agg(s.val.data() + left, right - left, how, min_count));
   }
   return out;
+}
+
+enum class PairedAgg { Cov, Beta, Corr, Other };
+
+inline PairedAgg parse_paired_agg(std::string_view how) noexcept {
+  if (how == "cov") return PairedAgg::Cov;
+  if (how == "beta") return PairedAgg::Beta;
+  if (how == "corr") return PairedAgg::Corr;
+  return PairedAgg::Other;
+}
+
+inline double paired_finalize(std::size_t n, double cxy_in, double cxx_in, double cyy_in,
+                              bool flat_x, bool flat_y, PairedAgg agg) noexcept {
+  const double cxx = flat_x ? 0.0 : cxx_in;
+  const double cyy = flat_y ? 0.0 : cyy_in;
+  const double cxy = (flat_x || flat_y) ? 0.0 : cxy_in;
+  if (agg == PairedAgg::Cov) {
+    return cxy / static_cast<double>(n - 1);
+  }
+  if (agg == PairedAgg::Beta) {
+    return (cyy > 0.0) ? (cxy / cyy) : kNaN;
+  }
+  if (agg == PairedAgg::Corr) {
+    if (cxx > 0.0 && cyy > 0.0) {
+      const double r = cxy / std::sqrt(cxx * cyy);
+      if (n == 2) {
+        if (r > 0.0) return 1.0;
+        if (r < 0.0) return -1.0;
+        if (r == 0.0) return 0.0;
+        return kNaN;
+      }
+      if (r < -1.0) return -1.0;
+      if (r > 1.0) return 1.0;
+      return r;
+    }
+    return kNaN;
+  }
+  return kNaN;
+}
+
+struct AlignedPair {
+  std::vector<std::int64_t> ts;
+  std::vector<double> xs;
+  std::vector<double> ys;
+};
+
+inline AlignedPair align_outer(const Stream& a, const Stream& b) {
+  AlignedPair ap;
+  const std::size_t cap = std::max(a.size(), b.size());
+  ap.ts.reserve(cap);
+  ap.xs.reserve(cap);
+  ap.ys.reserve(cap);
+  std::size_t i = 0, j = 0;
+  while (i < a.size() && j < b.size()) {
+    if (a.ts[i] == b.ts[j]) {
+      ap.ts.push_back(a.ts[i]);
+      ap.xs.push_back(a.val[i]);
+      ap.ys.push_back(b.val[j]);
+      ++i;
+      ++j;
+    } else if (a.ts[i] < b.ts[j]) {
+      ap.ts.push_back(a.ts[i]);
+      ap.xs.push_back(a.val[i]);
+      ap.ys.push_back(kNaN);
+      ++i;
+    } else {
+      ap.ts.push_back(b.ts[j]);
+      ap.xs.push_back(kNaN);
+      ap.ys.push_back(b.val[j]);
+      ++j;
+    }
+  }
+  while (i < a.size()) {
+    ap.ts.push_back(a.ts[i]);
+    ap.xs.push_back(a.val[i]);
+    ap.ys.push_back(kNaN);
+    ++i;
+  }
+  while (j < b.size()) {
+    ap.ts.push_back(b.ts[j]);
+    ap.xs.push_back(kNaN);
+    ap.ys.push_back(b.val[j]);
+    ++j;
+  }
+  return ap;
+}
+
+inline Stream paired_trailing(AlignedPair ap, std::int64_t width_ns, PairedAgg agg,
+                              std::optional<std::size_t> min_count) {
+  const std::size_t n_rows = ap.ts.size();
+  if (n_rows == 0) return Stream::empty();
+  const std::size_t least = std::max<std::size_t>(2, min_count.value_or(2));
+  const bool need_xx = (agg == PairedAgg::Corr);
+  const bool need_yy = (agg == PairedAgg::Beta || agg == PairedAgg::Corr);
+
+  Stream out;
+  out.ts = std::move(ap.ts);
+  out.val.reserve(n_rows);
+  const auto& ts = out.ts;
+  const auto& xs = ap.xs;
+  const auto& ys = ap.ys;
+
+  std::vector<std::size_t> prev_n_b;
+  std::vector<std::size_t> prev_inf_b;
+  std::vector<double> prev_sx_b, prev_sy_b, prev_qxy_b, prev_qxx_b, prev_qyy_b;
+  std::vector<double> prev_minx_b, prev_maxx_b, prev_miny_b, prev_maxy_b;
+  double prev_cx_b = 0.0, prev_cy_b = 0.0;
+
+  bool has_prev = false;
+  bool prev_has_inf = false;
+  std::size_t prev_start = 0, prev_end = 0, left = 0;
+
+  std::size_t b_start = 0;
+  while (b_start < n_rows) {
+    const std::int64_t cur_blk = block_of(ts[b_start], width_ns);
+    std::size_t b_end = b_start + 1;
+    while (b_end < n_rows && block_of(ts[b_end], width_ns) == cur_blk) ++b_end;
+
+    const bool need_prev = has_prev && (ts[b_start] - width_ns < ts[prev_end - 1]);
+    if (need_prev) {
+      const std::size_t m = prev_end - prev_start;
+      prev_n_b.resize(m);
+      prev_sx_b.resize(m);
+      prev_sy_b.resize(m);
+      prev_qxy_b.resize(m);
+      if (need_xx) prev_qxx_b.resize(m);
+      if (need_yy) prev_qyy_b.resize(m);
+      prev_minx_b.resize(m);
+      prev_maxx_b.resize(m);
+      prev_miny_b.resize(m);
+      prev_maxy_b.resize(m);
+      if (prev_has_inf) prev_inf_b.resize(m);
+
+      bool has_cb = false;
+      double cx_b = 0.0, cy_b = 0.0;
+      std::size_t nb = 0, infb = 0;
+      double sxb = 0.0, csxb = 0.0, syb = 0.0, csyb = 0.0;
+      double qxyb = 0.0, cqxyb = 0.0, qxxb = 0.0, cqxxb = 0.0, qyyb = 0.0, cqyyb = 0.0;
+      double lox = kInf, hix = -kInf, loy = kInf, hiy = -kInf;
+
+      for (std::size_t k = m; k-- > 0;) {
+        const double x = xs[prev_start + k];
+        const double y = ys[prev_start + k];
+        double ub = 0.0, vb = 0.0, uvb = 0.0, uub = 0.0, vvb = 0.0;
+        if (std::isfinite(x) && std::isfinite(y)) {
+          if (!has_cb) {
+            cx_b = x;
+            cy_b = y;
+            has_cb = true;
+          }
+          ++nb;
+          if (x < lox) lox = x;
+          if (x > hix) hix = x;
+          if (y < loy) loy = y;
+          if (y > hiy) hiy = y;
+          ub = x - cx_b;
+          vb = y - cy_b;
+          uvb = ub * vb;
+          uub = ub * ub;
+          vvb = vb * vb;
+        } else if (!std::isnan(x) && !std::isnan(y)) {
+          ++infb;
+        }
+        prev_sx_b[k] = kahan_step(sxb, csxb, ub);
+        prev_sy_b[k] = kahan_step(syb, csyb, vb);
+        prev_qxy_b[k] = kahan_step(qxyb, cqxyb, uvb);
+        if (need_xx) prev_qxx_b[k] = kahan_step(qxxb, cqxxb, uub);
+        if (need_yy) prev_qyy_b[k] = kahan_step(qyyb, cqyyb, vvb);
+        prev_n_b[k] = nb;
+        prev_minx_b[k] = lox;
+        prev_maxx_b[k] = hix;
+        prev_miny_b[k] = loy;
+        prev_maxy_b[k] = hiy;
+        if (prev_has_inf) prev_inf_b[k] = infb;
+      }
+      prev_cx_b = cx_b;
+      prev_cy_b = cy_b;
+    }
+
+    std::size_t cur_inf = 0;
+    bool has_cf = false;
+    double cx_f = 0.0, cy_f = 0.0;
+    std::size_t n2 = 0;
+    double sx2_acc = 0.0, csx2 = 0.0, sy2_acc = 0.0, csy2 = 0.0;
+    double qxy2_acc = 0.0, cqxy2 = 0.0, qxx2_acc = 0.0, cqxx2 = 0.0, qyy2_acc = 0.0, cqyy2 = 0.0;
+    double lox_f = kInf, hix_f = -kInf, loy_f = kInf, hiy_f = -kInf;
+
+    for (std::size_t i = b_start; i < b_end; ++i) {
+      const std::int64_t cutoff = ts[i] - width_ns;
+      while (left <= i && ts[left] <= cutoff) ++left;
+      const double x = xs[i];
+      const double y = ys[i];
+      double uf = 0.0, vf = 0.0, uvf = 0.0, uuf = 0.0, vvf = 0.0;
+      if (std::isfinite(x) && std::isfinite(y)) {
+        if (!has_cf) {
+          cx_f = x;
+          cy_f = y;
+          has_cf = true;
+        }
+        ++n2;
+        if (x < lox_f) lox_f = x;
+        if (x > hix_f) hix_f = x;
+        if (y < loy_f) loy_f = y;
+        if (y > hiy_f) hiy_f = y;
+        uf = x - cx_f;
+        vf = y - cy_f;
+        uvf = uf * vf;
+        uuf = uf * uf;
+        vvf = vf * vf;
+      } else if (!std::isnan(x) && !std::isnan(y)) {
+        ++cur_inf;
+      }
+      const double sx2 = kahan_step(sx2_acc, csx2, uf);
+      const double sy2 = kahan_step(sy2_acc, csy2, vf);
+      const double qxy2 = kahan_step(qxy2_acc, cqxy2, uvf);
+      const double qxx2 = need_xx ? kahan_step(qxx2_acc, cqxx2, uuf) : 0.0;
+      const double qyy2 = need_yy ? kahan_step(qyy2_acc, cqyy2, vvf) : 0.0;
+
+      std::size_t n1 = 0, inf1 = 0;
+      double sx1 = 0.0, sy1 = 0.0, qxy1 = 0.0, qxx1 = 0.0, qyy1 = 0.0;
+      double lox = lox_f, hix = hix_f, loy = loy_f, hiy = hiy_f;
+      if (left < b_start) {
+        const std::size_t k = left - prev_start;
+        n1 = prev_n_b[k];
+        if (prev_has_inf) inf1 = prev_inf_b[k];
+        sx1 = prev_sx_b[k];
+        sy1 = prev_sy_b[k];
+        qxy1 = prev_qxy_b[k];
+        if (need_xx) qxx1 = prev_qxx_b[k];
+        if (need_yy) qyy1 = prev_qyy_b[k];
+        if (prev_minx_b[k] < lox) lox = prev_minx_b[k];
+        if (prev_maxx_b[k] > hix) hix = prev_maxx_b[k];
+        if (prev_miny_b[k] < loy) loy = prev_miny_b[k];
+        if (prev_maxy_b[k] > hiy) hiy = prev_maxy_b[k];
+      }
+
+      const std::size_t n = n1 + n2;
+      const std::size_t inf_cnt = inf1 + cur_inf;
+      if (inf_cnt > 0 || n < least) {
+        out.val.push_back(kNaN);
+        continue;
+      }
+      const double n1f = static_cast<double>(n1);
+      const double n2f = static_cast<double>(n2);
+      const double nf = static_cast<double>(n);
+      const bool both = (n1 > 0 && n2 > 0);
+      const double du = both ? ((cx_f - prev_cx_b) + (sx2 / n2f - sx1 / n1f)) : 0.0;
+      const double dv = both ? ((cy_f - prev_cy_b) + (sy2 / n2f - sy1 / n1f)) : 0.0;
+
+      const double mxy_1 = (n1 > 0) ? (qxy1 - (sx1 * sy1) / n1f) : 0.0;
+      const double mxy_2 = (n2 > 0) ? (qxy2 - (sx2 * sy2) / n2f) : 0.0;
+      const double term_xy = both ? ((((du * dv) * n1f) * n2f) / nf) : 0.0;
+      const double cxy = (mxy_1 + mxy_2) + term_xy;
+
+      double cxx = 0.0;
+      if (need_xx) {
+        const double mxx_1 = (n1 > 0) ? (qxx1 - (sx1 * sx1) / n1f) : 0.0;
+        const double mxx_2 = (n2 > 0) ? (qxx2 - (sx2 * sx2) / n2f) : 0.0;
+        const double term_xx = both ? ((((du * du) * n1f) * n2f) / nf) : 0.0;
+        cxx = (mxx_1 + mxx_2) + term_xx;
+      }
+
+      double cyy = 0.0;
+      if (need_yy) {
+        const double myy_1 = (n1 > 0) ? (qyy1 - (sy1 * sy1) / n1f) : 0.0;
+        const double myy_2 = (n2 > 0) ? (qyy2 - (sy2 * sy2) / n2f) : 0.0;
+        const double term_yy = both ? ((((dv * dv) * n1f) * n2f) / nf) : 0.0;
+        cyy = (myy_1 + myy_2) + term_yy;
+      }
+
+      out.val.push_back(paired_finalize(n, cxy, cxx, cyy, lox == hix, loy == hiy, agg));
+    }
+
+    has_prev = true;
+    prev_has_inf = (cur_inf > 0);
+    prev_start = b_start;
+    prev_end = b_end;
+    b_start = b_end;
+  }
+
+  return out;
+}
+
+inline Stream paired_centred(AlignedPair ap, std::int64_t width_ns, PairedAgg agg,
+                             std::optional<std::size_t> min_count) {
+  const std::size_t n_rows = ap.ts.size();
+  if (n_rows == 0) return Stream::empty();
+  const std::size_t least = std::max<std::size_t>(2, min_count.value_or(2));
+  const std::int64_t left_half = (width_ns / 2) + (width_ns & 1);
+  const std::int64_t right_half = width_ns / 2;
+
+  Stream out;
+  out.ts = std::move(ap.ts);
+  out.val.reserve(n_rows);
+  const auto& ts = out.ts;
+  const auto& xs = ap.xs;
+  const auto& ys = ap.ys;
+
+  std::size_t left = 0, right = 0;
+  for (std::size_t i = 0; i < n_rows; ++i) {
+    const std::int64_t t = ts[i];
+    const std::int64_t lo_excl = t - left_half;
+    const std::int64_t hi_incl = t + right_half;
+    while (left < n_rows && ts[left] <= lo_excl) ++left;
+    while (right < n_rows && ts[right] <= hi_incl) ++right;
+
+    std::size_t n = 0;
+    bool has_inf = false;
+    double x0 = 0.0, y0 = 0.0, sx = 0.0, sy = 0.0;
+    double lox = kInf, hix = -kInf, loy = kInf, hiy = -kInf;
+    for (std::size_t k = left; k < right; ++k) {
+      const double x = xs[k];
+      const double y = ys[k];
+      if (std::isfinite(x) && std::isfinite(y)) {
+        if (n == 0) {
+          x0 = x;
+          y0 = y;
+        }
+        ++n;
+        sx += x - x0;
+        sy += y - y0;
+        if (x < lox) lox = x;
+        if (x > hix) hix = x;
+        if (y < loy) loy = y;
+        if (y > hiy) hiy = y;
+      } else if (!std::isnan(x) && !std::isnan(y)) {
+        has_inf = true;
+        break;
+      }
+    }
+    if (has_inf || n < least) {
+      out.val.push_back(kNaN);
+      continue;
+    }
+    const double nf = static_cast<double>(n);
+    const double dmx = sx / nf;
+    const double dmy = sy / nf;
+    double cxy = 0.0, cxx = 0.0, cyy = 0.0;
+    for (std::size_t k = left; k < right; ++k) {
+      const double x = xs[k];
+      const double y = ys[k];
+      if (std::isfinite(x) && std::isfinite(y)) {
+        const double dx = (x - x0) - dmx;
+        const double dy = (y - y0) - dmy;
+        cxy += dx * dy;
+        cxx += dx * dx;
+        cyy += dy * dy;
+      }
+    }
+    out.val.push_back(paired_finalize(n, cxy, cxx, cyy, lox == hix, loy == hiy, agg));
+  }
+  return out;
+}
+
+inline Stream paired(const Stream& a, const Stream& b, std::int64_t width_ns,
+                     std::string_view mode, std::string_view how,
+                     std::optional<std::size_t> min_count) {
+  auto ap = align_outer(a, b);
+  if (ap.ts.empty()) return Stream::empty();
+  const PairedAgg agg = parse_paired_agg(how);
+  if (mode == "trailing") {
+    return paired_trailing(std::move(ap), width_ns, agg, min_count);
+  }
+  return paired_centred(std::move(ap), width_ns, agg, min_count);
 }
 
 inline Stream zscore(const Stream& s, std::string_view mode) {
@@ -1294,89 +1964,49 @@ class OnlineFillStream {
 class OnlineRolling {
  public:
   OnlineRolling(std::int64_t width_ns, std::string how, std::optional<std::size_t> min_count)
-      : width_ns_(width_ns), how_(std::move(how)), min_count_(min_count) {}
+      : width_ns_(width_ns),
+        how_(std::move(how)),
+        min_count_(min_count),
+        least_(min_count.value_or(1)),
+        agg_(parse_agg(how_)) {}
 
   void step(const Batch& in, Batch& out) {
     out.clear();
     if (in.empty()) return;
     out.reserve(in.size());
+    if (agg_ == Agg::Sum || agg_ == Agg::Mean || agg_ == Agg::Std) {
+      step_own_rows(in, out);
+      return;
+    }
     for (const Event& e : in) {
       win_.push_back(e);
-      if (!is_nan(e.value)) {
-        ++n_valid_;
-        running_sum_ += e.value;
-      }
+      if (!is_nan(e.value)) ++n_valid_;
       const std::int64_t cutoff = e.ts - width_ns_;
-      bool evicted = false;
       while (!win_.empty() && win_.front().ts <= cutoff) {
-        const Event old = win_.front();
+        if (!is_nan(win_.front().value)) --n_valid_;
         win_.pop_front();
-        if (!is_nan(old.value)) {
-          --n_valid_;
-          running_sum_ -= old.value;
-          evicted = true;
-        }
-      }
-      if (evicted && how_ == "sum") {
-        ++steps_;
-        if (steps_ >= std::max<std::size_t>(n_valid_, 256) * 8) {
-          double exact = 0.0;
-          for (const Event& x : win_) {
-            if (!is_nan(x.value)) exact += x.value;
-          }
-          running_sum_ = exact;
-          steps_ = 0;
-        }
       }
       double res = kNaN;
-      if (how_ == "count") {
+      if (agg_ == Agg::Count) {
         res = (min_count_ && n_valid_ < *min_count_) ? kNaN : static_cast<double>(n_valid_);
       } else if (n_valid_ > 0 && !(min_count_ && n_valid_ < *min_count_)) {
-        if (how_ == "sum") {
-          res = running_sum_;
-        } else if (how_ == "mean" || how_ == "std") {
-          double lo = kInf, hi = -kInf, acc = 0.0;
-          for (const Event& x : win_) {
-            if (!is_nan(x.value)) {
-              acc += x.value;
-              if (x.value < lo) lo = x.value;
-              if (x.value > hi) hi = x.value;
-            }
-          }
-          if (how_ == "mean") {
-            res = (lo == hi) ? lo : acc / static_cast<double>(n_valid_);
-          } else if (n_valid_ >= 2) {
-            if (lo == hi) {
-              res = 0.0;
-            } else {
-              const double mean = acc / static_cast<double>(n_valid_);
-              double ss = 0.0;
-              for (const Event& x : win_) {
-                if (!is_nan(x.value)) {
-                  const double d = x.value - mean;
-                  ss += d * d;
-                }
-              }
-              res = std::sqrt(std::max(0.0, ss / static_cast<double>(n_valid_ - 1)));
-            }
-          }
-        } else if (how_ == "min") {
+        if (agg_ == Agg::Min) {
           double lo = kInf;
           for (const Event& x : win_) {
             if (!is_nan(x.value) && x.value < lo) lo = x.value;
           }
           res = lo;
-        } else if (how_ == "max") {
+        } else if (agg_ == Agg::Max) {
           double hi = -kInf;
           for (const Event& x : win_) {
             if (!is_nan(x.value) && x.value > hi) hi = x.value;
           }
           res = hi;
-        } else if (how_ == "first") {
+        } else if (agg_ == Agg::First) {
           for (const Event& x : win_) {
             if (!is_nan(x.value)) { res = x.value; break; }
           }
-        } else if (how_ == "last") {
+        } else if (agg_ == Agg::Last) {
           for (auto it = win_.rbegin(); it != win_.rend(); ++it) {
             if (!is_nan(it->value)) { res = it->value; break; }
           }
@@ -1387,13 +2017,627 @@ class OnlineRolling {
   }
 
  private:
+  enum class Agg { Sum, Mean, Std, Count, Min, Max, First, Last, Other };
+
+  static Agg parse_agg(std::string_view how) noexcept {
+    if (how == "sum") return Agg::Sum;
+    if (how == "mean") return Agg::Mean;
+    if (how == "std") return Agg::Std;
+    if (how == "count") return Agg::Count;
+    if (how == "min") return Agg::Min;
+    if (how == "max") return Agg::Max;
+    if (how == "first") return Agg::First;
+    if (how == "last") return Agg::Last;
+    return Agg::Other;
+  }
+
+  void build_prev_from_cur() {
+    const std::size_t m = cur_block_.size();
+    prev_has_inf_ = (cur_up_ + cur_down_) > 0;
+    prev_ts_.resize(m);
+    prev_count_b_.resize(m);
+    prev_sum_b_.resize(m);
+    if (prev_has_inf_) {
+      prev_up_b_.resize(m);
+      prev_down_b_.resize(m);
+    }
+    if (agg_ == Agg::Sum) {
+      std::size_t nb = 0, upb = 0, dnb = 0;
+      double sb = 0.0, csb = 0.0;
+      for (std::size_t k = m; k-- > 0;) {
+        prev_ts_[k] = cur_block_[k].ts;
+        const double v = cur_block_[k].value;
+        double x = 0.0;
+        if (std::isfinite(v)) {
+          ++nb;
+          x = v;
+        } else if (v == kInf) {
+          ++upb;
+        } else if (v == -kInf) {
+          ++dnb;
+        }
+        prev_sum_b_[k] = kahan_step(sb, csb, x);
+        prev_count_b_[k] = nb;
+        if (prev_has_inf_) {
+          prev_up_b_[k] = upb;
+          prev_down_b_[k] = dnb;
+        }
+      }
+    } else if (agg_ == Agg::Mean) {
+      prev_min_b_.resize(m);
+      prev_max_b_.resize(m);
+      std::size_t nb = 0, upb = 0, dnb = 0;
+      double sb = 0.0, csb = 0.0, lo = kInf, hi = -kInf;
+      for (std::size_t k = m; k-- > 0;) {
+        prev_ts_[k] = cur_block_[k].ts;
+        const double v = cur_block_[k].value;
+        double x = 0.0;
+        if (std::isfinite(v)) {
+          ++nb;
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+          x = v;
+        } else if (v == kInf) {
+          ++upb;
+        } else if (v == -kInf) {
+          ++dnb;
+        }
+        prev_sum_b_[k] = kahan_step(sb, csb, x);
+        prev_count_b_[k] = nb;
+        prev_min_b_[k] = lo;
+        prev_max_b_[k] = hi;
+        if (prev_has_inf_) {
+          prev_up_b_[k] = upb;
+          prev_down_b_[k] = dnb;
+        }
+      }
+    } else {
+      prev_qb_.resize(m);
+      prev_min_b_.resize(m);
+      prev_max_b_.resize(m);
+      bool has_cb = false;
+      double c_b = 0.0;
+      std::size_t nb = 0, upb = 0, dnb = 0;
+      double sb = 0.0, csb = 0.0, qb = 0.0, cqb = 0.0, lo = kInf, hi = -kInf;
+      for (std::size_t k = m; k-- > 0;) {
+        prev_ts_[k] = cur_block_[k].ts;
+        const double v = cur_block_[k].value;
+        double yb = 0.0, yb2 = 0.0;
+        if (std::isfinite(v)) {
+          if (!has_cb) {
+            c_b = v;
+            has_cb = true;
+          }
+          ++nb;
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+          yb = v - c_b;
+          yb2 = yb * yb;
+        } else if (v == kInf) {
+          ++upb;
+        } else if (v == -kInf) {
+          ++dnb;
+        }
+        prev_sum_b_[k] = kahan_step(sb, csb, yb);
+        prev_qb_[k] = kahan_step(qb, cqb, yb2);
+        prev_count_b_[k] = nb;
+        prev_min_b_[k] = lo;
+        prev_max_b_[k] = hi;
+        if (prev_has_inf_) {
+          prev_up_b_[k] = upb;
+          prev_down_b_[k] = dnb;
+        }
+      }
+      prev_c_b_ = c_b;
+    }
+    prev_valid_ = true;
+    prev_pos_ = 0;
+  }
+
+  void reset_cur_block(std::int64_t blk) noexcept {
+    has_block_ = true;
+    cur_blk_ = blk;
+    cur_block_.clear();
+    has_cf_ = false;
+    c_f_ = 0.0;
+    n2_ = 0;
+    cur_up_ = 0;
+    cur_down_ = 0;
+    s2_acc_ = 0.0;
+    cs2_ = 0.0;
+    q2_acc_ = 0.0;
+    cq2_ = 0.0;
+    lo_f_ = kInf;
+    hi_f_ = -kInf;
+  }
+
+  void step_own_rows(const Batch& in, Batch& out) {
+    for (const Event& e : in) {
+      const std::int64_t blk = block_of(e.ts, width_ns_);
+      if (!has_block_ || blk != cur_blk_) {
+        if (has_block_ && blk == cur_blk_ + 1 && !cur_block_.empty() &&
+            (e.ts - width_ns_ < cur_block_.back().ts)) {
+          build_prev_from_cur();
+        } else {
+          prev_valid_ = false;
+          prev_pos_ = 0;
+          prev_ts_.clear();
+        }
+        reset_cur_block(blk);
+      }
+      cur_block_.push_back(e);
+
+      const std::int64_t cutoff = e.ts - width_ns_;
+      if (prev_valid_) {
+        while (prev_pos_ < prev_ts_.size() && prev_ts_[prev_pos_] <= cutoff) ++prev_pos_;
+        if (prev_pos_ >= prev_ts_.size()) prev_valid_ = false;
+      }
+      const bool earlier = prev_valid_;
+
+      const double v = e.value;
+      double res = kNaN;
+
+      if (agg_ == Agg::Sum) {
+        double x = 0.0;
+        if (std::isfinite(v)) {
+          ++n2_;
+          x = v;
+        } else if (v == kInf) {
+          ++cur_up_;
+        } else if (v == -kInf) {
+          ++cur_down_;
+        }
+        const double sum_f = kahan_step(s2_acc_, cs2_, x);
+        std::size_t n1 = 0, up1 = 0, dn1 = 0;
+        double part1 = 0.0;
+        if (earlier) {
+          const std::size_t k = prev_pos_;
+          n1 = prev_count_b_[k];
+          part1 = prev_sum_b_[k];
+          if (prev_has_inf_) {
+            up1 = prev_up_b_[k];
+            dn1 = prev_down_b_[k];
+          }
+        }
+        const std::size_t n = n1 + n2_;
+        const std::size_t up = up1 + cur_up_;
+        const std::size_t down = dn1 + cur_down_;
+        const std::size_t present = n + up + down;
+        if (present >= least_) {
+          if (up > 0 && down > 0) res = kNaN;
+          else if (up > 0) res = kInf;
+          else if (down > 0) res = -kInf;
+          else res = part1 + sum_f;
+        }
+      } else if (agg_ == Agg::Mean) {
+        double x = 0.0;
+        if (std::isfinite(v)) {
+          ++n2_;
+          if (v < lo_f_) lo_f_ = v;
+          if (v >= hi_f_) hi_f_ = v;
+          x = v;
+        } else if (v == kInf) {
+          ++cur_up_;
+        } else if (v == -kInf) {
+          ++cur_down_;
+        }
+        const double sum_f = kahan_step(s2_acc_, cs2_, x);
+        std::size_t n1 = 0, up1 = 0, dn1 = 0;
+        double part1 = 0.0, lo = lo_f_, hi = hi_f_;
+        if (earlier) {
+          const std::size_t k = prev_pos_;
+          n1 = prev_count_b_[k];
+          part1 = prev_sum_b_[k];
+          if (prev_min_b_[k] < lo) lo = prev_min_b_[k];
+          if (prev_max_b_[k] > hi) hi = prev_max_b_[k];
+          if (prev_has_inf_) {
+            up1 = prev_up_b_[k];
+            dn1 = prev_down_b_[k];
+          }
+        }
+        const std::size_t n = n1 + n2_;
+        const std::size_t up = up1 + cur_up_;
+        const std::size_t down = dn1 + cur_down_;
+        const std::size_t present = n + up + down;
+        if (present >= least_) {
+          if (up > 0 && down > 0) res = kNaN;
+          else if (up > 0) res = kInf;
+          else if (down > 0) res = -kInf;
+          else if (present == 0) res = kNaN;
+          else if (lo == hi) res = hi;
+          else res = (part1 + sum_f) / static_cast<double>(present);
+        }
+      } else {
+        double yf = 0.0, yf2 = 0.0;
+        if (std::isfinite(v)) {
+          if (!has_cf_) {
+            c_f_ = v;
+            has_cf_ = true;
+          }
+          ++n2_;
+          if (v < lo_f_) lo_f_ = v;
+          if (v > hi_f_) hi_f_ = v;
+          yf = v - c_f_;
+          yf2 = yf * yf;
+        } else if (v == kInf) {
+          ++cur_up_;
+        } else if (v == -kInf) {
+          ++cur_down_;
+        }
+        const double s2 = kahan_step(s2_acc_, cs2_, yf);
+        const double q2 = kahan_step(q2_acc_, cq2_, yf2);
+        std::size_t n1 = 0, up1 = 0, dn1 = 0;
+        double s1 = 0.0, q1 = 0.0, lo = lo_f_, hi = hi_f_;
+        if (earlier) {
+          const std::size_t k = prev_pos_;
+          n1 = prev_count_b_[k];
+          s1 = prev_sum_b_[k];
+          q1 = prev_qb_[k];
+          if (prev_min_b_[k] < lo) lo = prev_min_b_[k];
+          if (prev_max_b_[k] > hi) hi = prev_max_b_[k];
+          if (prev_has_inf_) {
+            up1 = prev_up_b_[k];
+            dn1 = prev_down_b_[k];
+          }
+        }
+        const std::size_t n = n1 + n2_;
+        const std::size_t up = up1 + cur_up_;
+        const std::size_t down = dn1 + cur_down_;
+        const std::size_t present = n + up + down;
+        if (present >= least_) {
+          if (up + down > 0) {
+            if (n == 0 && ((up >= 2 && down == 0) || (down >= 2 && up == 0))) {
+              res = 0.0;
+            }
+          } else if (n >= 2) {
+            if (lo == hi) {
+              res = 0.0;
+            } else {
+              const double n1f = static_cast<double>(n1);
+              const double n2f = static_cast<double>(n2_);
+              const double nf = static_cast<double>(n);
+              const double m2_1 = (n1 > 0) ? (q1 - (s1 * s1) / n1f) : 0.0;
+              const double m2_2 = (n2_ > 0) ? (q2 - (s2 * s2) / n2f) : 0.0;
+              double term = 0.0;
+              if (n1 > 0 && n2_ > 0) {
+                const double delta = (c_f_ - prev_c_b_) + (s2 / n2f - s1 / n1f);
+                term = (((delta * delta) * n1f) * n2f) / nf;
+              }
+              const double joined = (m2_1 + m2_2) + term;
+              const double clamped = (joined <= 0.0) ? 0.0 : joined;
+              res = std::sqrt(clamped / static_cast<double>(n - 1));
+            }
+          }
+        }
+      }
+      out.push_back({e.ts, res});
+    }
+  }
+
   std::int64_t width_ns_;
   std::string how_;
   std::optional<std::size_t> min_count_;
+  std::size_t least_;
+  Agg agg_;
+
+  // State for count/min/max/first/last
   std::deque<Event> win_;
   std::size_t n_valid_ = 0;
-  double running_sum_ = 0.0;
-  std::size_t steps_ = 0;
+
+  // State for block-based own-rows sum/mean/std
+  bool has_block_ = false;
+  std::int64_t cur_blk_ = 0;
+  std::vector<Event> cur_block_;
+  bool has_cf_ = false;
+  double c_f_ = 0.0;
+  std::size_t n2_ = 0;
+  std::size_t cur_up_ = 0;
+  std::size_t cur_down_ = 0;
+  double s2_acc_ = 0.0;
+  double cs2_ = 0.0;
+  double q2_acc_ = 0.0;
+  double cq2_ = 0.0;
+  double lo_f_ = kInf;
+  double hi_f_ = -kInf;
+
+  bool prev_valid_ = false;
+  bool prev_has_inf_ = false;
+  std::size_t prev_pos_ = 0;
+  double prev_c_b_ = 0.0;
+  std::vector<std::int64_t> prev_ts_;
+  std::vector<std::size_t> prev_count_b_;
+  std::vector<std::size_t> prev_up_b_;
+  std::vector<std::size_t> prev_down_b_;
+  std::vector<double> prev_sum_b_;
+  std::vector<double> prev_qb_;
+  std::vector<double> prev_min_b_;
+  std::vector<double> prev_max_b_;
+};
+
+class OnlinePaired {
+ public:
+  OnlinePaired(std::int64_t width_ns, std::string how, std::optional<std::size_t> min_count)
+      : width_ns_(width_ns),
+        least_(std::max<std::size_t>(2, min_count.value_or(2))),
+        agg_(parse_paired_agg(how)),
+        need_xx_(agg_ == PairedAgg::Corr),
+        need_yy_(agg_ == PairedAgg::Beta || agg_ == PairedAgg::Corr) {}
+
+  void step(const Batch& ea, const Batch& eb, bool flush, Batch& out) {
+    out.clear();
+    for (const Event& e : ea) {
+      if (!has_max_a_ || e.ts > max_a_) {
+        max_a_ = e.ts;
+        has_max_a_ = true;
+      }
+      qa_.push_back(e);
+    }
+    for (const Event& e : eb) {
+      if (!has_max_b_ || e.ts > max_b_) {
+        max_b_ = e.ts;
+        has_max_b_ = true;
+      }
+      qb_.push_back(e);
+    }
+    while (true) {
+      if (!qa_.empty() && !qb_.empty()) {
+        const Event& x = qa_.front();
+        const Event& y = qb_.front();
+        if (x.ts == y.ts) {
+          push_pair(x.ts, x.value, y.value, out);
+          qa_.pop_front();
+          qb_.pop_front();
+        } else if (x.ts < y.ts) {
+          push_pair(x.ts, x.value, kNaN, out);
+          qa_.pop_front();
+        } else {
+          push_pair(y.ts, kNaN, y.value, out);
+          qb_.pop_front();
+        }
+      } else if (!qa_.empty() && (flush || (has_max_b_ && qa_.front().ts < max_b_))) {
+        push_pair(qa_.front().ts, qa_.front().value, kNaN, out);
+        qa_.pop_front();
+      } else if (!qb_.empty() && (flush || (has_max_a_ && qb_.front().ts < max_a_))) {
+        push_pair(qb_.front().ts, kNaN, qb_.front().value, out);
+        qb_.pop_front();
+      } else {
+        break;
+      }
+    }
+  }
+
+ private:
+  struct PairEvent {
+    std::int64_t ts;
+    double x;
+    double y;
+  };
+
+  void build_prev_from_cur() {
+    const std::size_t m = cur_block_.size();
+    prev_has_inf_ = (cur_inf_ > 0);
+    prev_ts_.resize(m);
+    prev_n_b_.resize(m);
+    prev_sx_b_.resize(m);
+    prev_sy_b_.resize(m);
+    prev_qxy_b_.resize(m);
+    if (need_xx_) prev_qxx_b_.resize(m);
+    if (need_yy_) prev_qyy_b_.resize(m);
+    prev_minx_b_.resize(m);
+    prev_maxx_b_.resize(m);
+    prev_miny_b_.resize(m);
+    prev_maxy_b_.resize(m);
+    if (prev_has_inf_) prev_inf_b_.resize(m);
+
+    bool has_cb = false;
+    double cx_b = 0.0, cy_b = 0.0;
+    std::size_t nb = 0, infb = 0;
+    double sxb = 0.0, csxb = 0.0, syb = 0.0, csyb = 0.0;
+    double qxyb = 0.0, cqxyb = 0.0, qxxb = 0.0, cqxxb = 0.0, qyyb = 0.0, cqyyb = 0.0;
+    double lox = kInf, hix = -kInf, loy = kInf, hiy = -kInf;
+
+    for (std::size_t k = m; k-- > 0;) {
+      prev_ts_[k] = cur_block_[k].ts;
+      const double x = cur_block_[k].x;
+      const double y = cur_block_[k].y;
+      double ub = 0.0, vb = 0.0, uvb = 0.0, uub = 0.0, vvb = 0.0;
+      if (std::isfinite(x) && std::isfinite(y)) {
+        if (!has_cb) {
+          cx_b = x;
+          cy_b = y;
+          has_cb = true;
+        }
+        ++nb;
+        if (x < lox) lox = x;
+        if (x > hix) hix = x;
+        if (y < loy) loy = y;
+        if (y > hiy) hiy = y;
+        ub = x - cx_b;
+        vb = y - cy_b;
+        uvb = ub * vb;
+        uub = ub * ub;
+        vvb = vb * vb;
+      } else if (!std::isnan(x) && !std::isnan(y)) {
+        ++infb;
+      }
+      prev_sx_b_[k] = kahan_step(sxb, csxb, ub);
+      prev_sy_b_[k] = kahan_step(syb, csyb, vb);
+      prev_qxy_b_[k] = kahan_step(qxyb, cqxyb, uvb);
+      if (need_xx_) prev_qxx_b_[k] = kahan_step(qxxb, cqxxb, uub);
+      if (need_yy_) prev_qyy_b_[k] = kahan_step(qyyb, cqyyb, vvb);
+      prev_n_b_[k] = nb;
+      prev_minx_b_[k] = lox;
+      prev_maxx_b_[k] = hix;
+      prev_miny_b_[k] = loy;
+      prev_maxy_b_[k] = hiy;
+      if (prev_has_inf_) prev_inf_b_[k] = infb;
+    }
+    prev_cx_b_ = cx_b;
+    prev_cy_b_ = cy_b;
+    prev_valid_ = true;
+    prev_pos_ = 0;
+  }
+
+  void reset_cur_block(std::int64_t blk) noexcept {
+    has_block_ = true;
+    cur_blk_ = blk;
+    cur_block_.clear();
+    has_cf_ = false;
+    cx_f_ = 0.0;
+    cy_f_ = 0.0;
+    n2_ = 0;
+    cur_inf_ = 0;
+    sx2_acc_ = 0.0;
+    csx2_ = 0.0;
+    sy2_acc_ = 0.0;
+    csy2_ = 0.0;
+    qxy2_acc_ = 0.0;
+    cqxy2_ = 0.0;
+    qxx2_acc_ = 0.0;
+    cqxx2_ = 0.0;
+    qyy2_acc_ = 0.0;
+    cqyy2_ = 0.0;
+    lox_f_ = kInf;
+    hix_f_ = -kInf;
+    loy_f_ = kInf;
+    hiy_f_ = -kInf;
+  }
+
+  void push_pair(std::int64_t ts, double x, double y, Batch& out) {
+    const std::int64_t blk = block_of(ts, width_ns_);
+    if (!has_block_ || blk != cur_blk_) {
+      if (has_block_ && blk == cur_blk_ + 1 && !cur_block_.empty() &&
+          (ts - width_ns_ < cur_block_.back().ts)) {
+        build_prev_from_cur();
+      } else {
+        prev_valid_ = false;
+        prev_pos_ = 0;
+        prev_ts_.clear();
+      }
+      reset_cur_block(blk);
+    }
+    cur_block_.push_back({ts, x, y});
+
+    const std::int64_t cutoff = ts - width_ns_;
+    if (prev_valid_) {
+      while (prev_pos_ < prev_ts_.size() && prev_ts_[prev_pos_] <= cutoff) ++prev_pos_;
+      if (prev_pos_ >= prev_ts_.size()) prev_valid_ = false;
+    }
+
+    double uf = 0.0, vf = 0.0, uvf = 0.0, uuf = 0.0, vvf = 0.0;
+    if (std::isfinite(x) && std::isfinite(y)) {
+      if (!has_cf_) {
+        cx_f_ = x;
+        cy_f_ = y;
+        has_cf_ = true;
+      }
+      ++n2_;
+      if (x < lox_f_) lox_f_ = x;
+      if (x > hix_f_) hix_f_ = x;
+      if (y < loy_f_) loy_f_ = y;
+      if (y > hiy_f_) hiy_f_ = y;
+      uf = x - cx_f_;
+      vf = y - cy_f_;
+      uvf = uf * vf;
+      uuf = uf * uf;
+      vvf = vf * vf;
+    } else if (!std::isnan(x) && !std::isnan(y)) {
+      ++cur_inf_;
+    }
+
+    const double sx2 = kahan_step(sx2_acc_, csx2_, uf);
+    const double sy2 = kahan_step(sy2_acc_, csy2_, vf);
+    const double qxy2 = kahan_step(qxy2_acc_, cqxy2_, uvf);
+    const double qxx2 = need_xx_ ? kahan_step(qxx2_acc_, cqxx2_, uuf) : 0.0;
+    const double qyy2 = need_yy_ ? kahan_step(qyy2_acc_, cqyy2_, vvf) : 0.0;
+
+    std::size_t n1 = 0, inf1 = 0;
+    double sx1 = 0.0, sy1 = 0.0, qxy1 = 0.0, qxx1 = 0.0, qyy1 = 0.0;
+    double lox = lox_f_, hix = hix_f_, loy = loy_f_, hiy = hiy_f_;
+    if (prev_valid_) {
+      const std::size_t k = prev_pos_;
+      n1 = prev_n_b_[k];
+      if (prev_has_inf_) inf1 = prev_inf_b_[k];
+      sx1 = prev_sx_b_[k];
+      sy1 = prev_sy_b_[k];
+      qxy1 = prev_qxy_b_[k];
+      if (need_xx_) qxx1 = prev_qxx_b_[k];
+      if (need_yy_) qyy1 = prev_qyy_b_[k];
+      if (prev_minx_b_[k] < lox) lox = prev_minx_b_[k];
+      if (prev_maxx_b_[k] > hix) hix = prev_maxx_b_[k];
+      if (prev_miny_b_[k] < loy) loy = prev_miny_b_[k];
+      if (prev_maxy_b_[k] > hiy) hiy = prev_maxy_b_[k];
+    }
+
+    const std::size_t n = n1 + n2_;
+    const std::size_t inf_cnt = inf1 + cur_inf_;
+    if (inf_cnt > 0 || n < least_) {
+      out.push_back({ts, kNaN});
+      return;
+    }
+    const double n1f = static_cast<double>(n1);
+    const double n2f = static_cast<double>(n2_);
+    const double nf = static_cast<double>(n);
+    const bool both = (n1 > 0 && n2_ > 0);
+    const double du = both ? ((cx_f_ - prev_cx_b_) + (sx2 / n2f - sx1 / n1f)) : 0.0;
+    const double dv = both ? ((cy_f_ - prev_cy_b_) + (sy2 / n2f - sy1 / n1f)) : 0.0;
+
+    const double mxy_1 = (n1 > 0) ? (qxy1 - (sx1 * sy1) / n1f) : 0.0;
+    const double mxy_2 = (n2_ > 0) ? (qxy2 - (sx2 * sy2) / n2f) : 0.0;
+    const double term_xy = both ? ((((du * dv) * n1f) * n2f) / nf) : 0.0;
+    const double cxy = (mxy_1 + mxy_2) + term_xy;
+
+    double cxx = 0.0;
+    if (need_xx_) {
+      const double mxx_1 = (n1 > 0) ? (qxx1 - (sx1 * sx1) / n1f) : 0.0;
+      const double mxx_2 = (n2_ > 0) ? (qxx2 - (sx2 * sx2) / n2f) : 0.0;
+      const double term_xx = both ? ((((du * du) * n1f) * n2f) / nf) : 0.0;
+      cxx = (mxx_1 + mxx_2) + term_xx;
+    }
+
+    double cyy = 0.0;
+    if (need_yy_) {
+      const double myy_1 = (n1 > 0) ? (qyy1 - (sy1 * sy1) / n1f) : 0.0;
+      const double myy_2 = (n2_ > 0) ? (qyy2 - (sy2 * sy2) / n2f) : 0.0;
+      const double term_yy = both ? ((((dv * dv) * n1f) * n2f) / nf) : 0.0;
+      cyy = (myy_1 + myy_2) + term_yy;
+    }
+
+    out.push_back({ts, paired_finalize(n, cxy, cxx, cyy, lox == hix, loy == hiy, agg_)});
+  }
+
+  std::int64_t width_ns_;
+  std::size_t least_;
+  PairedAgg agg_;
+  bool need_xx_;
+  bool need_yy_;
+
+  std::deque<Event> qa_, qb_;
+  bool has_max_a_ = false;
+  bool has_max_b_ = false;
+  std::int64_t max_a_ = 0;
+  std::int64_t max_b_ = 0;
+
+  bool has_block_ = false;
+  std::int64_t cur_blk_ = 0;
+  std::vector<PairEvent> cur_block_;
+  bool has_cf_ = false;
+  double cx_f_ = 0.0, cy_f_ = 0.0;
+  std::size_t n2_ = 0;
+  std::size_t cur_inf_ = 0;
+  double sx2_acc_ = 0.0, csx2_ = 0.0, sy2_acc_ = 0.0, csy2_ = 0.0;
+  double qxy2_acc_ = 0.0, cqxy2_ = 0.0, qxx2_acc_ = 0.0, cqxx2_ = 0.0, qyy2_acc_ = 0.0, cqyy2_ = 0.0;
+  double lox_f_ = kInf, hix_f_ = -kInf, loy_f_ = kInf, hiy_f_ = -kInf;
+
+  bool prev_valid_ = false;
+  bool prev_has_inf_ = false;
+  std::size_t prev_pos_ = 0;
+  double prev_cx_b_ = 0.0, prev_cy_b_ = 0.0;
+  std::vector<std::int64_t> prev_ts_;
+  std::vector<std::size_t> prev_n_b_;
+  std::vector<std::size_t> prev_inf_b_;
+  std::vector<double> prev_sx_b_, prev_sy_b_, prev_qxy_b_, prev_qxx_b_, prev_qyy_b_;
+  std::vector<double> prev_minx_b_, prev_maxx_b_, prev_miny_b_, prev_maxy_b_;
 };
 
 class OnlineEwm {

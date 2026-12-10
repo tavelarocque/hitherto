@@ -42,6 +42,7 @@ AMOUNTS = ["0s", "1ns", "1ms", "5ms", "250ms", "1s", "1s", "30s", "1min", "92233
 WINDOWS = ["1ns", "3ns", "2ms", "5ms", "1s", "10s", "30s", "60s", "1min", "5min", "9223372036s"]
 WIDTHS = ["1s", "1s", "1s", "2s", "3s", "5s", "60s", "1min", "500ms", "5min"]
 AGGREGATIONS = ["sum", "mean", "std", "min", "max", "first", "last", "count"]
+PAIR_AGGS = ["cov", "corr", "beta"]
 OPS = ["+", "-", "*", "/"]
 ACROSS_MODES = ["rank", "demean", "zscore", "mean", "sum", "count"]
 ONE_NUMBER_PER_BAR = ("mean", "sum", "count")
@@ -436,6 +437,23 @@ def stream_expr(rng, scope, depth, grid=ANY):
             other, _ = stream_expr(rng, scope, depth - 1, same)
             return "fill(%s, %s)" % (inner, other), g
         return "fill(%s, %s)" % (inner, num_expr(rng, scope)), g
+    if roll < 0.95:  # paired
+        left, g = stream_expr(rng, scope, depth - 1, grid)
+        same = g if g != UNSURE and rng.random() < 0.90 else ANY
+        right, _ = stream_expr(rng, scope, depth - 1, same)
+        window = bar_multiple(rng, g, [1, 2, 3, 4, 10, 60]) or duration_expr(rng, scope, WINDOWS)[0]
+        mode = word(rng, ["trailing", "trailing", "centred"], ["centered", "beta", "5s", "nobody"])
+        how = word(rng, PAIR_AGGS, ["sum", "std", "correlation", "1", name or "x"])
+        slip = rng.random()
+        if slip < 0.03:
+            return "paired(%s, %s, %s, %s)" % (left, right, window, mode), g
+        if slip < 0.06:
+            return "paired(%s, %s, %s)" % (left, window, how), g
+        if slip < 0.20:
+            least = ", " + rng.choice(["2", "3", "10", "999999999", "0", "1.5", "5s", "trailing", "2, 2"])
+        else:
+            least = ""
+        return "paired(%s, %s, %s, %s, %s%s)" % (left, right, window, mode, how, least), g
     if roll < 0.955:
         inner, g = stream_expr(rng, scope, depth - 1, grid)
         return "(%s)" % inner, g
@@ -466,6 +484,12 @@ def stream_expr(rng, scope, depth, grid=ANY):
         "rolling(1, 1s, trailing, sum)",
         "rolling(%s, 1s, trailing, sum, 0)" % other,
         "rolling(%s, 1s, trailing, sum, 2, 2)" % other,
+        "paired(%s, 1, 1s, trailing, cov)" % other,
+        "paired(%s, %s, 5s, trailing, mean)" % (other, other),
+        "paired(%s, %s, 0s, centred, corr)" % (other, other),
+        "paired(%s, %s, %s, trailing, beta)" % (other, other, other),
+        "paired(%s, %s, 5s, trailing, cov, 0)" % (other, other),
+        "paired(%s, %s, 5s, centred, corr, 1.5)" % (other, other),
         "fill(%s, %s, %s)" % (other, other, other),
         "bar(1s, 1s, sum)",
     ])

@@ -243,9 +243,21 @@ def rolling_std(windows):
     came before, so the same program could give a value on one machine
     and a missing value on another once something is divided by it.
     """
-    spread = windows.std()
-    constant = (windows.max() == windows.min()) & (windows.count() >= 2)
+    spread = _own_rows(windows, "std")
+    constant = (windows.max() == windows.min()) & (windows.count() >= 2) & ~_holds_infinity(windows)
     return spread.mask(constant, 0.0)
+
+
+def _holds_infinity(windows):
+    """Whether each window of a pandas rolling object holds +inf or -inf.
+    pandas' rolling max and min pass over them, so a window of 2 and inf
+    would otherwise look as if all its values were the same."""
+    values = windows.obj.to_numpy(dtype="float64")
+    infinite = np.isinf(values)
+    if not infinite.any():
+        return np.zeros(len(values), dtype=bool)
+    counted = pd.Series(infinite.astype("float64"), index=windows.obj.index)
+    return (counted.rolling(windows.window, center=windows.center, closed="right").sum() > 0).to_numpy()
 
 
 def rolling_count(windows, at_least):
@@ -258,6 +270,302 @@ def rolling_count(windows, at_least):
     """
     present = windows.count()
     return present.where(present >= at_least)
+
+
+# ------------------------------------------------- windows from their own rows
+#
+# pandas adds a rolling sum up as the window slides: it adds each row as it
+# comes in and takes it off again as it leaves. The rounding of every
+# addition and subtraction stays in the running total, so the sum at 15:00
+# depends, in its last bits, on every row since the start of the data. Two
+# runs that start at different times, or whose data differ an hour earlier,
+# give sums that differ in the last bits, and a value that is exactly zero
+# in one can be 1e-13 in the other.
+#
+# The functions here give each window a value worked out from the rows in
+# it and nothing else. Time is cut into blocks as long as the window, on
+# whole multiples of the width from the epoch, so a window (t - w, t] covers
+# the end of one block and the start of the next. Running totals are kept
+# inside each block, from its start forward and from its end backward, and
+# never across a block's edge. The window's value is the backward total of
+# the earlier block from t - w on, plus the forward total of its own block
+# up to t: two totals, each of rows inside the window.
+
+
+def _blocks(index, width):
+    """For each row: its block, the first row of its block, and the first
+    row of its window."""
+    t = index.as_unit("ns").asi8 if hasattr(index, "as_unit") else index.asi8
+    w = pd.Timedelta(width).value
+    block = -(-t // w) - 1  # t in (k w, (k + 1) w] is in block k
+    starts_here = np.empty(len(t), dtype=bool)
+    starts_here[:1] = True
+    starts_here[1:] = block[1:] != block[:-1]
+    label = np.cumsum(starts_here) - 1
+    first = np.flatnonzero(starts_here)[label]
+    window_from = np.searchsorted(t, t - w, side="right")
+    return label, first, window_from
+
+
+def _running(values, label, backward=False):
+    """Running totals of `values` inside each block, never across one."""
+    if backward:
+        out = pd.Series(values[::-1]).groupby(label[::-1], sort=False).cumsum().to_numpy()
+        return out[::-1]
+    return pd.Series(values).groupby(label, sort=False).cumsum().to_numpy()
+
+
+def _ends(values, there, label, last=False):
+    """The first (or last) present value of each block, or 0 where none is."""
+    s = pd.Series(np.where(there, values, np.nan))
+    g = s.groupby(label, sort=False)
+    return (g.last() if last else g.first()).fillna(0.0).to_numpy()
+
+
+def _window_count(mask, label, earlier, j):
+    """How many rows of each window have `mask` set, in its two parts.
+    Counts are whole numbers, so these are exact."""
+    counted = mask.astype("float64")
+    n1 = np.where(earlier, _running(counted, label, backward=True)[j], 0.0)
+    return n1, _running(counted, label)
+
+
+def _infinite(values, label, earlier, j):
+    """How many values of each window are +inf, and how many -inf.
+
+    An infinite value is kept out of the running totals: one of them in a
+    block would make every later total of that block inf - inf, which is
+    missing, including windows it has already left. The windows that do
+    hold one get their value from these counts instead."""
+    if np.isfinite(values[values == values]).all():
+        zero = np.zeros(len(values))
+        return zero, zero
+    up = sum(_window_count(values == np.inf, label, earlier, j))
+    down = sum(_window_count(values == -np.inf, label, earlier, j))
+    return up, down
+
+
+def _with_infinite(result, up, down):
+    """A sum or a mean of a window with infinite values in it: +inf or
+    -inf when they all have one sign, and missing when both signs are
+    there, as in exact arithmetic."""
+    out = np.where(up > 0, np.inf, result)
+    out = np.where(down > 0, -np.inf, out)
+    return np.where((up > 0) & (down > 0), np.nan, out)
+
+
+def rolling_window(series, width, how, at_least=None):
+    """A trailing window (t - width, t], closed on the right as pandas'
+    are, giving the sum, mean or standard deviation of the values present
+    in it, worked out from its own rows only. Missing where it has fewer
+    than `at_least` values (default 1), and for a standard deviation where
+    it has fewer than two. A window holding +inf has a sum and a mean of
+    +inf (missing with -inf there too) and a standard deviation that is
+    missing."""
+    if how not in ("sum", "mean", "std"):
+        raise ValueError("rolling_window gives sum, mean or std, not %r" % (how,))
+    if len(series) == 0:
+        return series.astype("float64")
+    values = series.to_numpy(dtype="float64")
+    # The running totals below are of finite values only; see _infinite.
+    there = np.isfinite(values)
+    label, first, window_from = _blocks(series.index, width)
+    earlier = window_from < first  # rows of the block before are in the window
+    j = np.where(earlier, window_from, 0)
+
+    n1, n2 = _window_count(there, label, earlier, j)  # the earlier block's part, and its own
+    n = n1 + n2
+    up, down = _infinite(values, label, earlier, j)
+    present = n + up + down
+    with np.errstate(all="ignore"):
+        if how in ("sum", "mean"):
+            x = np.where(there, values, 0.0)
+            total = np.where(earlier, _running(x, label, backward=True)[j], 0.0) + _running(x, label)
+            result = _with_infinite(total if how == "sum" else total / present, up, down)
+        else:
+            # Each part is added up about a value of its own: the first
+            # value of the block going forward, the last going backward.
+            # Both are rows of that part whenever the part has any, so the
+            # shift is from inside the window too. The two parts are then
+            # joined by Chan's rule for means and sums of squares.
+            c_f = _ends(values, there, label)[label]
+            c_b = _ends(values, there, label, last=True)[label]
+            y_f = np.where(there, values - c_f, 0.0)
+            y_b = np.where(there, values - c_b, 0.0)
+            s2 = _running(y_f, label)
+            q2 = _running(y_f * y_f, label)
+            sb, qb = _running(y_b, label, backward=True), _running(y_b * y_b, label, backward=True)
+            s1, q1, c1 = np.where(earlier, sb[j], 0.0), np.where(earlier, qb[j], 0.0), c_b[j]
+            m2_1 = np.where(n1 > 0, q1 - s1 * s1 / n1, 0.0)
+            m2_2 = np.where(n2 > 0, q2 - s2 * s2 / n2, 0.0)
+            # The gap between the parts' means, taken as the gap between
+            # their two shifts plus the gap between their offsets from
+            # them: two values of the data are close and subtract exactly,
+            # where two means of 10,000 would lose the digits that matter.
+            delta = (c_f - c1) + (s2 / n2 - s1 / n1)
+            joined = m2_1 + m2_2 + np.where((n1 > 0) & (n2 > 0), delta * delta * n1 * n2 / n, 0.0)
+            result = np.sqrt(np.maximum(joined, 0.0) / (n - 1))
+            result = np.where((n >= 2) & (up + down == 0), result, np.nan)
+            # Two or more of one infinity and nothing else: all the same,
+            # so no spread, as for any values that are all the same.
+            alike = (n == 0) & (((up >= 2) & (down == 0)) | ((down >= 2) & (up == 0)))
+            result = np.where(alike, 0.0, result)
+    least = 1 if at_least is None else at_least
+    result = np.where(present >= least, result, np.nan)
+    return pd.Series(result, index=series.index)
+
+
+def _own_rows(windows, how):
+    """`how` of each window of a pandas rolling object, worked out from the
+    window's own rows. A centred window is left to pandas."""
+    if windows.center:
+        return getattr(windows, how)()
+    least = windows.min_periods if windows.min_periods is not None else 1
+    return rolling_window(windows.obj, windows.window, how, least)
+
+
+def rolling_sum(windows):
+    """The sum of each window of a pandas rolling object, from its own rows."""
+    return _own_rows(windows, "sum")
+
+
+def rolling_mean(windows):
+    """The mean of each window of a pandas rolling object, from its own
+    rows. A window whose values are all the same has exactly that value as
+    its mean, as a bar's does."""
+    mean = _own_rows(windows, "mean")
+    if windows.center:
+        return mean
+    highest = windows.max()
+    return mean.mask((highest == windows.min()) & ~_holds_infinity(windows), highest)
+
+
+# ------------------------------------------------------- windows over two series
+#
+# paired(a, b, w, mode, how) relates two series over a window: their
+# covariance, their correlation, or the slope of a on b (beta). The rows
+# are those of a + b, every timestamp either has, and a row of the
+# window counts only where both have a value there. A trailing window is
+# worked out from its own rows, as above: each part of the window is
+# added up about a value of its own (the first pair of its block going
+# forward, the last going backward), and the two parts are joined by
+# Chan's rule for co-moments, which for a series with itself is the rule
+# rolling_window uses for a spread.
+
+PAIR_AGGS = ("cov", "corr", "beta")
+
+
+def _part_shifts(values, there, label, j):
+    """The value each part is added up about, and the values less it."""
+    c_f = _ends(values, there, label)[label]
+    c_b = _ends(values, there, label, last=True)[label]
+    y_f = np.where(there, values - c_f, 0.0)
+    y_b = np.where(there, values - c_b, 0.0)
+    return c_f, c_b[j], y_f, y_b
+
+
+def _co_moment(u, v, label, earlier, j, n1, n2, n):
+    """The sum over the window's pairs of (u - its mean) (v - its mean),
+    from two parts each made only of rows inside the window."""
+    cu_f, cu_1, u_f, u_b = u
+    cv_f, cv_1, v_f, v_b = v
+    su2, sv2, q2 = _running(u_f, label), _running(v_f, label), _running(u_f * v_f, label)
+    su1 = np.where(earlier, _running(u_b, label, backward=True)[j], 0.0)
+    sv1 = np.where(earlier, _running(v_b, label, backward=True)[j], 0.0)
+    q1 = np.where(earlier, _running(u_b * v_b, label, backward=True)[j], 0.0)
+    m_1 = np.where(n1 > 0, q1 - su1 * sv1 / n1, 0.0)
+    m_2 = np.where(n2 > 0, q2 - su2 * sv2 / n2, 0.0)
+    du = (cu_f - cu_1) + (su2 / n2 - su1 / n1)
+    dv = (cv_f - cv_1) + (sv2 / n2 - sv1 / n1)
+    return m_1 + m_2 + np.where((n1 > 0) & (n2 > 0), du * dv * n1 * n2 / n, 0.0)
+
+
+def _paired_trailing(x, y, there, index, width):
+    """n and the three co-moments of each trailing window (t - width, t]."""
+    label, first, window_from = _blocks(index, width)
+    earlier = window_from < first
+    j = np.where(earlier, window_from, 0)
+    counted = there.astype("float64")
+    n1 = np.where(earlier, _running(counted, label, backward=True)[j], 0.0)
+    n2 = _running(counted, label)
+    n = n1 + n2
+    u = _part_shifts(x, there, label, j)
+    v = _part_shifts(y, there, label, j)
+    return (n, _co_moment(u, v, label, earlier, j, n1, n2, n),
+            _co_moment(u, u, label, earlier, j, n1, n2, n),
+            _co_moment(v, v, label, earlier, j, n1, n2, n))
+
+
+def _paired_centred(x, y, there, index, width):
+    """The same for a centred window, with pandas' rolling sums about one
+    shift for the whole series. Like a centred rolling, this carries
+    pandas' rounding from earlier rows."""
+    sx = x[there][0] if there.any() else 0.0
+    sy = y[there][0] if there.any() else 0.0
+    u = pd.Series(np.where(there, x - sx, 0.0), index=index)
+    v = pd.Series(np.where(there, y - sy, 0.0), index=index)
+    counted = pd.Series(there.astype("float64"), index=index)
+
+    def total(s):
+        return s.rolling(width, center=True, closed="right").sum().to_numpy()
+
+    n, su, sv = total(counted), total(u), total(v)
+    return (n, total(u * v) - su * sv / n, total(u * u) - su * su / n, total(v * v) - sv * sv / n)
+
+
+def _constant(values, there, index, width, centred):
+    """Whether the values present in each window are all the same."""
+    s = pd.Series(np.where(there, values, np.nan), index=index)
+    w = s.rolling(width, center=centred, closed="right")
+    return (w.max() == w.min()).to_numpy()
+
+
+def paired(a, b, width, how, centred=False, at_least=None):
+    """cov, corr or beta of a and b over each window of `width`, closed on
+    the right as pandas' are. Missing where the window holds fewer than
+    two pairs or fewer than `at_least`, or holds a pair with an infinite
+    value; a correlation where either series is constant in the window,
+    and a beta where b is."""
+    if how not in PAIR_AGGS:
+        raise ValueError("paired gives cov, corr or beta, not %r" % (how,))
+    a, b = a.astype("float64").align(b.astype("float64"), join="outer")
+    index = a.index
+    if len(index) == 0:
+        return a
+    width = pd.Timedelta(width)
+    x, y = a.to_numpy(), b.to_numpy()
+    paired_up = (x == x) & (y == y)
+    # The running totals are of finite pairs only: one infinite value
+    # would leave inf - inf in every later total of its block.
+    there = paired_up & np.isfinite(x) & np.isfinite(y)
+    parts = _paired_centred if centred else _paired_trailing
+    with np.errstate(all="ignore"):
+        n, cxy, cxx, cyy = parts(x, y, there, index, width)
+    # A series that is the same all through a window has no spread there.
+    # The co-moments come out exactly zero then anyway, since every value
+    # less its shift is zero; this says so whatever the rounding.
+    flat_x = _constant(x, there, index, width, centred)
+    flat_y = _constant(y, there, index, width, centred)
+    cxx = np.where(flat_x, 0.0, cxx)
+    cyy = np.where(flat_y, 0.0, cyy)
+    cxy = np.where(flat_x | flat_y, 0.0, cxy)
+    with np.errstate(all="ignore"):
+        if how == "cov":
+            result = cxy / (n - 1)
+        elif how == "beta":
+            result = np.where(cyy > 0, cxy / cyy, np.nan)
+        else:
+            result = np.where((cxx > 0) & (cyy > 0), cxy / np.sqrt(cxx * cyy), np.nan)
+            # Two points lie on a line: their correlation is 1 or -1 exactly.
+            result = np.where(n == 2, np.sign(result), np.clip(result, -1.0, 1.0))
+    least = 2 if at_least is None else max(2, at_least)
+    result = np.where(n >= least, result, np.nan)
+    infinite = paired_up & ~there
+    if infinite.any():
+        held = pd.Series(infinite.astype("float64"), index=index).rolling(
+            width, center=centred, closed="right").sum().to_numpy()
+        result = np.where(held > 0, np.nan, result)
+    return pd.Series(result, index=index)
 
 
 def bar(series, width, how, stamp="at_end", until=None):

@@ -47,6 +47,27 @@ fn ceil_div_mul(ts: i64, step: i64) -> i64 {
     if r == 0 { q * step } else { (q + 1) * step }
 }
 
+#[inline]
+fn block_of(t: i64, w: i64) -> i64 {
+    // Matches Python `-(-t // w) - 1`: t in (k * w, (k + 1) * w] is in block k.
+    let q = t.div_euclid(w);
+    let r = t.rem_euclid(w);
+    if r == 0 { q - 1 } else { q }
+}
+
+#[inline]
+fn kahan_step(s: &mut f64, c: &mut f64, v: f64) -> f64 {
+    // Matches pandas `Series.groupby(label).cumsum()`.
+    if v.is_nan() {
+        return f64::NAN;
+    }
+    let y = v - *c;
+    let t = *s + y;
+    *c = (t - *s) - y;
+    *s = t;
+    t
+}
+
 pub fn neg(s: &Stream) -> Stream {
     Stream {
         ts: s.ts.clone(),
@@ -319,50 +340,348 @@ fn slice_agg(slice: &[f64], how: &str, min_count: Option<usize>) -> f64 {
     }
 }
 
+fn rolling_own_rows(s: &Stream, width_ns: i64, how: &str, min_count: Option<usize>) -> Stream {
+    let n_rows = s.len();
+    if n_rows == 0 {
+        return Stream::empty();
+    }
+    let least = min_count.unwrap_or(1);
+    let mut out = Vec::with_capacity(n_rows);
+
+    let mut prev_count_b: Vec<usize> = Vec::new();
+    let mut prev_up_b: Vec<usize> = Vec::new();
+    let mut prev_down_b: Vec<usize> = Vec::new();
+    let mut prev_sum_b: Vec<f64> = Vec::new();
+    let mut prev_qb: Vec<f64> = Vec::new();
+    let mut prev_min_b: Vec<f64> = Vec::new();
+    let mut prev_max_b: Vec<f64> = Vec::new();
+    let mut prev_c_b = 0.0f64;
+
+    let mut has_prev = false;
+    let mut prev_has_inf = false;
+    let mut prev_start = 0usize;
+    let mut prev_end = 0usize;
+    let mut left = 0usize;
+
+    let is_sum = how == "sum";
+    let is_mean = how == "mean";
+
+    let mut b_start = 0usize;
+    while b_start < n_rows {
+        let cur_blk = block_of(s.ts[b_start], width_ns);
+        let mut b_end = b_start + 1;
+        while b_end < n_rows && block_of(s.ts[b_end], width_ns) == cur_blk {
+            b_end += 1;
+        }
+
+        let need_prev = has_prev && (s.ts[b_start] - width_ns < s.ts[prev_end - 1]);
+        if need_prev {
+            let m = prev_end - prev_start;
+            prev_count_b.resize(m, 0);
+            prev_sum_b.resize(m, 0.0);
+            if prev_has_inf {
+                prev_up_b.resize(m, 0);
+                prev_down_b.resize(m, 0);
+            }
+            if is_sum {
+                let (mut nb, mut upb, mut dnb) = (0usize, 0usize, 0usize);
+                let (mut sb, mut csb) = (0.0f64, 0.0f64);
+                for k in (0..m).rev() {
+                    let v = s.val[prev_start + k];
+                    let x = if v.is_finite() {
+                        nb += 1;
+                        v
+                    } else {
+                        if v == f64::INFINITY { upb += 1; } else if v == f64::NEG_INFINITY { dnb += 1; }
+                        0.0
+                    };
+                    prev_sum_b[k] = kahan_step(&mut sb, &mut csb, x);
+                    prev_count_b[k] = nb;
+                    if prev_has_inf {
+                        prev_up_b[k] = upb;
+                        prev_down_b[k] = dnb;
+                    }
+                }
+            } else if is_mean {
+                prev_min_b.resize(m, f64::INFINITY);
+                prev_max_b.resize(m, f64::NEG_INFINITY);
+                let (mut nb, mut upb, mut dnb) = (0usize, 0usize, 0usize);
+                let (mut sb, mut csb) = (0.0f64, 0.0f64);
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for k in (0..m).rev() {
+                    let v = s.val[prev_start + k];
+                    let x = if v.is_finite() {
+                        nb += 1;
+                        if v < lo { lo = v; }
+                        if v > hi { hi = v; }
+                        v
+                    } else {
+                        if v == f64::INFINITY { upb += 1; } else if v == f64::NEG_INFINITY { dnb += 1; }
+                        0.0
+                    };
+                    prev_sum_b[k] = kahan_step(&mut sb, &mut csb, x);
+                    prev_count_b[k] = nb;
+                    prev_min_b[k] = lo;
+                    prev_max_b[k] = hi;
+                    if prev_has_inf {
+                        prev_up_b[k] = upb;
+                        prev_down_b[k] = dnb;
+                    }
+                }
+            } else {
+                prev_qb.resize(m, 0.0);
+                prev_min_b.resize(m, f64::INFINITY);
+                prev_max_b.resize(m, f64::NEG_INFINITY);
+                let mut has_cb = false;
+                let mut c_b = 0.0f64;
+                let (mut nb, mut upb, mut dnb) = (0usize, 0usize, 0usize);
+                let (mut sb, mut csb, mut qb, mut cqb) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for k in (0..m).rev() {
+                    let v = s.val[prev_start + k];
+                    let (yb, yb2) = if v.is_finite() {
+                        if !has_cb {
+                            c_b = v;
+                            has_cb = true;
+                        }
+                        nb += 1;
+                        if v < lo { lo = v; }
+                        if v > hi { hi = v; }
+                        let d = v - c_b;
+                        (d, d * d)
+                    } else {
+                        if v == f64::INFINITY { upb += 1; } else if v == f64::NEG_INFINITY { dnb += 1; }
+                        (0.0, 0.0)
+                    };
+                    prev_sum_b[k] = kahan_step(&mut sb, &mut csb, yb);
+                    prev_qb[k] = kahan_step(&mut qb, &mut cqb, yb2);
+                    prev_count_b[k] = nb;
+                    prev_min_b[k] = lo;
+                    prev_max_b[k] = hi;
+                    if prev_has_inf {
+                        prev_up_b[k] = upb;
+                        prev_down_b[k] = dnb;
+                    }
+                }
+                prev_c_b = c_b;
+            }
+        }
+
+        let mut cur_up = 0usize;
+        let mut cur_down = 0usize;
+
+        if is_sum {
+            let (mut n2, mut s2_acc, mut cs2) = (0usize, 0.0f64, 0.0f64);
+            for i in b_start..b_end {
+                let cutoff = s.ts[i] - width_ns;
+                while left <= i && s.ts[left] <= cutoff {
+                    left += 1;
+                }
+                let v = s.val[i];
+                let x = if v.is_finite() {
+                    n2 += 1;
+                    v
+                } else {
+                    if v == f64::INFINITY { cur_up += 1; } else if v == f64::NEG_INFINITY { cur_down += 1; }
+                    0.0
+                };
+                let sum_f = kahan_step(&mut s2_acc, &mut cs2, x);
+                let (n1, up1, dn1, part1) = if left < b_start {
+                    let k = left - prev_start;
+                    let (u1, d1) = if prev_has_inf { (prev_up_b[k], prev_down_b[k]) } else { (0, 0) };
+                    (prev_count_b[k], u1, d1, prev_sum_b[k])
+                } else {
+                    (0, 0, 0, 0.0)
+                };
+                let n = n1 + n2;
+                let up = up1 + cur_up;
+                let down = dn1 + cur_down;
+                let present = n + up + down;
+                let res = if present < least {
+                    f64::NAN
+                } else if up > 0 && down > 0 {
+                    f64::NAN
+                } else if up > 0 {
+                    f64::INFINITY
+                } else if down > 0 {
+                    f64::NEG_INFINITY
+                } else {
+                    part1 + sum_f
+                };
+                out.push(res);
+            }
+        } else if is_mean {
+            let (mut n2, mut s2_acc, mut cs2) = (0usize, 0.0f64, 0.0f64);
+            let (mut lo_f, mut hi_f) = (f64::INFINITY, f64::NEG_INFINITY);
+            for i in b_start..b_end {
+                let cutoff = s.ts[i] - width_ns;
+                while left <= i && s.ts[left] <= cutoff {
+                    left += 1;
+                }
+                let v = s.val[i];
+                let x = if v.is_finite() {
+                    n2 += 1;
+                    if v < lo_f { lo_f = v; }
+                    if v >= hi_f { hi_f = v; }
+                    v
+                } else {
+                    if v == f64::INFINITY { cur_up += 1; } else if v == f64::NEG_INFINITY { cur_down += 1; }
+                    0.0
+                };
+                let sum_f = kahan_step(&mut s2_acc, &mut cs2, x);
+                let (n1, up1, dn1, part1, lo, hi) = if left < b_start {
+                    let k = left - prev_start;
+                    let (u1, d1) = if prev_has_inf { (prev_up_b[k], prev_down_b[k]) } else { (0, 0) };
+                    let lo_b = prev_min_b[k];
+                    let hi_b = prev_max_b[k];
+                    (
+                        prev_count_b[k],
+                        u1,
+                        d1,
+                        prev_sum_b[k],
+                        if lo_b < lo_f { lo_b } else { lo_f },
+                        if hi_b > hi_f { hi_b } else { hi_f },
+                    )
+                } else {
+                    (0, 0, 0, 0.0, lo_f, hi_f)
+                };
+                let n = n1 + n2;
+                let up = up1 + cur_up;
+                let down = dn1 + cur_down;
+                let present = n + up + down;
+                let res = if present < least {
+                    f64::NAN
+                } else if up > 0 && down > 0 {
+                    f64::NAN
+                } else if up > 0 {
+                    f64::INFINITY
+                } else if down > 0 {
+                    f64::NEG_INFINITY
+                } else if present == 0 {
+                    f64::NAN
+                } else if lo == hi {
+                    hi
+                } else {
+                    (part1 + sum_f) / (present as f64)
+                };
+                out.push(res);
+            }
+        } else {
+            let mut has_cf = false;
+            let mut c_f = 0.0f64;
+            let (mut n2, mut s2_acc, mut cs2, mut q2_acc, mut cq2) = (0usize, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            let (mut lo_f, mut hi_f) = (f64::INFINITY, f64::NEG_INFINITY);
+            for i in b_start..b_end {
+                let cutoff = s.ts[i] - width_ns;
+                while left <= i && s.ts[left] <= cutoff {
+                    left += 1;
+                }
+                let v = s.val[i];
+                let (yf, yf2) = if v.is_finite() {
+                    if !has_cf {
+                        c_f = v;
+                        has_cf = true;
+                    }
+                    n2 += 1;
+                    if v < lo_f { lo_f = v; }
+                    if v > hi_f { hi_f = v; }
+                    let d = v - c_f;
+                    (d, d * d)
+                } else {
+                    if v == f64::INFINITY { cur_up += 1; } else if v == f64::NEG_INFINITY { cur_down += 1; }
+                    (0.0, 0.0)
+                };
+                let s2 = kahan_step(&mut s2_acc, &mut cs2, yf);
+                let q2 = kahan_step(&mut q2_acc, &mut cq2, yf2);
+                let (n1, up1, dn1, s1, q1, lo, hi) = if left < b_start {
+                    let k = left - prev_start;
+                    let (u1, d1) = if prev_has_inf { (prev_up_b[k], prev_down_b[k]) } else { (0, 0) };
+                    let lo_b = prev_min_b[k];
+                    let hi_b = prev_max_b[k];
+                    (
+                        prev_count_b[k],
+                        u1,
+                        d1,
+                        prev_sum_b[k],
+                        prev_qb[k],
+                        if lo_b < lo_f { lo_b } else { lo_f },
+                        if hi_b > hi_f { hi_b } else { hi_f },
+                    )
+                } else {
+                    (0, 0, 0, 0.0, 0.0, lo_f, hi_f)
+                };
+                let n = n1 + n2;
+                let up = up1 + cur_up;
+                let down = dn1 + cur_down;
+                let present = n + up + down;
+                let res = if present < least {
+                    f64::NAN
+                } else if up + down > 0 {
+                    if n == 0 && ((up >= 2 && down == 0) || (down >= 2 && up == 0)) {
+                        0.0
+                    } else {
+                        f64::NAN
+                    }
+                } else if n < 2 {
+                    f64::NAN
+                } else if lo == hi {
+                    0.0
+                } else {
+                    let n1f = n1 as f64;
+                    let n2f = n2 as f64;
+                    let nf = n as f64;
+                    let m2_1 = if n1 > 0 { q1 - (s1 * s1) / n1f } else { 0.0 };
+                    let m2_2 = if n2 > 0 { q2 - (s2 * s2) / n2f } else { 0.0 };
+                    let term = if n1 > 0 && n2 > 0 {
+                        let delta = (c_f - prev_c_b) + (s2 / n2f - s1 / n1f);
+                        (((delta * delta) * n1f) * n2f) / nf
+                    } else {
+                        0.0
+                    };
+                    let joined = (m2_1 + m2_2) + term;
+                    let clamped = if joined <= 0.0 { 0.0 } else { joined };
+                    (clamped / ((n - 1) as f64)).sqrt()
+                };
+                out.push(res);
+            }
+        }
+
+        has_prev = true;
+        prev_has_inf = (cur_up + cur_down) > 0;
+        prev_start = b_start;
+        prev_end = b_end;
+        b_start = b_end;
+    }
+
+    Stream { ts: s.ts.clone(), val: out }
+}
+
 pub fn rolling(s: &Stream, width_ns: i64, mode: &str, how: &str, min_count: Option<usize>) -> Stream {
     let n_rows = s.len();
     let mut out = Vec::with_capacity(n_rows);
     if mode == "trailing" {
-        if how == "count" || how == "sum" {
+        if how == "sum" || how == "mean" || how == "std" {
+            return rolling_own_rows(s, width_ns, how, min_count);
+        }
+        if how == "count" {
             let mut left = 0usize;
             let mut n_valid = 0usize;
-            let mut sum = 0.0f64;
-            let mut steps = 0usize;
             for i in 0..n_rows {
                 let t = s.ts[i];
-                let v_in = s.val[i];
-                if !v_in.is_nan() {
+                if !s.val[i].is_nan() {
                     n_valid += 1;
-                    sum += v_in;
                 }
                 let cutoff = t - width_ns;
-                let mut evicted = false;
                 while left <= i && s.ts[left] <= cutoff {
-                    let v_out = s.val[left];
-                    if !v_out.is_nan() {
+                    if !s.val[left].is_nan() {
                         n_valid -= 1;
-                        sum -= v_out;
-                        evicted = true;
                     }
                     left += 1;
                 }
-                if evicted && how == "sum" {
-                    steps += 1;
-                    if steps >= n_valid.max(256) * 8 {
-                        let mut exact = 0.0f64;
-                        for &x in &s.val[left..=i] {
-                            if !x.is_nan() { exact += x; }
-                        }
-                        sum = exact;
-                        steps = 0;
-                    }
-                }
-                let res = if how == "count" {
-                    if min_count.map_or(false, |mc| n_valid < mc) { f64::NAN } else { n_valid as f64 }
-                } else if n_valid == 0 || min_count.map_or(false, |mc| n_valid < mc) {
+                let res = if min_count.map_or(false, |mc| n_valid < mc) {
                     f64::NAN
                 } else {
-                    sum
+                    n_valid as f64
                 };
                 out.push(res);
             }
@@ -433,6 +752,436 @@ pub fn rolling(s: &Stream, width_ns: i64, mode: &str, how: &str, min_count: Opti
         out.push(slice_agg(&s.val[left..right], how, min_count));
     }
     Stream { ts: s.ts.clone(), val: out }
+}
+
+fn align_outer(a: &Stream, b: &Stream) -> (Vec<i64>, Vec<f64>, Vec<f64>) {
+    let cap = a.len().max(b.len());
+    let mut ts = Vec::with_capacity(cap);
+    let mut xs = Vec::with_capacity(cap);
+    let mut ys = Vec::with_capacity(cap);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        if a.ts[i] == b.ts[j] {
+            ts.push(a.ts[i]);
+            xs.push(a.val[i]);
+            ys.push(b.val[j]);
+            i += 1;
+            j += 1;
+        } else if a.ts[i] < b.ts[j] {
+            ts.push(a.ts[i]);
+            xs.push(a.val[i]);
+            ys.push(f64::NAN);
+            i += 1;
+        } else {
+            ts.push(b.ts[j]);
+            xs.push(f64::NAN);
+            ys.push(b.val[j]);
+            j += 1;
+        }
+    }
+    while i < a.len() {
+        ts.push(a.ts[i]);
+        xs.push(a.val[i]);
+        ys.push(f64::NAN);
+        i += 1;
+    }
+    while j < b.len() {
+        ts.push(b.ts[j]);
+        xs.push(f64::NAN);
+        ys.push(b.val[j]);
+        j += 1;
+    }
+    (ts, xs, ys)
+}
+
+#[inline]
+fn paired_finalize(
+    n: usize,
+    cxy_in: f64,
+    cxx_in: f64,
+    cyy_in: f64,
+    flat_x: bool,
+    flat_y: bool,
+    how: &str,
+) -> f64 {
+    let cxx = if flat_x { 0.0 } else { cxx_in };
+    let cyy = if flat_y { 0.0 } else { cyy_in };
+    let cxy = if flat_x || flat_y { 0.0 } else { cxy_in };
+    match how {
+        "cov" => cxy / ((n - 1) as f64),
+        "beta" => {
+            if cyy > 0.0 {
+                cxy / cyy
+            } else {
+                f64::NAN
+            }
+        }
+        "corr" => {
+            if cxx > 0.0 && cyy > 0.0 {
+                let r = cxy / (cxx * cyy).sqrt();
+                if n == 2 {
+                    if r > 0.0 {
+                        1.0
+                    } else if r < 0.0 {
+                        -1.0
+                    } else if r == 0.0 {
+                        0.0
+                    } else {
+                        f64::NAN
+                    }
+                } else if r < -1.0 {
+                    -1.0
+                } else if r > 1.0 {
+                    1.0
+                } else {
+                    r
+                }
+            } else {
+                f64::NAN
+            }
+        }
+        _ => f64::NAN,
+    }
+}
+
+fn paired_trailing(
+    ts: Vec<i64>,
+    xs: &[f64],
+    ys: &[f64],
+    width_ns: i64,
+    how: &str,
+    min_count: Option<usize>,
+) -> Stream {
+    let n_rows = ts.len();
+    if n_rows == 0 {
+        return Stream::empty();
+    }
+    let least = min_count.unwrap_or(2).max(2);
+    let need_xx = how == "corr";
+    let need_yy = how == "beta" || how == "corr";
+    let mut out = Vec::with_capacity(n_rows);
+
+    let mut prev_n_b: Vec<usize> = Vec::new();
+    let mut prev_inf_b: Vec<usize> = Vec::new();
+    let mut prev_sx_b: Vec<f64> = Vec::new();
+    let mut prev_sy_b: Vec<f64> = Vec::new();
+    let mut prev_qxy_b: Vec<f64> = Vec::new();
+    let mut prev_qxx_b: Vec<f64> = Vec::new();
+    let mut prev_qyy_b: Vec<f64> = Vec::new();
+    let mut prev_minx_b: Vec<f64> = Vec::new();
+    let mut prev_maxx_b: Vec<f64> = Vec::new();
+    let mut prev_miny_b: Vec<f64> = Vec::new();
+    let mut prev_maxy_b: Vec<f64> = Vec::new();
+    let mut prev_cx_b = 0.0f64;
+    let mut prev_cy_b = 0.0f64;
+
+    let mut has_prev = false;
+    let mut prev_has_inf = false;
+    let mut prev_start = 0usize;
+    let mut prev_end = 0usize;
+    let mut left = 0usize;
+
+    let mut b_start = 0usize;
+    while b_start < n_rows {
+        let cur_blk = block_of(ts[b_start], width_ns);
+        let mut b_end = b_start + 1;
+        while b_end < n_rows && block_of(ts[b_end], width_ns) == cur_blk {
+            b_end += 1;
+        }
+
+        let need_prev = has_prev && (ts[b_start] - width_ns < ts[prev_end - 1]);
+        if need_prev {
+            let m = prev_end - prev_start;
+            prev_n_b.resize(m, 0);
+            prev_sx_b.resize(m, 0.0);
+            prev_sy_b.resize(m, 0.0);
+            prev_qxy_b.resize(m, 0.0);
+            if need_xx { prev_qxx_b.resize(m, 0.0); }
+            if need_yy { prev_qyy_b.resize(m, 0.0); }
+            prev_minx_b.resize(m, f64::INFINITY);
+            prev_maxx_b.resize(m, f64::NEG_INFINITY);
+            prev_miny_b.resize(m, f64::INFINITY);
+            prev_maxy_b.resize(m, f64::NEG_INFINITY);
+            if prev_has_inf { prev_inf_b.resize(m, 0); }
+
+            let mut has_cb = false;
+            let (mut cx_b, mut cy_b) = (0.0f64, 0.0f64);
+            let (mut nb, mut infb) = (0usize, 0usize);
+            let (mut sxb, mut csxb) = (0.0f64, 0.0f64);
+            let (mut syb, mut csyb) = (0.0f64, 0.0f64);
+            let (mut qxyb, mut cqxyb) = (0.0f64, 0.0f64);
+            let (mut qxxb, mut cqxxb) = (0.0f64, 0.0f64);
+            let (mut qyyb, mut cqyyb) = (0.0f64, 0.0f64);
+            let (mut lox, mut hix) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut loy, mut hiy) = (f64::INFINITY, f64::NEG_INFINITY);
+
+            for k in (0..m).rev() {
+                let x = xs[prev_start + k];
+                let y = ys[prev_start + k];
+                let (ub, vb, uvb, uub, vvb) = if x.is_finite() && y.is_finite() {
+                    if !has_cb {
+                        cx_b = x;
+                        cy_b = y;
+                        has_cb = true;
+                    }
+                    nb += 1;
+                    if x < lox { lox = x; }
+                    if x > hix { hix = x; }
+                    if y < loy { loy = y; }
+                    if y > hiy { hiy = y; }
+                    let dx = x - cx_b;
+                    let dy = y - cy_b;
+                    (dx, dy, dx * dy, dx * dx, dy * dy)
+                } else {
+                    if !x.is_nan() && !y.is_nan() {
+                        infb += 1;
+                    }
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
+                };
+                prev_sx_b[k] = kahan_step(&mut sxb, &mut csxb, ub);
+                prev_sy_b[k] = kahan_step(&mut syb, &mut csyb, vb);
+                prev_qxy_b[k] = kahan_step(&mut qxyb, &mut cqxyb, uvb);
+                if need_xx { prev_qxx_b[k] = kahan_step(&mut qxxb, &mut cqxxb, uub); }
+                if need_yy { prev_qyy_b[k] = kahan_step(&mut qyyb, &mut cqyyb, vvb); }
+                prev_n_b[k] = nb;
+                prev_minx_b[k] = lox;
+                prev_maxx_b[k] = hix;
+                prev_miny_b[k] = loy;
+                prev_maxy_b[k] = hiy;
+                if prev_has_inf { prev_inf_b[k] = infb; }
+            }
+            prev_cx_b = cx_b;
+            prev_cy_b = cy_b;
+        }
+
+        let mut cur_inf = 0usize;
+        let mut has_cf = false;
+        let (mut cx_f, mut cy_f) = (0.0f64, 0.0f64);
+        let mut n2 = 0usize;
+        let (mut sx2_acc, mut csx2) = (0.0f64, 0.0f64);
+        let (mut sy2_acc, mut csy2) = (0.0f64, 0.0f64);
+        let (mut qxy2_acc, mut cqxy2) = (0.0f64, 0.0f64);
+        let (mut qxx2_acc, mut cqxx2) = (0.0f64, 0.0f64);
+        let (mut qyy2_acc, mut cqyy2) = (0.0f64, 0.0f64);
+        let (mut lox_f, mut hix_f) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut loy_f, mut hiy_f) = (f64::INFINITY, f64::NEG_INFINITY);
+
+        for i in b_start..b_end {
+            let cutoff = ts[i] - width_ns;
+            while left <= i && ts[left] <= cutoff {
+                left += 1;
+            }
+            let x = xs[i];
+            let y = ys[i];
+            let (uf, vf, uvf, uuf, vvf) = if x.is_finite() && y.is_finite() {
+                if !has_cf {
+                    cx_f = x;
+                    cy_f = y;
+                    has_cf = true;
+                }
+                n2 += 1;
+                if x < lox_f { lox_f = x; }
+                if x > hix_f { hix_f = x; }
+                if y < loy_f { loy_f = y; }
+                if y > hiy_f { hiy_f = y; }
+                let dx = x - cx_f;
+                let dy = y - cy_f;
+                (dx, dy, dx * dy, dx * dx, dy * dy)
+            } else {
+                if !x.is_nan() && !y.is_nan() {
+                    cur_inf += 1;
+                }
+                (0.0, 0.0, 0.0, 0.0, 0.0)
+            };
+            let sx2 = kahan_step(&mut sx2_acc, &mut csx2, uf);
+            let sy2 = kahan_step(&mut sy2_acc, &mut csy2, vf);
+            let qxy2 = kahan_step(&mut qxy2_acc, &mut cqxy2, uvf);
+            let qxx2 = if need_xx { kahan_step(&mut qxx2_acc, &mut cqxx2, uuf) } else { 0.0 };
+            let qyy2 = if need_yy { kahan_step(&mut qyy2_acc, &mut cqyy2, vvf) } else { 0.0 };
+
+            let (n1, inf1, sx1, sy1, qxy1, qxx1, qyy1, lox, hix, loy, hiy) = if left < b_start {
+                let k = left - prev_start;
+                let inf_p = if prev_has_inf { prev_inf_b[k] } else { 0 };
+                let lox_p = prev_minx_b[k];
+                let hix_p = prev_maxx_b[k];
+                let loy_p = prev_miny_b[k];
+                let hiy_p = prev_maxy_b[k];
+                (
+                    prev_n_b[k],
+                    inf_p,
+                    prev_sx_b[k],
+                    prev_sy_b[k],
+                    prev_qxy_b[k],
+                    if need_xx { prev_qxx_b[k] } else { 0.0 },
+                    if need_yy { prev_qyy_b[k] } else { 0.0 },
+                    if lox_p < lox_f { lox_p } else { lox_f },
+                    if hix_p > hix_f { hix_p } else { hix_f },
+                    if loy_p < loy_f { loy_p } else { loy_f },
+                    if hiy_p > hiy_f { hiy_p } else { hiy_f },
+                )
+            } else {
+                (0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, lox_f, hix_f, loy_f, hiy_f)
+            };
+
+            let n = n1 + n2;
+            let inf_cnt = inf1 + cur_inf;
+            if inf_cnt > 0 || n < least {
+                out.push(f64::NAN);
+                continue;
+            }
+            let n1f = n1 as f64;
+            let n2f = n2 as f64;
+            let nf = n as f64;
+            let both = n1 > 0 && n2 > 0;
+            let (du, dv) = if both {
+                (
+                    (cx_f - prev_cx_b) + (sx2 / n2f - sx1 / n1f),
+                    (cy_f - prev_cy_b) + (sy2 / n2f - sy1 / n1f),
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            let mxy_1 = if n1 > 0 { qxy1 - (sx1 * sy1) / n1f } else { 0.0 };
+            let mxy_2 = if n2 > 0 { qxy2 - (sx2 * sy2) / n2f } else { 0.0 };
+            let term_xy = if both { (((du * dv) * n1f) * n2f) / nf } else { 0.0 };
+            let cxy = (mxy_1 + mxy_2) + term_xy;
+
+            let cxx = if need_xx {
+                let mxx_1 = if n1 > 0 { qxx1 - (sx1 * sx1) / n1f } else { 0.0 };
+                let mxx_2 = if n2 > 0 { qxx2 - (sx2 * sx2) / n2f } else { 0.0 };
+                let term_xx = if both { (((du * du) * n1f) * n2f) / nf } else { 0.0 };
+                (mxx_1 + mxx_2) + term_xx
+            } else {
+                0.0
+            };
+
+            let cyy = if need_yy {
+                let myy_1 = if n1 > 0 { qyy1 - (sy1 * sy1) / n1f } else { 0.0 };
+                let myy_2 = if n2 > 0 { qyy2 - (sy2 * sy2) / n2f } else { 0.0 };
+                let term_yy = if both { (((dv * dv) * n1f) * n2f) / nf } else { 0.0 };
+                (myy_1 + myy_2) + term_yy
+            } else {
+                0.0
+            };
+
+            let flat_x = lox == hix;
+            let flat_y = loy == hiy;
+            out.push(paired_finalize(n, cxy, cxx, cyy, flat_x, flat_y, how));
+        }
+
+        has_prev = true;
+        prev_has_inf = cur_inf > 0;
+        prev_start = b_start;
+        prev_end = b_end;
+        b_start = b_end;
+    }
+
+    Stream { ts, val: out }
+}
+
+fn paired_centred(
+    ts: Vec<i64>,
+    xs: &[f64],
+    ys: &[f64],
+    width_ns: i64,
+    how: &str,
+    min_count: Option<usize>,
+) -> Stream {
+    let n_rows = ts.len();
+    if n_rows == 0 {
+        return Stream::empty();
+    }
+    let least = min_count.unwrap_or(2).max(2);
+    let left_half = (width_ns / 2) + (width_ns & 1);
+    let right_half = width_ns / 2;
+    let mut out = Vec::with_capacity(n_rows);
+    let mut left = 0usize;
+    let mut right = 0usize;
+    for i in 0..n_rows {
+        let t = ts[i];
+        let lo_excl = t - left_half;
+        let hi_incl = t + right_half;
+        while left < n_rows && ts[left] <= lo_excl {
+            left += 1;
+        }
+        while right < n_rows && ts[right] <= hi_incl {
+            right += 1;
+        }
+        let mut n = 0usize;
+        let mut has_inf = false;
+        let mut x0 = 0.0f64;
+        let mut y0 = 0.0f64;
+        let mut sx = 0.0f64;
+        let mut sy = 0.0f64;
+        let mut lox = f64::INFINITY;
+        let mut hix = f64::NEG_INFINITY;
+        let mut loy = f64::INFINITY;
+        let mut hiy = f64::NEG_INFINITY;
+        for k in left..right {
+            let x = xs[k];
+            let y = ys[k];
+            if x.is_finite() && y.is_finite() {
+                if n == 0 {
+                    x0 = x;
+                    y0 = y;
+                }
+                n += 1;
+                sx += x - x0;
+                sy += y - y0;
+                if x < lox { lox = x; }
+                if x > hix { hix = x; }
+                if y < loy { loy = y; }
+                if y > hiy { hiy = y; }
+            } else if !x.is_nan() && !y.is_nan() {
+                has_inf = true;
+                break;
+            }
+        }
+        if has_inf || n < least {
+            out.push(f64::NAN);
+            continue;
+        }
+        let nf = n as f64;
+        let dmx = sx / nf;
+        let dmy = sy / nf;
+        let mut cxy = 0.0f64;
+        let mut cxx = 0.0f64;
+        let mut cyy = 0.0f64;
+        for k in left..right {
+            let x = xs[k];
+            let y = ys[k];
+            if x.is_finite() && y.is_finite() {
+                let dx = (x - x0) - dmx;
+                let dy = (y - y0) - dmy;
+                cxy += dx * dy;
+                cxx += dx * dx;
+                cyy += dy * dy;
+            }
+        }
+        let flat_x = lox == hix;
+        let flat_y = loy == hiy;
+        out.push(paired_finalize(n, cxy, cxx, cyy, flat_x, flat_y, how));
+    }
+    Stream { ts, val: out }
+}
+
+pub fn paired(
+    a: &Stream,
+    b: &Stream,
+    width_ns: i64,
+    mode: &str,
+    how: &str,
+    min_count: Option<usize>,
+) -> Stream {
+    let (ts, xs, ys) = align_outer(a, b);
+    if ts.is_empty() {
+        return Stream::empty();
+    }
+    if mode == "trailing" {
+        paired_trailing(ts, &xs, &ys, width_ns, how, min_count)
+    } else {
+        paired_centred(ts, &xs, &ys, width_ns, how, min_count)
+    }
 }
 
 pub fn zscore(s: &Stream, mode: &str) -> Stream {

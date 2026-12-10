@@ -59,7 +59,7 @@ def _emit_pair(dst, l, r, body_expr, reads=False):
         return "    let %s = hto_rt::%s(&%s, &%s, |a, b| %s);" % (dst, fn, lv, rv, body_expr)
     if l.kind == "stream" and r.kind == "panel":
         return "    let %s = hto_rt::pair_sp(&%s, &%s, |a, b| %s);" % (dst, lv, rv, body_expr)
-    return "    let %s = %s;" % (dst, body_expr.replace("a", "&" + lv).replace("b", "&" + rv))
+    return "    let %s = %s;" % (dst, body_expr.replace("(a, b", "(&%s, &%s" % (lv, rv)))
 
 
 def _emit_node(node, nodes_by_id):
@@ -140,6 +140,18 @@ def _emit_node(node, nodes_by_id):
             )
         return '    let %s = hto_rt::rolling(&%s, %d_i64, "%s", "%s", %s);' % (
             dst, _var(a.id), w, mode, how, mc_s
+        )
+
+    if op == "paired":
+        a, b = nodes_by_id[args[0]], nodes_by_id[args[1]]
+        w, mode, how, mc = attrs["width_ns"], attrs["mode"], attrs["how"], attrs["min_count"]
+        mc_s = "Some(%d_usize)" % mc if mc is not None else "None"
+        return _emit_pair(
+            dst,
+            a,
+            b,
+            'hto_rt::paired(a, b, %d_i64, "%s", "%s", %s)' % (w, mode, how, mc_s),
+            reads=False,
         )
 
     if op == "asof":
@@ -296,7 +308,11 @@ def program(source, checked):
     lines.append("pub fn run(%s) -> Output {" % params)
     stream_inputs = [_rs_ident(name) for name, nid in ir_prog.inputs if nodes_by_id[nid].kind == "stream"]
     panel_inputs = [_rs_ident(name) for name, nid in ir_prog.inputs if nodes_by_id[nid].kind == "panel"]
-    if panel_inputs or any(n.from_panel for n in ir_prog.nodes):
+    needs_end_ts = any(
+        n.op == "bar" and (nodes_by_id[n.args[0]].kind == "panel" or nodes_by_id[n.args[0]].from_panel)
+        for n in ir_prog.nodes
+    )
+    if needs_end_ts:
         lines.append(
             "    let end_ts = hto_rt::end_of_sample(&[%s], &[%s]);"
             % (", ".join(stream_inputs), ", ".join(panel_inputs))

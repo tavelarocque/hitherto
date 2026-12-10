@@ -128,6 +128,13 @@ def _node_reach(node, got):
             return (r[0] + width, r[1], r[2], r[3])
         half = -(-width // 2) if node.grid is None else node.grid * ((width // 2) // node.grid)
         return (r[0] + half, r[1] + half, r[2], r[3])
+    if op == "paired":
+        r = _combine(args)
+        width = attrs["width_ns"]
+        if attrs["mode"] == "trailing":
+            return (r[0] + width, r[1], r[2], r[3])
+        half = -(-width // 2) if node.grid is None else node.grid * ((width // 2) // node.grid)
+        return (r[0] + half, r[1] + half, r[2], r[3])
     if op == "bar":
         r = args[0]
         width = attrs["width_ns"]

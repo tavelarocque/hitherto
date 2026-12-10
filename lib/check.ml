@@ -68,6 +68,7 @@ let bar_stamps = [ "at_end"; "at_start" ]
 let asof_directions = [ "backward"; "forward" ]
 let zscore_modes = [ "expanding"; "full_sample" ]
 let ewm_aggs = [ "mean"; "std" ]
+let pair_aggs = [ "cov"; "corr"; "beta" ]
 let across_modes = [ "rank"; "demean"; "zscore"; "mean"; "sum"; "count" ]
 
 (* The across modes that give one number for the whole universe at each
@@ -242,6 +243,13 @@ let later_causes (a_lag : Types.lag) (a : cause list) (b_lag : Types.lag) (b : c
    towards the later lag. *)
 let half_up (w : int64) : int64 = Int64.add (Int64.div w 2L) (Int64.rem w 2L)
 
+(* How far a centred window of width [window] reads ahead: half of it,
+   and on a bar grid the last whole bar within that half. *)
+let centred_reach (grid : Types.grid) (window : int64) : int64 =
+  match grid with
+  | Event -> half_up window
+  | Bar width -> Int64.mul (Int64.div (Int64.div window width) 2L) width
+
 let rec expr (env : env) (e : expr) : info =
   match e.v with
   | Number _ -> { ty = Num; known = None; causes = [] }
@@ -262,6 +270,7 @@ let rec expr (env : env) (e : expr) : info =
       | "shift" -> moved env e f args Types.lag_sub ~raises:false
       | "lead" -> moved env e f args Types.lag_add ~raises:true
       | "rolling" -> rolling env e f args
+      | "paired" -> paired env e f args
       | "bar" -> bar env e f args
       | "asof" -> asof env e f args
       | "zscore" -> scaled "zscore" env e f args
@@ -275,8 +284,8 @@ let rec expr (env : env) (e : expr) : info =
       | name ->
           fail f.loc
             "unknown function `%s`\n\
-            \  hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, \
-             `minmax`, `ewm`, `fill`, `across`, `present`, `top` and `ever`"
+            \  hint  : the functions are `shift`, `lead`, `rolling`, `paired`, `bar`, `asof`, \
+             `zscore`, `minmax`, `ewm`, `fill`, `across`, `present`, `top` and `ever`"
             name)
 
 (* Arithmetic. A number is a constant, known at every time, so it never
@@ -381,11 +390,7 @@ and rolling (env : env) (e : expr) (f : string located) (args : expr list) : inf
         word_arg ~fname ~position:"fourth" ~what:"an aggregation" aggregations how
       in
       List.iter (min_count_arg ~fname) least;
-      let reach =
-        match grid with
-        | Event -> half_up window
-        | Bar width -> Int64.mul (Int64.div (Int64.div window width) 2L) width
-      in
+      let reach = centred_reach grid window in
       let centred = String.equal mode "centred" in
       let causes =
         if centred then
@@ -402,6 +407,56 @@ and rolling (env : env) (e : expr) (f : string located) (args : expr list) : inf
       fail e.loc
         "`rolling` takes 4 or 5 arguments (a stream, a window, a window mode, an aggregation \
          and an optional minimum count), but got %d"
+        (List.length args)
+
+(* paired(a, b, w, mode, how, n): the covariance, correlation or beta
+   of two series over a window, counting the timestamps at which both
+   have a value. Its rows are those of a + b, and as for a + b the two
+   must be on one grid and the result is known once both sides are: the
+   later of the two lags. A centred window then adds half of itself, as
+   it does for `rolling`. *)
+and paired (env : env) (e : expr) (f : string located) (args : expr list) : info =
+  let fname = "paired" in
+  match args with
+  | l :: r :: span :: mode :: how :: count when List.compare_length_with count 1 <= 0 ->
+      let l_info = expr env l in
+      let r_info = expr env r in
+      let span_info = expr env span in
+      let l_shape, grid, l_lag = series_arg ~fname ~position:"first" l l_info in
+      let r_shape, r_grid, r_lag = series_arg ~fname ~position:"second" r r_info in
+      if not (Types.grid_equal grid r_grid) then
+        fail e.loc
+          "the two series of `paired` are on different grids, `%s` and `%s`: bring them to one \
+           grid with `bar` or `asof` first"
+          (Types.grid_to_string grid) (Types.grid_to_string r_grid);
+      let window = duration_arg ~fname ~position:"third" ~what:"window" span span_info in
+      positive ~fname ~what:"window" span window;
+      whole_bars ~fname ~what:"window" span grid window;
+      let mode = word_arg ~fname ~position:"fourth" ~what:"a window mode" window_modes mode in
+      let (_ : string) =
+        word_arg ~fname ~position:"fifth" ~what:"a pair aggregation" pair_aggs how
+      in
+      List.iter
+        (whole_count ~fname ~position:"sixth" ~what:"a minimum count" ~example:"10")
+        count;
+      let lag = Types.lag_max l_lag r_lag in
+      let causes = later_causes l_lag l_info.causes r_lag r_info.causes in
+      let shape = wider l_shape r_shape in
+      if String.equal "centred" mode then
+        let reach = centred_reach grid window in
+        let causes =
+          raised causes ~before:lag ~amount:reach f.loc
+            (Printf.sprintf "paired(..., %s, centred, ...)" (Duration.to_string window))
+            ~hint:
+              (Printf.sprintf "use `trailing`, or shift the inputs back by %s"
+                 (Duration.to_string reach))
+        in
+        { ty = shaped shape grid (Types.lag_add lag reach); known = None; causes }
+      else { ty = shaped shape grid lag; known = None; causes }
+  | _ ->
+      fail e.loc
+        "`paired` takes 5 or 6 arguments (two streams, a window, a window mode, a pair \
+         aggregation and an optional minimum count), but got %d"
         (List.length args)
 
 (* bar(s, d, f): one row every d, stamped with the end of its bar. The

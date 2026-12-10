@@ -61,6 +61,7 @@ INT64_MIN = -(2**63)
 FUTURE = "future"  # a lag with no finite bound
 ZSCORE_MODES = ("expanding", "full_sample")
 EWM_AGGS = ("mean", "std")
+PAIR_AGGS = ("cov", "corr", "beta")
 ASOF_DIRECTIONS = ("backward", "forward")
 AGGREGATIONS = ("sum", "mean", "std", "min", "max", "first", "last", "count")
 WINDOW_MODES = ("trailing", "centred")
@@ -346,6 +347,8 @@ def check_expr(env, node):
         return check_moved(env, node, +1)
     if name == "rolling":
         return check_rolling(env, node)
+    if name == "paired":
+        return check_paired(env, node)
     if name == "bar":
         return check_bar(env, node)
     if name == "asof":
@@ -375,8 +378,8 @@ def check_expr(env, node):
     raise CheckProblem(
         node.name_span[0],
         "unknown function `%s`\n"
-        "  hint  : the functions are `shift`, `lead`, `rolling`, `bar`, `asof`, `zscore`, `minmax`, "
-        "`ewm`, `fill`, `across`, `present`, `top` and `ever`" % name,
+        "  hint  : the functions are `shift`, `lead`, `rolling`, `paired`, `bar`, `asof`, `zscore`, "
+        "`minmax`, `ewm`, `fill`, `across`, `present`, `top` and `ever`" % name,
     )
 
 
@@ -583,6 +586,51 @@ def check_rolling(env, node):
         hint = "use `trailing`, or shift the input back by %s" % parser.duration_text(reach)
         causes = with_raise(stream, reach, placed(node, text), hint)
     return (stream[0], stream[1], lag, causes)
+
+
+def check_paired(env, node):
+    """paired(a, b, w, mode, how, n): the covariance, correlation or beta
+    of two series over a window, from the timestamps at which both have a
+    value. Its rows are those of a + b, and like a + b it is known once
+    both sides are; a centred window then adds half of itself, as it does
+    for `rolling`."""
+    fname = "paired"
+    if len(node.children) not in (5, 6):
+        raise CheckProblem(
+            node.start,
+            "`paired` takes 5 or 6 arguments (two streams, a window, a window mode, a pair "
+            "aggregation and an optional minimum count), but got %d" % len(node.children),
+        )
+    left_node, right_node, window_node, mode_node, how_node = node.children[:5]
+    left = check_expr(env, left_node)
+    right = check_expr(env, right_node)
+    window_value = check_expr(env, window_node)
+    need_series(fname, "first", left_node, left)
+    need_series(fname, "second", right_node, right)
+    if left[1] != right[1]:
+        raise CheckProblem(
+            node.start,
+            "the two series of `paired` are on different grids, `%s` and `%s`: bring them to one "
+            "grid with `bar` or `asof` first" % (grid_text(left[1]), grid_text(right[1])),
+        )
+    window = need_duration(fname, "third", "window", window_node, window_value)
+    need_positive(fname, "window", window_node, window)
+    need_whole_bars(fname, "window", window_node, left[1], window)
+    mode = need_word(fname, "fourth", "a window mode", WINDOW_MODES, mode_node)
+    need_word(fname, "fifth", "a pair aggregation", PAIR_AGGS, how_node)
+    for least_node in node.children[5:]:
+        need_count(fname, "sixth", "a minimum count", "10", least_node)
+    lag = right[2] if lag_at_most(left[2], right[2]) else left[2]
+    both = (together(left, right), left[1], lag, causes_of_later(left, right))
+    if mode == "centred":
+        if left[1] is None:
+            reach = -(-window // 2)  # half the window, rounded up
+        else:
+            reach = left[1] * ((window // 2) // left[1])  # the last whole bar within half
+        text = "paired(..., %s, centred, ...)" % parser.duration_text(window)
+        hint = "use `trailing`, or shift the inputs back by %s" % parser.duration_text(reach)
+        return (both[0], both[1], later(lag, reach), with_raise(both, reach, placed(node, text), hint))
+    return both
 
 
 def check_bar(env, node):

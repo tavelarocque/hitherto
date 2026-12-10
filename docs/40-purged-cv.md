@@ -75,14 +75,14 @@ The programs are `pipeline.hto` and `pipeline_fill.hto` on an invented stream, `
 | Program | Scheme | Training rows kept, over 4 folds | Changed | Largest relative move of a kept value | Rows next to the folds the purge dropped | Of those, changed |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | `pipeline` | walk-forward | 604 | 0 | 0 | 20 | 16 |
-| `pipeline` | k-fold | 717 | 0 | 3.4e-11 | 216 | 207 |
+| `pipeline` | k-fold | 717 | 0 | 0 | 216 | 207 |
 | `pipeline_fill` | walk-forward | 609 | 0 | 0 | 20 | 16 |
 | `many_stocks` | walk-forward | 3,016 | 0 | 0 | 120 | 48 |
 | panel, bounded | walk-forward | 921 | 0 | 0 | 48 | 38 |
-| panel, bounded | k-fold | 1,092 | 0 | 6.0e-13 | 297 | 279 |
+| panel, bounded | k-fold | 1,092 | 0 | 0 | 297 | 279 |
 | panel, `asof` | walk-forward | 3,088 | 0 | 0 | 72 | 24 |
 
-The last column is what makes the test mean something: most of the rows the purge took out do change when the test period changes, so a split that had kept them would have failed. Walk-forward rows match to the last bit. K-fold rows after a fold match to 1e-9 and not to the bit; see the limits.
+The last column is what makes the test mean something: most of the rows the purge took out do change when the test period changes, so a split that had kept them would have failed. Every kept row matches to the last bit, in k-fold too. That needed the change in docs/41: with pandas' own rolling sums, k-fold rows after a fold moved by up to 3.4e-11 (pipeline) and 6.0e-13 (the bounded panel), although they read none of the changed rows.
 
 The same script also checks:
 
@@ -98,20 +98,20 @@ It runs in about two and a half minutes and is in CI. `hitherto --lint` now sugg
 
 | Split | R² | IC (correlation of prediction and outcome) | IC by fold | Folds refused by `check` |
 | --- | ---: | ---: | --- | ---: |
-| shuffled k-fold | +0.0016 | +0.051 | +0.049 +0.068 +0.057 +0.044 +0.036 | 5 of 5 |
-| time blocks, no gap | −0.0126 | +0.033 | +0.023 +0.027 +0.025 +0.048 +0.042 | 5 of 5 |
-| `PurgedSplit` | −0.0131 | +0.033 | +0.023 +0.029 +0.025 +0.048 +0.040 | 0 of 5 |
+| shuffled k-fold | +0.0016 | +0.051 | +0.050 +0.067 +0.060 +0.041 +0.036 | 5 of 5 |
+| time blocks, no gap | −0.0120 | +0.033 | +0.024 +0.027 +0.025 +0.048 +0.041 | 5 of 5 |
+| `PurgedSplit` | −0.0119 | +0.033 | +0.025 +0.027 +0.025 +0.047 +0.042 | 0 of 5 |
 
 Shuffled k-fold, the default of `train_test_split` and of `KFold(shuffle=True)`, reports an IC about half as large again as the honest one and a positive R² where the honest one is negative: on this day the model does not beat predicting the average. Two things feed that number: each test second has its neighbours in training, sharing four of its five future seconds, and the model is trained on later hours of the same day. Neither is available live.
 
 The purge at the block boundaries changes almost nothing here: it took out 4,875 of 10,926,890 training rows (0.04%), and the IC moved in the third decimal. With five folds over one day and a 5-second label, the boundaries are a sliver of the data. The purge matters in proportion to the label horizon over the fold length: a 20-day forward return on daily data with monthly folds is the case where it decides the answer. That has not been run here.
 
-Timing on the Linux workspace (4 cores, 3 GB): 2 minutes 9 seconds for the whole script, 2.6 GB peak.
+Timing on the Linux workspace (4 cores, 3 GB): 2 minutes 9 seconds for the whole script, 2.6 GB peak. The numbers are from the runtime of docs/41; with pandas' own rolling sums the features differ in their last bits, and the same run gave fold ICs within 0.003 of these, the same three mean ICs to three decimals, and R² of −0.0126 and −0.0131 for the last two rows. A gradient-boosted model is that sensitive to the last bits of its inputs, which is one more reason to want them fixed.
 
 ## What this does not show
 
 - The rule is about input rows shared with the test labels. It does not catch a feature that is stale or a model tuned on the test folds by hand, and it does not decide whether training on later data than the test period (k-fold) is acceptable for a given use.
-- In the pandas backend a rolling sum, mean or standard deviation is pandas' own, which adds and subtracts as the window slides and carries its rounding from every earlier row. So in k-fold a row after the fold can move in the last bits when the fold's data changes: 3.4e-11 relative at most here. Where a rank compares two values that are equal in exact arithmetic, such a residue can break the tie differently; the check keeps share counts whole, so their sums are exact and this does not arise in it. Rolling sums that read only their own window would make k-fold exact to the bit too, and would also make a live engine started at 10:00 agree to the bit with one started at 09:30.
+- Centred rolling windows are still pandas' own, which carry rounding from earlier rows; a program whose features or labels use one is exact to the bit only in walk-forward.
 - The reach analysis is tested on the pandas backend. The other backends compute the same definitions and are tested against pandas, not under this check.
 - The real-day result is one day, one exchange, one model and one run. It shows how large the shuffled-split error can be, not how large it usually is.
 - `frame` puts a stream beside a panel by repeating it for every symbol; a program with only streams gives a table indexed by time alone.

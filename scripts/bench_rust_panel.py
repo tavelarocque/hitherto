@@ -183,10 +183,28 @@ fn main() {
 '''
 
 
+def _read_parquet_df(path):
+    try:
+        return pd.read_parquet(path)
+    except ImportError:
+        import polars as pl
+
+        df = pl.read_parquet(path)
+        data = {}
+        for col in df.columns:
+            s = df[col]
+            if isinstance(s.dtype, pl.Datetime):
+                ns = s.dt.epoch("ns").to_numpy()
+                data[col] = pd.DatetimeIndex(ns, tz=s.dtype.time_zone)
+            else:
+                data[col] = s.to_numpy()
+        return pd.DataFrame(data)
+
+
 def load_itch_inputs(data_dir):
-    mid_df = pd.read_parquet(os.path.join(data_dir, "mid.parquet"))
-    flow_df = pd.read_parquet(os.path.join(data_dir, "flow.parquet"))
-    idx_df = pd.read_parquet(os.path.join(data_dir, "index.parquet"))
+    mid_df = _read_parquet_df(os.path.join(data_dir, "mid.parquet"))
+    flow_df = _read_parquet_df(os.path.join(data_dir, "flow.parquet"))
+    idx_df = _read_parquet_df(os.path.join(data_dir, "index.parquet"))
 
     mid = {}
     for sym, g in mid_df.groupby("symbol", sort=True):
@@ -283,7 +301,9 @@ def verify(data_dir, out_dir):
     pd_panels.update(pd_res["features"])
     pd_panels.update(pd_res["labels"])
 
-    print(f"{'Output':<12} {'Rows':>10} {'NaN diffs':>10} {'Max abs diff':>14} {'Max rel diff':>14}")
+    bit_exact = {"momentum", "imbalance", "excess", "strength", "fwd_ret"}
+    total_bit_diffs = 0
+    print(f"{'Output':<12} {'Rows':>10} {'NaN diffs':>10} {'Bit diffs':>10} {'Max abs diff':>14} {'Max rel diff':>14}")
     for name in OUTPUT_NAMES:
         pd_panel = pd_panels[name]
         rs_panel = rust_panels[name]
@@ -293,6 +313,7 @@ def verify(data_dir, out_dir):
             continue
         rows = 0
         nan_diffs = 0
+        bit_diffs = 0
         max_abs = 0.0
         max_rel = 0.0
         for sym in sorted(pd_panel.keys()):
@@ -313,6 +334,7 @@ def verify(data_dir, out_dir):
             if np.any(both):
                 pv = pval[both]
                 rv = rval[both]
+                bit_diffs += int(np.sum(pv.view(np.uint64) != rv.view(np.uint64)))
                 pinf = np.isinf(pv)
                 rinf = np.isinf(rv)
                 if not np.array_equal(pinf, rinf) or not np.array_equal(np.sign(pv[pinf]), np.sign(rv[rinf])):
@@ -331,15 +353,21 @@ def verify(data_dir, out_dir):
                         max_rel = mr
         total_rows += rows
         total_nan_diffs += nan_diffs
-        if nan_diffs != 0 or max_rel > 1e-9:
+        total_bit_diffs += bit_diffs
+        if nan_diffs != 0:
             all_ok = False
-        print(f"{name:<12} {rows:>10,} {nan_diffs:>10} {max_abs:>14.2e} {max_rel:>14.2e}")
+        if name in bit_exact:
+            if bit_diffs != 0:
+                all_ok = False
+        elif max_rel > 1e-12:
+            all_ok = False
+        print(f"{name:<12} {rows:>10,} {nan_diffs:>10} {bit_diffs:>10} {max_abs:>14.2e} {max_rel:>14.2e}")
 
-    print(f"TOTAL        {total_rows:>10,} {total_nan_diffs:>10}")
+    print(f"TOTAL        {total_rows:>10,} {total_nan_diffs:>10} {total_bit_diffs:>10}")
     if not all_ok:
         print("PARITY CHECK FAILED", file=sys.stderr)
         sys.exit(1)
-    print("PARITY CHECK PASSED (exact row/timestamp/NaN parity across all 31,363,813 rows)")
+    print(f"PARITY CHECK PASSED (exact row/timestamp/NaN parity across all {total_rows:,} rows; {total_bit_diffs} total bit diffs)")
 
 
 def main():

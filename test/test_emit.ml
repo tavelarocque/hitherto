@@ -60,7 +60,7 @@ let%expect_test "a whole generated file" =
     def run(px):
         px = hto_rt.as_stream("px", px, bar=pd.Timedelta("1s"))
         ret = px / px.shift(freq=pd.Timedelta("1s")) - 1
-        mom = ret.rolling(pd.Timedelta("30s"), closed="right").mean()
+        mom = hto_rt.rolling_mean(ret.rolling(pd.Timedelta("30s"), closed="right"))
         fwd = px.shift(freq=-pd.Timedelta("5s")) / px - 1
         return {
             "features": {"mom": mom},
@@ -107,7 +107,7 @@ let%expect_test "a method is called on a name or a call, and anything else is br
         d = (a + b).shift(freq=pd.Timedelta("1s"))
         e = (-a).shift(freq=pd.Timedelta("1s"))
         f = a.shift(freq=pd.Timedelta("1s")).shift(freq=pd.Timedelta("2s"))
-        g = (a * 2).rolling(pd.Timedelta("10s"), closed="right").sum()
+        g = hto_rt.rolling_sum((a * 2).rolling(pd.Timedelta("10s"), closed="right"))
         h = a.shift(freq=pd.Timedelta("1s"))
         return {
             "features": {},
@@ -145,7 +145,7 @@ let%expect_test "a duration bound with let is written in where it is used, and e
         a = hto_rt.as_stream("a", a, bar=None)
         b = hto_rt.as_stream("b", b, bar=None)
         c = a.shift(freq=pd.Timedelta("30s"))
-        d = a.rolling(pd.Timedelta("2s"), closed="right").sum()
+        d = hto_rt.rolling_sum(a.rolling(pd.Timedelta("2s"), closed="right"))
         return {
             "features": {},
             "labels": {"c": c, "d": d},
@@ -160,8 +160,8 @@ let%expect_test "trailing and centred windows, both closed on the right" =
     def run(a, b):
         a = hto_rt.as_stream("a", a, bar=None)
         b = hto_rt.as_stream("b", b, bar=None)
-        c = a.rolling(pd.Timedelta("30s"), closed="right").mean()
-        d = a.rolling(pd.Timedelta("10s"), center=True, closed="right").mean()
+        c = hto_rt.rolling_mean(a.rolling(pd.Timedelta("30s"), closed="right"))
+        d = hto_rt.rolling_mean(a.rolling(pd.Timedelta("10s"), center=True, closed="right"))
         return {
             "features": {},
             "labels": {"c": c, "d": d},
@@ -179,8 +179,8 @@ let%expect_test "every aggregation" =
     def run(a, b):
         a = hto_rt.as_stream("a", a, bar=None)
         b = hto_rt.as_stream("b", b, bar=None)
-        c = a.rolling(pd.Timedelta("1s"), closed="right").sum()
-        d = a.rolling(pd.Timedelta("1s"), closed="right").mean()
+        c = hto_rt.rolling_sum(a.rolling(pd.Timedelta("1s"), closed="right"))
+        d = hto_rt.rolling_mean(a.rolling(pd.Timedelta("1s"), closed="right"))
         e = hto_rt.rolling_std(a.rolling(pd.Timedelta("1s"), closed="right"))
         f = a.rolling(pd.Timedelta("1s"), closed="right").min()
         g = a.rolling(pd.Timedelta("1s"), closed="right").max()
@@ -370,8 +370,8 @@ let%expect_test "the target program, compiled" =
         ret_1s = mid_1s / mid_1s.shift(freq=pd.Timedelta("1s")) - 1
         vol_60 = hto_rt.rolling_std(ret_1s.rolling(pd.Timedelta("1min"), closed="right"))
         flow_1s = hto_rt.bar(flow, pd.Timedelta("1s"), "sum")
-        momentum = ret_1s.rolling(pd.Timedelta("30s"), closed="right").mean() / vol_60
-        imbalance = flow_1s.rolling(pd.Timedelta("10s"), closed="right").sum()
+        momentum = hto_rt.rolling_mean(ret_1s.rolling(pd.Timedelta("30s"), closed="right")) / vol_60
+        imbalance = hto_rt.rolling_sum(flow_1s.rolling(pd.Timedelta("10s"), closed="right"))
         fwd_ret = mid_1s.shift(freq=-pd.Timedelta("5s")) / mid_1s - 1
         return {
             "features": {"momentum": momentum, "imbalance": imbalance},
@@ -424,8 +424,8 @@ let%expect_test "the carried program, compiled: a clock of counts and an asof ag
         ret_1s = mid_1s / mid_1s.shift(freq=pd.Timedelta("1s")) - 1
         vol_60 = hto_rt.rolling_std(ret_1s.rolling(pd.Timedelta("1min"), closed="right"))
         flow_1s = hto_rt.bar(flow, pd.Timedelta("1s"), "sum")
-        momentum = ret_1s.rolling(pd.Timedelta("30s"), closed="right").mean() / vol_60
-        imbalance = flow_1s.rolling(pd.Timedelta("10s"), closed="right").sum()
+        momentum = hto_rt.rolling_mean(ret_1s.rolling(pd.Timedelta("30s"), closed="right")) / vol_60
+        imbalance = hto_rt.rolling_sum(flow_1s.rolling(pd.Timedelta("10s"), closed="right"))
         fwd_ret = mid_1s.shift(freq=-pd.Timedelta("5s")) / mid_1s - 1
         return {
             "features": {"momentum": momentum, "imbalance": imbalance},
@@ -481,8 +481,8 @@ let%expect_test "the filled program, compiled" =
         ret_1s = mid_1s / mid_1s.shift(freq=pd.Timedelta("1s")) - 1
         vol_60 = hto_rt.rolling_std(ret_1s.rolling(pd.Timedelta("1min"), closed="right"))
         flow_1s = hto_rt.bar(flow, pd.Timedelta("1s"), "sum").fillna(0)
-        momentum = (ret_1s.rolling(pd.Timedelta("30s"), closed="right").mean() / vol_60).fillna(0)
-        imbalance = flow_1s.rolling(pd.Timedelta("10s"), closed="right").sum()
+        momentum = (hto_rt.rolling_mean(ret_1s.rolling(pd.Timedelta("30s"), closed="right")) / vol_60).fillna(0)
+        imbalance = hto_rt.rolling_sum(flow_1s.rolling(pd.Timedelta("10s"), closed="right"))
         fwd_ret = mid_1s.shift(freq=-pd.Timedelta("5s")) / mid_1s - 1
         return {
             "features": {"momentum": momentum, "imbalance": imbalance},
@@ -503,8 +503,8 @@ let%expect_test "a minimum count is pandas' min_periods, except for a count" =
     def run(a, b):
         a = hto_rt.as_stream("a", a, bar=None)
         b = hto_rt.as_stream("b", b, bar=None)
-        m = a.rolling(pd.Timedelta("10s"), closed="right", min_periods=5).mean()
-        s = a.rolling(pd.Timedelta("10s"), center=True, closed="right", min_periods=2).sum()
+        m = hto_rt.rolling_mean(a.rolling(pd.Timedelta("10s"), closed="right", min_periods=5))
+        s = hto_rt.rolling_sum(a.rolling(pd.Timedelta("10s"), center=True, closed="right", min_periods=2))
         lo = (a - b).rolling(pd.Timedelta("10s"), closed="right", min_periods=3).min()
         hi = a.rolling(pd.Timedelta("10s"), closed="right", min_periods=10).max()
         sd = hto_rt.rolling_std(a.rolling(pd.Timedelta("10s"), closed="right", min_periods=30))
@@ -551,8 +551,8 @@ let%expect_test "the program that waits for enough data, compiled" =
         vol_slow = hto_rt.rolling_std(ret_1s.rolling(pd.Timedelta("10min"), closed="right", min_periods=10))
         vol = vol_fast.fillna(vol_slow)
         flow_1s = hto_rt.bar(flow, pd.Timedelta("1s"), "sum")
-        momentum = ret_1s.rolling(pd.Timedelta("30s"), closed="right").mean() / vol
-        imbalance = flow_1s.rolling(pd.Timedelta("10s"), closed="right").sum()
+        momentum = hto_rt.rolling_mean(ret_1s.rolling(pd.Timedelta("30s"), closed="right")) / vol
+        imbalance = hto_rt.rolling_sum(flow_1s.rolling(pd.Timedelta("10s"), closed="right"))
         fwd_ret = mid_1s.shift(freq=-pd.Timedelta("5s")) / mid_1s - 1
         return {
             "features": {"momentum": momentum, "imbalance": imbalance},
@@ -584,7 +584,7 @@ let%expect_test "a function of one stream runs once for each symbol of a panel" 
         x = hto_rt.as_stream("x", x, bar=None)
         a = hto_rt.each(p, lambda s_: s_.shift(freq=pd.Timedelta("1s")))
         b = hto_rt.each(p, lambda s_: s_.shift(freq=-pd.Timedelta("2s")))
-        c = hto_rt.each(p, lambda s_: s_.rolling(pd.Timedelta("5s"), closed="right").mean())
+        c = hto_rt.each(p, lambda s_: hto_rt.rolling_mean(s_.rolling(pd.Timedelta("5s"), closed="right")))
         d = hto_rt.each(hto_rt.each(p, lambda s_: s_ + 1), lambda s_: hto_rt.rolling_std(s_.rolling(pd.Timedelta("4s"), center=True, closed="right")))
         e = hto_rt.each(p, lambda s_: hto_rt.rolling_count(s_.rolling(pd.Timedelta("3s"), closed="right"), 2))
         f = hto_rt.each(p, lambda s_: hto_rt.zscore(s_, "expanding"))
@@ -701,7 +701,7 @@ let%expect_test "across and the universes go through the runtime module" =
         g = hto_rt.across(p, hto_rt.ever(q), "rank")
         del q
         h = hto_rt.pair(p, hto_rt.across(p, hto_rt.present(p), "mean"), lambda a_, b_: a_ - b_)
-        i = x - hto_rt.across(p, hto_rt.top(hto_rt.each(p, lambda s_: s_.rolling(pd.Timedelta("5s"), closed="right").sum()), 3), "mean")
+        i = x - hto_rt.across(p, hto_rt.top(hto_rt.each(p, lambda s_: hto_rt.rolling_sum(s_.rolling(pd.Timedelta("5s"), closed="right"))), 3), "mean")
         j = hto_rt.across(hto_rt.each(p, lambda s_: s_.shift(freq=pd.Timedelta("1s"))), hto_rt.move(hto_rt.present(p), pd.Timedelta("1s")), "rank")
         return {
             "features": {"a": a, "b": b, "c": c, "d": d, "e": e, "h": h, "i": i, "j": j},
@@ -849,16 +849,16 @@ let%expect_test "the program for many stocks, compiled" =
         del clock
         index_ret = hto_rt.each(hto_rt.pair(index_1s, hto_rt.each(index_1s, lambda s_: s_.shift(freq=pd.Timedelta("1s"))), lambda a_, b_: a_ / b_), lambda s_: s_ - 1)
         del index_1s
-        momentum = hto_rt.each(hto_rt.pair(hto_rt.each(ret_1s, lambda s_: s_.rolling(pd.Timedelta("30s"), closed="right").mean()), vol_60, lambda a_, b_: a_ / b_), lambda s_: s_.fillna(0))
+        momentum = hto_rt.each(hto_rt.pair(hto_rt.each(ret_1s, lambda s_: hto_rt.rolling_mean(s_.rolling(pd.Timedelta("30s"), closed="right"))), vol_60, lambda a_, b_: a_ / b_), lambda s_: s_.fillna(0))
         del vol_60
-        imbalance = hto_rt.each(flow_1s, lambda s_: s_.rolling(pd.Timedelta("10s"), closed="right").sum())
+        imbalance = hto_rt.each(flow_1s, lambda s_: hto_rt.rolling_sum(s_.rolling(pd.Timedelta("10s"), closed="right")))
         del flow_1s
         excess = hto_rt.pair(ret_1s, index_ret, lambda a_, b_: a_ - b_)
         del index_ret
         fwd_ret = hto_rt.each(hto_rt.pair(hto_rt.each(mid_1s, lambda s_: s_.shift(freq=-pd.Timedelta("5s"))), mid_1s, lambda a_, b_: a_ / b_), lambda s_: s_ - 1)
         listed = hto_rt.present(mid_1s)
         del mid_1s
-        trades = hto_rt.each(hto_rt.bar_panel(flow, pd.Timedelta("1s"), "count", until=end_), lambda s_: s_.rolling(pd.Timedelta("30min"), closed="right").sum())
+        trades = hto_rt.each(hto_rt.bar_panel(flow, pd.Timedelta("1s"), "count", until=end_), lambda s_: hto_rt.rolling_sum(s_.rolling(pd.Timedelta("30min"), closed="right")))
         del flow
         busy = hto_rt.top(trades, 100)
         del trades
@@ -928,5 +928,28 @@ let%expect_test "bars of a minmax of a stream made from a panel run to the panel
         return {
             "features": {},
             "labels": {"a": a, "b": b, "c": c},
+        }
+    |}]
+
+let%expect_test "paired goes through the runtime module, symbol by symbol for a panel" =
+  body
+    (inputs
+   ^ "input p : Panel[event, lag 0ms]\n\
+      label c = paired(a, b, 10s, trailing, cov)\n\
+      label d = paired(a, shift(a, 1s), 10s, centred, corr, 3)\n\
+      label e = paired(p, a, 1min, trailing, beta)\n\
+      label f = paired(a, p, 1min, trailing, beta, 10)");
+  [%expect {|
+    def run(a, b, p):
+        a = hto_rt.as_stream("a", a, bar=None)
+        b = hto_rt.as_stream("b", b, bar=None)
+        p = hto_rt.as_panel("p", p, bar=None)
+        c = hto_rt.paired(a, b, pd.Timedelta("10s"), "cov")
+        d = hto_rt.paired(a, a.shift(freq=pd.Timedelta("1s")), pd.Timedelta("10s"), "corr", centred=True, at_least=3)
+        e = hto_rt.pair(p, a, lambda a_, b_: hto_rt.paired(a_, b_, pd.Timedelta("1min"), "beta"))
+        f = hto_rt.pair(a, p, lambda a_, b_: hto_rt.paired(a_, b_, pd.Timedelta("1min"), "beta", at_least=10))
+        return {
+            "features": {},
+            "labels": {"c": c, "d": d, "e": e, "f": f},
         }
     |}]

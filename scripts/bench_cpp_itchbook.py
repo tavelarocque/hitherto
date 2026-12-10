@@ -263,7 +263,7 @@ def main():
         exe = os.path.join(tmp, "itchbook_hitherto_bench")
         subprocess.run(
             [
-                cxx, "-std=c++20", "-O3", "-DNDEBUG",
+                cxx, "-std=c++20", "-O3", "-ffp-contract=off", "-DNDEBUG",
                 "-I", os.path.join(ROOT, "runtime"),
                 "-I", itch_inc,
                 "-I", tmp,
@@ -300,11 +300,12 @@ def main():
             rel = diff / np.maximum(np.abs(pval[both]), 1e-12) if np.any(both) else np.array([0.0])
             max_abs = float(np.max(diff))
             max_rel = float(np.max(rel))
-            assert max_rel < 1e-9, f"{name}: max_rel={max_rel:.3e}"
+            bit_diffs = int(np.sum(pval[both].view(np.uint64) != cval[both].view(np.uint64))) if np.any(both) else 0
+            assert bit_diffs == 0, f"{name}: {bit_diffs} bit diffs (max_abs={max_abs:.3e}, max_rel={max_rel:.3e})"
             nonzero = int(np.sum(both & (pval != 0.0)))
             assert nonzero > len(pts) // 2, f"{name}: only {nonzero} non-zero rows, parity would be vacuous"
             print(f"Parity [{name:<9}]: {len(pts):,} rows ({nonzero:,} non-zero), 0 NaN diffs, "
-                  f"max_abs={max_abs:.2e}, max_rel={max_rel:.2e}")
+                  f"{bit_diffs} bit diffs, max_abs={max_abs:.2e}, max_rel={max_rel:.2e}")
 
     print("ITCHBOOK + HITHERTO C++20 BRIDGE BENCHMARK & PARITY PASSED")
     return 0

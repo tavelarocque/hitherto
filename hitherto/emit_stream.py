@@ -136,6 +136,23 @@ class _Builder:
             v, k = self.build_expr(args[0])
             ctor = 'hto_rt_stream.RollingNode(%d, "%s", "%s", min_count=%s)' % (w_ns, mode, how, least)
             return self.build_unary(v, k, ctor)
+        if f == "paired" and len(args) >= 5:
+            w_ns = emit.duration_value(known, args[2])
+            mode = emit.word(args[3])
+            how = emit.word(args[4])
+            least = emit.number(args[5].text) if len(args) == 6 and args[5].kind == "number" else "None"
+            av, ak = self.build_expr(args[0])
+            bv, bk = self.build_expr(args[1])
+            make = 'hto_rt_stream.paired_node(%%s, %%s, %d, "%s", "%s", min_count=%s)' % (w_ns, mode, how, least)
+            out = self.fresh()
+            if ak == emit.STREAM and bk == emit.STREAM:
+                self.add("%s = %s" % (out, make % (av, bv)))
+                return out, emit.STREAM
+            self.add(
+                '%s = hto_rt_stream.PanelPairNode(%s, %s, "%s", "%s", lambda a, b: %s, reads=False)'
+                % (out, av, bv, ak, bk, make % ("a", "b"))
+            )
+            return out, emit.PANEL
         if f == "asof" and len(args) >= 2:
             if len(args) == 3 and emit.word(args[2]) == "forward":
                 raise emit.Unchecked("forward asof is not causal and cannot run in stream mode")

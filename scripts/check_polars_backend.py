@@ -59,6 +59,16 @@ def check_codegen_and_refusals():
                 err_pl = str(e)
             assert err_pd is not None and err_pd == err_pl, (name, err_pd, err_pl)
             refused += 1
+        elif "paired(" in open(path, encoding="utf-8").read():
+            # Not compiled by Polars yet: refused at the call, with a message
+            # that says so, and compiled by pandas.
+            hitherto.compile_file(path, backend="pandas")
+            try:
+                hitherto.compile_file(path, backend="polars")
+            except hitherto.CompileError as e:
+                assert "`paired` is not supported by the polars backend yet" in str(e), (name, str(e))
+            else:
+                raise AssertionError("%s: the polars backend compiled `paired`" % name)
         else:
             prog = hitherto.compile_file(path, backend="polars")
             assert prog.backend == "polars"

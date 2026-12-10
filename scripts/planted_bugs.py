@@ -1187,8 +1187,14 @@ BUGS = [
     (
         "the runtime's standard deviation is used for a mean",
         "lib/emit.ml",
-        '| "std", _ -> Printf.sprintf "hto_rt.rolling_std(%s)" (window ~counted:true)',
-        '| "mean", _ -> Printf.sprintf "hto_rt.rolling_std(%s)" (window ~counted:true)',
+        '| "std", _ -> Printf.sprintf "hto_rt.rolling_std(%s)" (window ~counted:true)\n'
+        '          | "count", Some n ->\n'
+        '              Printf.sprintf "hto_rt.rolling_count(%s, %s)" (window ~counted:false) n\n'
+        '          | (("sum" | "mean") as how), _ ->',
+        '| ("std" | "mean"), _ -> Printf.sprintf "hto_rt.rolling_std(%s)" (window ~counted:true)\n'
+        '          | "count", Some n ->\n'
+        '              Printf.sprintf "hto_rt.rolling_count(%s, %s)" (window ~counted:false) n\n'
+        '          | ("sum" as how), _ ->',
     ),
     (
         "a constant window's spread is left to pandas",  # the same text as RESIDUE_BUG
@@ -1727,8 +1733,8 @@ BUGS = [
     (
         'across is missing from the list of functions in the hint',
         'lib/check.ml',
-        '             `minmax`, `ewm`, `fill`, `across`, `present`, `top` and `ever`"',
-        '             `minmax`, `ewm`, `fill`, `present`, `top` and `ever`"',
+        '             `zscore`, `minmax`, `ewm`, `fill`, `across`, `present`, `top` and `ever`"',
+        '             `zscore`, `minmax`, `ewm`, `fill`, `present`, `top` and `ever`"',
     ),
     (
         'a number on the left of a panel is put on its right',
@@ -2088,8 +2094,8 @@ BUGS = [
     (
         "minmax is missing from the list of functions in the hint",
         "lib/check.ml",
-        "`zscore`, \\\n             `minmax`, `ewm`, `fill`,",
-        "`zscore`, \\\n             `ewm`, `fill`,",
+        "`asof`, \\\n             `zscore`, `minmax`, `ewm`, `fill`,",
+        "`asof`, \\\n             `zscore`, `ewm`, `fill`,",
     ),
     (
         "a minmax of a panel is generated as if it were of a stream",
@@ -2277,6 +2283,85 @@ BUGS = [
         "runtime/hto_rt.py",
         "    there = values == values\n",
         "    there = np.ones(len(values), dtype=bool)\n",
+    ),
+    # paired: two series over a window.
+    (
+        "a centred paired adds nothing to the lag",
+        "lib/check.ml",
+        "        { ty = shaped shape grid (Types.lag_add lag reach); known = None; causes }",
+        "        { ty = shaped shape grid lag; known = None; causes }",
+    ),
+    (
+        "paired takes the lag of its first series only",
+        "lib/check.ml",
+        "      let lag = Types.lag_max l_lag r_lag in",
+        "      let lag = l_lag in",
+    ),
+    (
+        "paired accepts two series on different grids",
+        "lib/check.ml",
+        "      if not (Types.grid_equal grid r_grid) then",
+        "      if false then",
+    ),
+    (
+        "the Python checker takes paired's lag from its first series",
+        "hitherto/checker.py",
+        "    lag = right[2] if lag_at_most(left[2], right[2]) else left[2]\n    both = (",
+        "    lag = left[2]\n    both = (",
+    ),
+    (
+        "the Python checker calls paired's minimum count its fifth argument",
+        "hitherto/checker.py",
+        'need_count(fname, "sixth", "a minimum count", "10", least_node)',
+        'need_count(fname, "fifth", "a minimum count", "10", least_node)',
+    ),
+    (
+        "paired drops its minimum count in the generated code",
+        "lib/emit.ml",
+        '        | [ { v = Number text; _ } ] -> ", at_least=" ^ number text',
+        '        | [ { v = Number _; _ } ] -> ""',
+    ),
+    (
+        "the rows of paired reach only as far as its first series",
+        "lib/emit.ml",
+        '      | "paired", a :: b :: _ -> latest (bound_of env a) (bound_of env b)',
+        '      | "paired", a :: _ :: _ -> bound_of env a',
+    ),
+    (
+        "a beta divides by the spread of the first series",
+        "runtime/hto_rt.py",
+        "            result = np.where(cyy > 0, cxy / cyy, np.nan)",
+        "            result = np.where(cyy > 0, cxy / cxx, np.nan)",
+    ),
+    (
+        "paired joins the two parts of a window without the gap between their means",
+        "runtime/hto_rt.py",
+        "    return m_1 + m_2 + np.where((n1 > 0) & (n2 > 0), du * dv * n1 * n2 / n, 0.0)",
+        "    return m_1 + m_2",
+    ),
+    (
+        "paired keeps only the rows of its first series",
+        "runtime/hto_rt.py",
+        '    a, b = a.astype("float64").align(b.astype("float64"), join="outer")',
+        '    a, b = a.astype("float64").align(b.astype("float64"), join="left")',
+    ),
+    (
+        "paired ignores its minimum count",
+        "runtime/hto_rt.py",
+        "    least = 2 if at_least is None else max(2, at_least)",
+        "    least = 2",
+    ),
+    (
+        "a centred paired is worked out as a trailing one",
+        "runtime/hto_rt.py",
+        "    parts = _paired_centred if centred else _paired_trailing",
+        "    parts = _paired_trailing",
+    ),
+    (
+        "one infinite value leaves the rest of its block missing again",
+        "runtime/hto_rt.py",
+        "    there = np.isfinite(values)\n    label, first, window_from = _blocks(series.index, width)",
+        "    there = values == values\n    label, first, window_from = _blocks(series.index, width)",
     ),
 ]
 
@@ -3245,8 +3330,8 @@ PY_BUGS = [
     (
         "the Python checker leaves minmax out of the list of functions in the hint",
         "hitherto/checker.py",
-        "`asof`, `zscore`, `minmax`, \"",
-        "`asof`, `zscore`, \"",
+        "`asof`, `zscore`, \"\n        \"`minmax`, `ewm`",
+        "`asof`, `zscore`, \"\n        \"`ewm`",
     ),
     (
         "the Python checker lets a full-sample minmax keep its lag",
@@ -3593,7 +3678,10 @@ def main():
         works = []
         for n in range(jobs):
             work = os.path.join(tmp, "copy%d" % n, "hitherto")
-            shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns(".git"))
+            # shutil.copy and not copy2: a copy keeps no old dates, because
+            # macOS deletes files in its temporary folder that look more than
+            # three days old, and took files out of the copies mid-run.
+            shutil.copytree(ROOT, work, ignore=shutil.ignore_patterns(".git"), copy_function=shutil.copy)
             works.append(work)
 
         code, out = run(["dune", "build"], works[0])

@@ -12,8 +12,8 @@ rule is checked, by changing the data and watching what moves:
      so no bar appears or disappears for that reason alone). The program
      is run again and every training row the split kept must come out
      identical, value for value, with missing values in the same places.
-     For k-fold, rows after the fold must match to 1e-9 relative: pandas'
-     rolling sums carry rounding from every earlier row (docs/40).
+     This holds for k-fold too, because the runtime works every rolling
+     sum, mean and spread out from the window's own rows (docs/41).
   2. The purge is not idle: rows next to the fold that the split dropped
      do change, so a split that kept them would have failed (1).
   3. `PurgedSplit.check` passes every split PurgedSplit makes and refuses
@@ -98,7 +98,7 @@ def _changed_series(s, lo, hi, rng):
     inside = (t >= lo) & (t <= hi)
     inside[0] = inside[-1] = False  # the first and last rows stay as they are
     values = s.to_numpy(dtype="float64").copy()
-    whole = bool(np.all(values == np.round(values)))  # share counts stay whole numbers
+    whole = bool(np.all(values == np.round(values)))  # share counts stay whole numbers, as real ones are
     k = int(inside.sum())
     if k:
         if whole:
@@ -154,11 +154,13 @@ def differ(a, b, tol):
     return ~np.all(both_nan | close, axis=1)
 
 
-# Walk-forward keeps only rows before the fold, and those must match to the
-# last bit. K-fold also keeps rows after it, and pandas' rolling sums carry
-# their rounding forward from every earlier row, so there the rows must
-# match to TOL_KFOLD: see the limits in docs/40.
-TOL_KFOLD = 1e-9
+# Kept rows must match to the last bit, in k-fold as in walk-forward. That
+# holds because the runtime works each rolling sum, mean and spread out
+# from the window's own rows (hto_rt.rolling_window). With pandas' own
+# rolling sums, which carry rounding forward from every earlier row, k-fold
+# rows after a fold moved by up to 3.4e-11 here; set this to 1e-9 to run
+# the check against such a runtime.
+TOL_KFOLD = 0
 
 
 def changed_test(prog, inputs, scheme, folds=4, seed=0, quiet=False):
@@ -230,7 +232,7 @@ def run_changed_tests(progs, which=None, quiet=False):
             kept_n, kept_bad, dropped_bad, dropped_n, worst = changed_test(prog, inputs, scheme, quiet=quiet)
             if not quiet:
                 print("  %-13s %-12s kept %6d rows, %d changed (largest relative move %.1e); "
-                      "dropped %5d next to the folds, %d of them changed by more than 1e-9"
+                      "dropped %5d next to the folds, %d of them changed"
                       % (name, scheme, kept_n, kept_bad, worst, dropped_n, dropped_bad))
             if kept_bad:
                 ok = False

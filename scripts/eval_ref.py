@@ -33,6 +33,19 @@ Definitions, for a stream s:
                           that timestamp, and missing if b has no row there
     rolling(s, w, mode, f, n)   the same window, and missing unless it holds at least n
                           values that are present; this holds for `count` as well
+    paired(a, b, w, mode, f)   one row for every timestamp a or b has, as for a + b; at
+                          each, f over the pairs (a, b) in the same window as `rolling`,
+                          counting only timestamps at which both have a value:
+                          cov    the sum of (a - mean a)(b - mean b), over one less than
+                                 the number of pairs
+                          beta   that sum over the sum of (b - mean b) squared, missing
+                                 if that is zero
+                          corr   that sum over the square root of the product of the two
+                                 sums of squares, missing if either is zero, and held to
+                                 between -1 and 1; exactly 1 or -1 for two pairs
+                          Missing with fewer than two pairs, and where a pair in the
+                          window has an infinite value
+    paired(a, b, w, mode, f, n)  the same, and missing with fewer than n pairs
 
 An aggregation ignores missing values. With none present it gives
 missing, except `count`, which gives zero. The standard deviation
@@ -263,6 +276,49 @@ def rolling(stream, window, mode, how, least=None):
     return out
 
 
+def deviations(values):
+    """Each value less the mean, exactly zero when all are the same."""
+    if min(values) == max(values):
+        return [0.0] * len(values)
+    mean = total(values) / len(values)
+    return [v - mean for v in values]
+
+
+def paired(a, b, window, mode, how, least=None):
+    left, right = dict(a), dict(b)
+    stamps = sorted(set(left) | set(right))
+    rows = [(t, left.get(t, NAN), right.get(t, NAN)) for t in stamps]
+    out = []
+    for t in stamps:
+        if mode == "trailing":
+            inside = [(x, y) for u, x, y in rows if t - window < u <= t]
+        else:
+            inside = [(x, y) for u, x, y in rows if -window < 2 * (u - t) <= window]
+        pairs = [(x, y) for x, y in inside if not missing(x) and not missing(y)]
+        n = len(pairs)
+        if n < 2 or (least is not None and n < least) or any(
+                math.isinf(x) or math.isinf(y) for x, y in pairs):
+            out.append((t, NAN))
+            continue
+        dx = deviations([x for x, _ in pairs])
+        dy = deviations([y for _, y in pairs])
+        cxy = total(u * v for u, v in zip(dx, dy))
+        cxx = total(u * u for u in dx)
+        cyy = total(v * v for v in dy)
+        if how == "cov":
+            value = cxy / (n - 1)
+        elif how == "beta":
+            value = cxy / cyy if cyy > 0 else NAN
+        elif cxx > 0 and cyy > 0 and n == 2:
+            value = math.copysign(1.0, cxy)  # two points lie on a line
+        elif cxx > 0 and cyy > 0:
+            value = min(1.0, max(-1.0, cxy / math.sqrt(cxx * cyy)))
+        else:
+            value = NAN
+        out.append((t, value))
+    return out
+
+
 def bar(stream, width, how, at_start, until=None):
     """`until` is the time of the last row the bars must reach. For one
     stream that is its own last row. For a symbol of a panel it is the
@@ -445,6 +501,10 @@ def reach(reaches, durations, node):
         name, args = node.text, node.children
         if name in ("present", "top", "ever"):
             return None
+        if name == "paired":  # the rows of a + b
+            sides = [reach(reaches, durations, child) for child in args[:2]]
+            sides = [side for side in sides if side is not None]
+            return max(sides) if sides else None
         first = reach(reaches, durations, args[0])
         if first is None:
             return None
@@ -470,6 +530,8 @@ def from_panel(names, node):
         return from_panel(names, node.children[0])
     if node.kind == "binop":
         return any(from_panel(names, child) for child in node.children)
+    if node.kind == "call" and node.text == "paired":
+        return any(from_panel(names, child) for child in node.children[:2])
     if node.kind == "call" and node.text not in ("present", "top", "ever"):
         return from_panel(names, node.children[0])
     return False
@@ -505,6 +567,12 @@ def evaluate(env, durations, node, reaches=None, panels=frozenset()):
             least = int(args[4].text) if len(args) == 5 else None
             window, mode, how = duration_of(durations, args[1]), args[2].text, args[3].text
             return each(value, lambda stream: rolling(stream, window, mode, how, least))
+        if name == "paired":
+            a = evaluate(env, durations, args[0], reaches, panels)
+            b = evaluate(env, durations, args[1], reaches, panels)
+            least = int(args[5].text) if len(args) == 6 else None
+            window, mode, how = duration_of(durations, args[2]), args[3].text, args[4].text
+            return pair(a, b, lambda x, y: paired(x, y, window, mode, how, least))
         if name == "bar":
             value = evaluate(env, durations, args[0], reaches, panels)
             at_start = len(args) == 4 and args[3].text == "at_start"

@@ -21,7 +21,7 @@ import os
 from . import checker, lexer, parser
 
 BUILTIN_NAMES = {
-    "shift", "lead", "rolling", "bar", "asof", "as_of", "latest_revision",
+    "shift", "lead", "rolling", "paired", "bar", "asof", "as_of", "latest_revision",
     "zscore", "minmax", "ewm", "fill", "across", "present", "top", "ever",
     "abs", "log", "exp", "sqrt", "sign", "clip",
     "gt", "ge", "lt", "le", "eq", "ne", "where",

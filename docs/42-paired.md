@@ -69,3 +69,7 @@ Both remaining backends now compile `paired` (`NOT_YET` in `hitherto/support.py`
 ## Version 0.8.0
 
 Version 0.8.0 covers this, the trailing windows worked out from their own rows in pandas (docs/41) and in Rust and C++ (docs/43), and `paired` in the streaming, Rust and C++ backends.
+
+## Version 0.9.0
+
+Version 0.9.0 adds `paired` in Polars and OCaml Incremental, so every backend compiles it; OCaml takes trailing windows only, as it does for `rolling`. It also adds `examples/market_beta_lagged.hto`, a Dimson beta on the index's previous minute, and docs/44 on why betas of busy stocks fall at high frequency.

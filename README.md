@@ -528,7 +528,7 @@ LICENSE               MIT
 | `39-live-across.md` | Watermarks in the Python streaming backend, so `top` and `across` release each bar as soon as it is complete |
 | `40-purged-cv.md` | `PurgedSplit` and `reach`: cross-validation folds purged by how far the program's labels read ahead and its features read back, checked by changing each test fold's data |
 | `41-rolling-from-own-rows.md` | Trailing rolling sums, means and spreads worked out from each window's own rows, so k-fold is exact to the bit and a value does not depend on where the data starts |
-| `42-paired.md` | `paired`: covariance, correlation and beta of two series over one window, its lag and row rules, betas on the 200-stock day, where one-second returns show the Epps effect, and version 0.8.0 |
+| `42-paired.md` | `paired`: covariance, correlation and beta of two series over one window, its lag and row rules, betas on the 200-stock day, where one-second returns show the Epps effect, and versions 0.8.0 and 0.9.0 |
 | `43-own-rows-in-rust-and-cpp.md` | The same own-rows arithmetic in the Rust and C++ backends, which now match pandas to the bit on trailing sums, means and spreads |
 | `44-betas-that-come-late.md` | Why high-frequency betas of the 200 stocks are low (they follow the index late, which a Hayashi-Yoshida covariance does not fix), and a Dimson beta written with `paired` and `shift` |
 

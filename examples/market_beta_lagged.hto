@@ -1,0 +1,28 @@
+# market_beta.hto with the index's previous minute added: a Dimson beta.
+#
+# A stock that trades a few times a minute follows the index late, by more
+# than a minute for many of the 200 stocks of the real day, so its beta to
+# the index's return in the same minute is too low. Adding its beta to the
+# index's return in the minute before catches the part that comes late.
+# docs/44 has the numbers, and why a Hayashi-Yoshida covariance, which
+# corrects for prices seen at different moments, did not help here.
+#
+# `shift(index_ret, 1min)` is the index's return one minute earlier, so it
+# lowers the lag and the feature stays a feature.
+input mid   : Panel[event, lag 0ms]
+input index : Stream[event, lag 0ms]
+
+let clock     = bar(mid, 1min, count)
+let px        = asof(clock, mid)
+let ret       = px / shift(px, 1min) - 1
+
+let index_px  = asof(bar(index, 1min, count), index)
+let index_ret = index_px / shift(index_px, 1min) - 1
+
+let same_minute  = paired(ret, index_ret, 60min, trailing, beta, 30)
+let minute_after = paired(ret, shift(index_ret, 1min), 60min, trailing, beta, 30)
+
+feature exposure = same_minute + minute_after
+feature same     = same_minute
+
+label fwd_ret = lead(px, 1min) / px - 1

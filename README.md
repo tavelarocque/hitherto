@@ -373,7 +373,8 @@ python3 scripts/diff_itch.py        # the compiled pipelines on every exported d
 python3 scripts/demo_itch.py        # compile a pipeline and run it on a real day
 python3 scripts/export_panel.py     # write demo/data/panels/: 200 stocks of one day (needs the tape)
 python3 scripts/diff_panel.py       # the many-stocks program on those 200, checked five ways
-python3 scripts/check_beta_real_day.py          # market_beta.hto on those 200, by hand and with the day changed
+python3 scripts/check_beta_real_day.py          # the two beta programs on those 200, by hand and with the day changed
+python3 scripts/measure_lagged_beta.py          # why their betas are low at high frequency (docs/44)
 python3 scripts/bench_market_beta_real_day.py   # the same in Rust and C++, to the bit against pandas
 python3 scripts/demo_universe.py    # what a list of stocks made with hindsight knows
 python3 scripts/fair_baseline.py    # the same against looser honest lists, with a second route
@@ -406,6 +407,8 @@ The generated file defines one function, `run`, which takes a pandas Series inde
 `examples/many_stocks.hto` is the filled program with panels for inputs and one index stream beside them, followed by two universes built from the data and three features that compare stocks with `across`. It has been run on 200 real stocks.
 
 `examples/market_beta.hto` gives each stock's beta and correlation to the index over the last hour, from one-minute returns of carried prices, and the part of its return the market does not explain. It has been run on the same 200 stocks (docs/42).
+
+`examples/market_beta_lagged.hto` adds the beta on the index's previous minute, a Dimson beta, because many of those stocks follow the index a minute or more late. On that day it raises the median beta of the 40 most traded from 0.763 to 1.003, close to the 1.072 of five-minute returns. docs/44 has why a Hayashi-Yoshida covariance did not help there.
 
 `examples/whole_day_universe.hto` makes three lists of active stocks from the same trades: active now, active so far today, and active at some point in the whole day. The third is refused in a feature. `scripts/demo_universe.py` measures what it knows that the other two do not, and `scripts/fair_baseline.py` repeats that with the honest lists given looser tests.
 
@@ -465,7 +468,8 @@ scripts/demo_itch.py  a pipeline, compiled and run on a real day
 scripts/export_panel.py  many stocks of one day from a tape, chosen by a fixed rule
 scripts/many_by_hand.py  the many-stocks program written by hand on one table
 scripts/diff_panel.py  the many-stocks program on real stocks, checked five ways
-scripts/check_beta_real_day.py  market_beta.hto on real stocks, by hand and with the day changed
+scripts/check_beta_real_day.py  the two beta programs on real stocks, by hand and with the day changed
+scripts/measure_lagged_beta.py  the measurements behind docs/44, outside the language
 scripts/bench_market_beta_real_day.py  market_beta.hto in Rust and C++ on real stocks, to the bit
 scripts/demo_universe.py  what a list of stocks made with hindsight knows
 scripts/fair_baseline.py  the same at looser tests, with a second route and an interval
@@ -524,6 +528,7 @@ LICENSE               MIT
 | `41-rolling-from-own-rows.md` | Trailing rolling sums, means and spreads worked out from each window's own rows, so k-fold is exact to the bit and a value does not depend on where the data starts |
 | `42-paired.md` | `paired`: covariance, correlation and beta of two series over one window, its lag and row rules, betas on the 200-stock day, where one-second returns show the Epps effect, and version 0.8.0 |
 | `43-own-rows-in-rust-and-cpp.md` | The same own-rows arithmetic in the Rust and C++ backends, which now match pandas to the bit on trailing sums, means and spreads |
+| `44-betas-that-come-late.md` | Why high-frequency betas of the 200 stocks are low (they follow the index late, which a Hayashi-Yoshida covariance does not fix), and a Dimson beta written with `paired` and `shift` |
 
 ## Licence
 

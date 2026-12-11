@@ -44,7 +44,7 @@ A centred window uses pandas' rolling sums about one shift for the whole series,
 
 `scripts/check_beta_real_day.py` runs `market_beta.hto` on the 200 NASDAQ stocks of 30 January 2020 and checks it three ways.
 
-- By hand, with pandas' own resample and its rolling `cov`, `var` and `corr` on one regular grid, which share nothing with `hto_rt.paired` but pandas: 131,070 beta and correlation values agree within 3.3e-13 relative, and are missing at the same rows.
+- By hand, with pandas' own resample and its rolling `cov`, `var` and `corr` on one regular grid, which share nothing with `hto_rt.paired` but pandas: 131,457 beta and correlation values agree within 3.3e-13 relative (131,070 before docs/44 corrected the hand version, which had no row one minute after a stock's last price), and are missing at the same rows.
 - The day changed after each of six cut times, with prices moved, rows dropped, a quarter of the stocks stopping at the cut and the index changed: 655,119 feature rows at or before the cuts stayed identical to the bit, and the label showed its leak at all six.
 - A run on the whole day takes 1.16 to 1.26 seconds, on one machine (an Apple M5 Pro, three runs).
 

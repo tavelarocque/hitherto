@@ -4,7 +4,7 @@ and prints what `htoc` prints."""
 import os
 import sys
 
-from . import checker, emit, emit_cpp, emit_ocaml, emit_polars, emit_rust, emit_stream, ir, lexer, linter, lsp, parser, support
+from . import checker, emit, emit_cpp, emit_ocaml, emit_polars, emit_rust, emit_stream, ir, lexer, linter, lsp, native, parser, support
 from .version import VERSION
 
 USAGE = """usage: hitherto <file.hto>            compile to Python and print it
@@ -23,6 +23,13 @@ def main(arguments=None):
     arguments = sys.argv[1:] if arguments is None else arguments
     if arguments == ["--version"]:
         print(VERSION)
+        return 0
+    if arguments == ["--runtime-dir"]:
+        try:
+            print(native.runtime_dir())
+        except FileNotFoundError as e:
+            sys.stderr.write("hitherto: %s\n" % e)
+            return 2
         return 0
     if arguments and arguments[0] == "--lsp":
         if arguments[1:] == []:

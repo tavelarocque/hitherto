@@ -3786,6 +3786,42 @@ PACKAGE_BUGS = [
         '    return [sys.executable, "-m", "hitherto"], env',
         '    return [sys.executable, "-m", "hitherto"], None',
     ),
+    (
+        'the build leaves the OCaml runtime out of the package',
+        'setup.py',
+        'NATIVE = ["hto_rt.hpp", "hto_rt.rs", "hto_rt_incr.ml"]',
+        'NATIVE = ["hto_rt.hpp", "hto_rt.rs"]',
+    ),
+    (
+        'the build puts the native runtimes in the package folder itself, not in runtime/',
+        'setup.py',
+        'out = os.path.join(self.build_lib, "hitherto", "runtime")',
+        'out = os.path.join(self.build_lib, "hitherto")',
+    ),
+    (
+        'the sdist leaves out hto_rt.hpp',
+        'MANIFEST.in',
+        'include runtime/hto_rt.hpp runtime/hto_rt.rs runtime/hto_rt_incr.ml',
+        'include runtime/hto_rt.rs runtime/hto_rt_incr.ml',
+    ),
+    (
+        'an install looks for its runtimes only where a checkout keeps them',
+        'hitherto/native.py',
+        'for folder in (os.path.join(package, "runtime"), ',
+        'for folder in (os.path.join(os.path.dirname(package), "runtime"), ',
+    ),
+    (
+        '`hitherto --runtime-dir` prints the folder above the runtimes',
+        'hitherto/__main__.py',
+        'print(native.runtime_dir())',
+        'print(os.path.dirname(native.runtime_dir()))',
+    ),
+    (
+        "the build copies the Rust runtime under the C++ runtime's name",
+        'setup.py',
+        'shutil.copyfile(os.path.join(here, "runtime", name), os.path.join(out, name))',
+        'shutil.copyfile(os.path.join(here, "runtime", NATIVE[1] if name == NATIVE[0] else name), os.path.join(out, name))',
+    ),
 ]
 PACKAGE_FILES = {rel for _, rel, _, _ in PACKAGE_BUGS}
 

@@ -56,7 +56,29 @@ REFUSED = {
     "bytes_lexer.hto": "input a : Num\nlet b = a + \u00e9\n",
 }
 # What is in a release: the files pyproject.toml needs and no others.
-RELEASE = ["pyproject.toml", "WRITEUP.md", "LICENSE", "hitherto", os.path.join("runtime", "hto_rt.py"), os.path.join("runtime", "hto_rt_polars.py"), os.path.join("runtime", "hto_rt_stream.py")]
+RELEASE = ["pyproject.toml", "setup.py", "MANIFEST.in", "WRITEUP.md", "LICENSE", "hitherto",
+           os.path.join("runtime", "hto_rt.py"), os.path.join("runtime", "hto_rt_polars.py"), os.path.join("runtime", "hto_rt_stream.py"),
+           os.path.join("runtime", "hto_rt.hpp"), os.path.join("runtime", "hto_rt.rs"), os.path.join("runtime", "hto_rt_incr.ml")]
+NATIVE = ["hto_rt.hpp", "hto_rt.rs", "hto_rt_incr.ml"]
+
+# A C++ program that runs the header compiled from examples/pipeline.hto
+# on two short streams, to show that the installed hto_rt.hpp is enough.
+CPP_MAIN = r"""
+#include <cstdio>
+#include "pipeline.hpp"
+int main() {
+  std::vector<std::int64_t> ts;
+  std::vector<double> mid, flow;
+  for (int i = 0; i < 120; ++i) {
+    ts.push_back(1'000'000'000LL * 34200 + 250'000'000LL * i);
+    mid.push_back(100.0 + 0.01 * (i % 7));
+    flow.push_back((i % 3) - 1.0);
+  }
+  auto out = hitherto_gen::run(hto_rt::Stream::from_vecs(ts, mid), hto_rt::Stream::from_vecs(ts, flow));
+  std::printf("%zu\n", out.momentum.size());
+  return out.momentum.size() > 0 ? 0 : 1;
+}
+"""
 
 
 def htoc(arguments, cwd=None):
@@ -297,8 +319,16 @@ def check_install(tmp):
             shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__"))
         else:
             shutil.copy(src, dst)
+    # A release is an sdist and a wheel built from it, so the install goes
+    # the same way: what MANIFEST.in leaves out of the sdist is missing here.
+    sdists = os.path.join(tmp, "sdist")
+    p = subprocess.run([sys.executable, "-c", "import sys, setuptools.build_meta as b; print(b.build_sdist(sys.argv[1]))", sdists],
+                       capture_output=True, text=True, cwd=release)
+    if p.returncode != 0:
+        return ["setuptools could not build an sdist:\n%s%s" % (p.stdout, p.stderr)], None
+    sdist = os.path.join(sdists, p.stdout.strip().splitlines()[-1])
     p = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--no-deps", "--no-build-isolation",
-                        "--disable-pip-version-check", "--root-user-action", "ignore", "--target", target, release],
+                        "--disable-pip-version-check", "--root-user-action", "ignore", "--target", target, sdist],
                        capture_output=True, text=True)
     if p.returncode != 0:
         return ["pip could not install the package:\n%s%s" % (p.stdout, p.stderr)], None
@@ -334,7 +364,63 @@ def check_install(tmp):
                              env=dict(env, PYTHONPATH=target))
     if (command.stdout, command.stderr, command.returncode) != htoc(["--check", pipeline]):
         return ["the installed command `hitherto --check` does not print what `htoc --check` prints:\n%r" % (command,)], None
-    return [], child.stdout.strip()
+    found, built = check_native(tmp, target, env, pipeline)
+    if found:
+        return found, None
+    return [], child.stdout.strip() + "; " + built
+
+
+def check_native(tmp, target, env, pipeline):
+    """The installed package must carry the runtimes the cpp, rust and
+    ocaml backends need, say where they are, and be enough by itself to
+    build what those backends give."""
+    hitherto_cmd = os.path.join(target, "bin", "hitherto")
+    env = dict(env, PYTHONPATH=target)
+    p = subprocess.run([hitherto_cmd, "--runtime-dir"], capture_output=True, text=True, env=env, cwd=tmp)
+    folder = p.stdout.strip()
+    if p.returncode != 0 or os.path.realpath(folder) != os.path.realpath(os.path.join(target, "hitherto", "runtime")):
+        return ["`hitherto --runtime-dir` from the install should name the folder inside it, and printed %r %r"
+                % (p.stdout, p.stderr)], None
+    for name in NATIVE:
+        with open(os.path.join(ROOT, "runtime", name), "rb") as a, open(os.path.join(folder, name), "rb") as b:
+            if a.read() != b.read():
+                return ["the installed %s is not the one in runtime/" % name], None
+    built = []
+    work = os.path.join(tmp, "native")
+    os.makedirs(work)
+    cxx = next((shutil.which(c) for c in ("clang++", "g++", "c++") if shutil.which(c)), None)
+    if cxx:
+        p = subprocess.run([hitherto_cmd, "--backend", "cpp", pipeline, "-o", os.path.join(work, "pipeline.hpp")],
+                           capture_output=True, text=True, env=env)
+        with open(os.path.join(work, "main.cpp"), "w") as f:
+            f.write(CPP_MAIN)
+        exe = os.path.join(work, "pipeline_cpp")
+        c = subprocess.run([cxx, "-std=c++20", "-O1", "-I", folder, "-I", work, os.path.join(work, "main.cpp"), "-o", exe],
+                           capture_output=True, text=True) if p.returncode == 0 else p
+        r = subprocess.run([exe], capture_output=True, text=True) if c.returncode == 0 else c
+        if r.returncode != 0:
+            return ["C++ from the installed command does not build and run with the installed hto_rt.hpp:\n%s%s"
+                    % (r.stdout, r.stderr)], None
+        built.append("its C++ builds with %s against the installed hto_rt.hpp and gives %s momentum rows"
+                     % (os.path.basename(cxx), r.stdout.strip()))
+    else:
+        built.append("no C++ compiler, so the C++ build was not tried")
+    rustc = shutil.which("rustc")
+    if rustc:
+        crate = os.path.join(work, "rust")
+        os.makedirs(crate)
+        shutil.copy(os.path.join(folder, "hto_rt.rs"), crate)
+        p = subprocess.run([hitherto_cmd, "--backend", "rust", pipeline, "-o", os.path.join(crate, "pipeline.rs")],
+                           capture_output=True, text=True, env=env)
+        r = subprocess.run([rustc, "--edition", "2021", "--crate-type", "lib", os.path.join(crate, "pipeline.rs"),
+                            "--out-dir", crate], capture_output=True, text=True) if p.returncode == 0 else p
+        if r.returncode != 0:
+            return ["Rust from the installed command does not build with the installed hto_rt.rs:\n%s%s"
+                    % (r.stdout, r.stderr)], None
+        built.append("its Rust builds with rustc against the installed hto_rt.rs")
+    else:
+        built.append("no rustc, so the Rust build was not tried")
+    return [], ", ".join(built)
 
 
 def main():

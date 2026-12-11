@@ -55,5 +55,4 @@ One run of the script at its default size (best of three timed passes inside it)
 - The times are from one machine and one compiler. Apple Clang on Apple Silicon will give other numbers.
 - `momentum` matches pandas to within the last bits of a double, not exactly.
 - The mid is known only at executions, as on the real tapes.
-- `pip install hitherto` does not ship `runtime/hto_rt.hpp`, so the C++ output needs this repository's `runtime` folder on the include path. The Rust backend has the same gap with `runtime/hto_rt.rs`.
 - The C++ runtime is tested, not proven. The Lean proof in `proofs/HithertoSoundness.lean` covers the core lag calculus and bitemporal `as_of`, not any generated code.

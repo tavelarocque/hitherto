@@ -38,10 +38,11 @@ from .api import (  # noqa: A004
     load_config,
     reach,
 )
+from .native import runtime_dir
 from .version import VERSION as __version__
 
 __all__ = [
     "CompileError", "Finding", "LeakySplit", "Program", "PurgedSplit", "check", "compile", "compile_file",
     "format_html", "format_json", "format_sarif", "lint", "lint_file", "lint_notebook",
-    "lint_path", "load_config", "frame", "reach", "__version__",
+    "lint_path", "load_config", "frame", "reach", "runtime_dir", "__version__",
 ]

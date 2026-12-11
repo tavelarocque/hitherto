@@ -884,8 +884,12 @@ def check_runtime():
         if mean != value or spread != 0.0:
             problems.append("a bar of %d copies of %r has mean %r and spread %r" % (copies, value, mean, spread))
     long = pd.Series([1.0, 2.0], index=stamps([0, 3600]))
-    if not raises(hto_rt.TooManyBars, lambda: hto_rt.bar(long, pd.Timedelta("1ns"), "sum")):
-        problems.append("one-nanosecond bars over an hour are attempted")
+    # One-millisecond bars over an hour are 3.6 million rows, above the limit
+    # set at the top of this file. One-nanosecond bars would test the same
+    # thing, but without the limit they ask for so much memory that the
+    # process is killed, which says nothing.
+    if not raises(hto_rt.TooManyBars, lambda: hto_rt.bar(long, pd.Timedelta("1ms"), "sum")):
+        problems.append("one-millisecond bars over an hour, above the limit, are attempted")
     if len(hto_rt.bar(long, pd.Timedelta("1min"), "sum")) != 61:
         problems.append("one-minute bars over an hour are not 61 rows")
     for problem in problems:

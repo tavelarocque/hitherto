@@ -1051,10 +1051,10 @@ BUGS = [
         "    for v in values:",
     ),
     (
-        "the runtime skips the grid check",
-        "runtime/hto_rt.py",
-        "    if bar is not None:",
-        "    if False and bar is not None:",
+        'the runtime skips the grid check',
+        'runtime/hto_rt.py',
+        '        series = series.set_axis(index)\n    if bar is not None:',
+        '        series = series.set_axis(index)\n    if False and bar is not None:',
     ),
     (
         'the runtime accepts a repeated timestamp',
@@ -1877,20 +1877,20 @@ BUGS = [
     (
         'top takes every symbol level with the last place',
         'runtime/hto_rt.py',
-        'place = table.rank(axis=1, method="first", ascending=False)',
-        'place = table.rank(axis=1, method="min", ascending=False)',
+        '                chosen = valid[order]',
+        '                chosen = valid[row[valid] >= row[valid][order[-1]]]',
     ),
     (
         'top takes the smallest values',
         'runtime/hto_rt.py',
-        'place = table.rank(axis=1, method="first", ascending=False)',
-        'place = table.rank(axis=1, method="first", ascending=True)',
+        'order = np.argsort(-row[valid], kind="stable")[:n]',
+        'order = np.argsort(row[valid], kind="stable")[:n]',
     ),
     (
         'top takes one symbol too few',
         'runtime/hto_rt.py',
-        '    chosen = place <= n',
-        '    chosen = place < n',
+        'order = np.argsort(-row[valid], kind="stable")[:n]',
+        'order = np.argsort(-row[valid], kind="stable")[:n - 1]',
     ),
     (
         'a universe is moved earlier where it should be later',
@@ -1901,14 +1901,14 @@ BUGS = [
     (
         'across compares every symbol, member or not',
         'runtime/hto_rt.py',
-        '    group = table.where(member)',
-        '    group = table',
+        '                    m = mem_list[j][lo:hi]',
+        '                    m = np.ones(hi - lo, dtype=bool)',
     ),
     (
         'across drops the rows of a symbol outside the group',
         'runtime/hto_rt.py',
-        '    return {k: result[k].reindex(panel[k].index) for k in panel}',
-        '    return {k: result[k].reindex(panel[k].index)[member[k].reindex(panel[k].index).to_numpy()] for k in panel}',
+        'by_col = {cols[j]: pd.Series(out_arrays[j], index=panel[cols[j]].index, dtype="float64") for j in range(ncols)}',
+        'by_col = {cols[j]: pd.Series(out_arrays[j], index=panel[cols[j]].index, dtype="float64")[mem_list[j]] for j in range(ncols)}',
     ),
     (
         'an across rank runs from 1/n to 1',
@@ -1937,8 +1937,8 @@ BUGS = [
     (
         'an across sum over nobody is zero',
         'runtime/hto_rt.py',
-        '        return group.sum(axis=1, min_count=1)',
-        '        return group.sum(axis=1)',
+        'group.sum(axis=1, min_count=1)',
+        'group.sum(axis=1)',
     ),
     (
         'an across count counts members, with a value or not',
@@ -2907,8 +2907,8 @@ GEN_BUGS = [
     (
         'the Python generator takes the reach of an as-of from the series it reads',
         'hitherto/emit.py',
-        '    if f in ("asof", "fill") and len(args) >= 2:\n        return bound_of(env, args[0])',
-        '    if f in ("asof", "fill") and len(args) >= 2:\n        return bound_of(env, args[1])',
+        '    if f in ("asof", "as_of", "fill") and len(args) >= 2:\n        return bound_of(env, args[0])',
+        '    if f in ("asof", "as_of", "fill") and len(args) >= 2:\n        return bound_of(env, args[1])',
     ),
     (
         'the Python generator takes the reach of two series from the first alone',
@@ -2919,14 +2919,14 @@ GEN_BUGS = [
     (
         'the Python generator says a stream that only reads a panel comes from it',
         'hitherto/emit.py',
-        '    if f in ("asof", "fill") and len(args) >= 2:\n        return from_panel(env, args[0])',
-        '    if f in ("asof", "fill") and len(args) >= 2:\n        return from_panel(env, args[0]) or from_panel(env, args[1])',
+        '    if f in ("asof", "as_of", "fill") and len(args) >= 2:\n        return from_panel(env, args[0])',
+        '    if f in ("asof", "as_of", "fill") and len(args) >= 2:\n        return from_panel(env, args[0]) or from_panel(env, args[1])',
     ),
     (
         'the Python generator forgets that a stream made by `across` comes from a panel',
         'hitherto/emit.py',
-        '    if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar", "across") and len(args) >= 1:\n        return from_panel(env, args[0])',
-        '    if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar") and len(args) >= 1:\n        return from_panel(env, args[0])',
+        'if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar", "across", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:\n        return from_panel(env, args[0])',
+        'if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:\n        return from_panel(env, args[0])',
     ),
     (
         'the Python generator writes a reach moved earlier as moved later',
@@ -3069,8 +3069,8 @@ GEN_BUGS = [
     (
         'the Python generator does not check a universe input',
         'hitherto/emit.py',
-        '            if value[0] in (STREAM, PANEL, UNIVERSE):\n                bar = ',
-        '            if value[0] in (STREAM, PANEL):\n                bar = ',
+        '            if value[0] in (STREAM, PANEL, UNIVERSE, BITEMPORAL):\n                bar = ',
+        '            if value[0] in (STREAM, PANEL, BITEMPORAL):\n                bar = ',
     ),
     (
         'the Python generator checks a bar-grid input as if it were on the event grid',
@@ -3093,8 +3093,8 @@ GEN_BUGS = [
     (
         'the Python generator works out the end of the sample after the inputs are checked',
         'hitherto/emit.py',
-        '    lines += checks + body\n',
-        '    lines += checks\n    if env.uses_end:\n        lines.append(lines.pop(len(lines) - len(checks) - 1))\n    lines += body\n',
+        '    lines += checks + with_frees(freeable, body)\n',
+        '    lines += checks\n    if env.uses_end:\n        lines.append(lines.pop(len(lines) - len(checks) - 1))\n    lines += with_frees(freeable, body)\n',
     ),
     (
         'the Python generator does not follow a duration named through another name',
@@ -3111,8 +3111,8 @@ GEN_BUGS = [
     (
         'the Python generator returns the labels among the features',
         'hitherto/emit.py',
-        '        if decl["word"] == "feature":\n            features.append(name)\n        elif decl["word"] == "label":\n            labels.append(name)',
-        '        if decl["word"] in ("feature", "label"):\n            features.append(name)',
+        '        elif decl["word"] == "feature":\n            features.append(name)\n        elif decl["word"] == "label":\n            labels.append(name)',
+        '        elif decl["word"] in ("feature", "label"):\n            features.append(name)',
     ),
     (
         'the Python generator returns a let among the labels',
@@ -3141,27 +3141,27 @@ GEN_BUGS = [
     (
         'the Python generator names the file by its whole path',
         'hitherto/emit.py',
-        '        return compile_text(src, os.path.basename(path)), "", 0',
-        '        return compile_text(src, path), "", 0',
+        'return compile_text(src, os.path.basename(path), base_dir=',
+        'return compile_text(src, path, base_dir=',
     ),
     # --- minmax ---
     (
-        "the Python generator takes a minmax of a panel for one of a stream",
-        "hitherto/emit.py",
-        'if f in ("shift", "lead", "rolling", "bar", "zscore", "minmax", "ewm") and len(args) >= 1:',
-        'if f in ("shift", "lead", "rolling", "bar", "zscore", "ewm") and len(args) >= 1:',
+        'the Python generator takes a minmax of a panel for one of a stream',
+        'hitherto/emit.py',
+        'if f in ("shift", "lead", "rolling", "bar", "zscore", "minmax", "ewm", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:\n        return kind_of(env, args[0])',
+        'if f in ("shift", "lead", "rolling", "bar", "zscore", "ewm", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:\n        return kind_of(env, args[0])',
     ),
     (
         "the Python generator's minmax forgets where the bars under it end",
-        "hitherto/emit.py",
-        'if f in ("rolling", "zscore", "minmax", "ewm") and len(args) >= 1:',
-        'if f in ("rolling", "zscore", "ewm") and len(args) >= 1:',
+        'hitherto/emit.py',
+        'if f in ("rolling", "zscore", "minmax", "ewm", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:\n        return bound_of(env, args[0])',
+        'if f in ("rolling", "zscore", "ewm", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:\n        return bound_of(env, args[0])',
     ),
     (
-        "the Python generator forgets that a stream reading a minmax of a panel comes from the panel",
-        "hitherto/emit.py",
-        'if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar", "across") and len(args) >= 1:',
-        'if f in ("shift", "lead", "rolling", "zscore", "ewm", "bar", "across") and len(args) >= 1:',
+        'the Python generator forgets that a stream reading a minmax of a panel comes from the panel',
+        'hitherto/emit.py',
+        'if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar", "across", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:\n        return from_panel(env, args[0])',
+        'if f in ("shift", "lead", "rolling", "zscore", "ewm", "bar", "across", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:\n        return from_panel(env, args[0])',
     ),
     (
         "the Python generator writes every minmax as a zscore",
@@ -3365,14 +3365,14 @@ PACKAGE_BUGS = [
     (
         'compile_file calls the program by its file name alone',
         'hitherto/api.py',
-        '        return compile(f.read(), name=str(path))',
-        '        return compile(f.read(), name=os.path.basename(str(path)))',
+        '    checked = _checked(raw, str(path), base_dir=os.path.dirname(abs_path), source_path=abs_path)',
+        '    checked = _checked(raw, os.path.basename(str(path)), base_dir=os.path.dirname(abs_path), source_path=abs_path)',
     ),
     (
         'the generated code names the program by its whole path',
         'hitherto/api.py',
-        '_emit.program(os.path.basename(name), checked))',
-        '_emit.program(name, checked))',
+        'return Program(name, checked, emitter.program(os.path.basename(name), checked), backend=backend)',
+        'return Program(name, checked, emitter.program(name, checked), backend=backend)',
     ),
     (
         'run hands inputs given by position to the wrong names',
@@ -3413,8 +3413,8 @@ PACKAGE_BUGS = [
     (
         'check leaves out the inputs',
         'hitherto/api.py',
-        'return [(decl["word"], decl["name"], _check.type_text(value)) for decl, value in _checked(source, name)]',
-        'return [(decl["word"], decl["name"], _check.type_text(value)) for decl, value in _checked(source, name) if decl["word"] != "input"]',
+        '        for decl, value in _checked(source, name, base_dir=base_dir)\n    ]',
+        '        for decl, value in _checked(source, name, base_dir=base_dir)\n        if decl["word"] != "input"\n    ]',
     ),
     (
         'the runtime is looked for in the wrong folder of a copy of the repository',
@@ -3425,8 +3425,8 @@ PACKAGE_BUGS = [
     (
         'the Python command line exits with 0 for a refused program',
         'hitherto/__main__.py',
-        '    return code\n',
-        '    return 0\n',
+        '        sys.stdout.buffer.write(stdout_text.encode("latin-1"))\n    return code\n',
+        '        sys.stdout.buffer.write(stdout_text.encode("latin-1"))\n    return 0\n',
     ),
     (
         'the Python command line writes the output file for a refused program',

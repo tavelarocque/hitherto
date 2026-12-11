@@ -6,7 +6,7 @@
 
 `struct Output` and `inline Output run(...)` run the whole program in batch: streams, panels, universes, `across`, `top`, `present`, `Bitemporal` with `as_of` and `latest_revision`, the math and conditional intrinsics, and labels.
 
-When every feature is causal and built from streams and numbers, the header also has `class StreamEngine`. It takes one event at a time through `push_<input>(ts, value)`, ends with `flush()`, and after each call `<feature>()` holds the rows that call produced. Every node of the graph owns a buffer that is cleared and refilled on each push, so a tick allocates nothing once the buffers have grown.
+When every feature is causal and built from streams and numbers, the header also has `class StreamEngine`. It takes one event at a time through `push_<input>(ts, value)`, ends with `flush()`, and after each call `<feature>()` holds the rows that call produced. Every node of the graph owns a buffer that is cleared and refilled on each push, so a tick allocates nothing once the buffers have grown. Causal panel and universe programs also emit `class StreamEngine` with live watermark propagation, releasing `top` and `across` bars before `flush()`; see `docs/46-live-panels-in-cpp.md`.
 
 A program that reads the future is refused before any C++ is written, with the same message the pandas backend gives.
 

@@ -7,10 +7,12 @@ standalone zero-dependency C++20 code targeting `runtime/hto_rt.hpp`.
 Emits:
   - `struct Output` and `inline Output run(...)` for full batch execution
     (streams, panels, universes, bitemporal `as_of`, labels).
-  - `class StreamEngine` (when causal features are stream/num-only) for
-    online tick-by-tick execution with pre-allocated per-node batch buffers
-    and zero external dependencies, ready to wire directly to C++ market-data
-    engines such as `itchbook`.
+  - `class StreamEngine` for online tick-by-tick execution with pre-allocated
+    buffers and zero external dependencies (both stream-only pipelines and
+    live watermark-driven panel/universe pipelines with `present`, `top`,
+    `across`, `asof`, `fill`, `bar`, `rolling`, `ewm`, expanding
+    `zscore`/`minmax`, `shift`, `paired`, and math/conditional intrinsics),
+    ready to wire directly to C++ market-data engines such as `itchbook`.
 """
 
 import os
@@ -288,6 +290,11 @@ def _emit_batch_node(node, nodes_by_id):
             )
         if c.kind == "stream" and a.kind == "stream" and b.kind == "stream":
             return "  auto %s = hto_rt::where_stream(%s, %s, %s);" % (dst, _var(c.id), _var(a.id), _var(b.id))
+        if c.kind == "panel" and a.kind == "num" and b.kind == "num":
+            return (
+                "  auto %s = hto_rt::each(%s, [&](const hto_rt::Stream& s) { return hto_rt::where_scalar(s, %s, %s); });"
+                % (dst, _var(c.id), _var(a.id), _var(b.id))
+            )
         return "  auto %s = hto_rt::where_scalar(%s, %s, %s);" % (dst, _var(c.id), _var(a.id), _var(b.id))
 
     if op == "fill":
@@ -536,6 +543,488 @@ def _emit_stream_engine(ir_causal):
     return lines
 
 
+def _can_emit_panel_stream_engine(ir_causal):
+    if not ir_causal.features:
+        return False
+    nodes_by_id = ir_causal.node_map()
+    for node in ir_causal.nodes:
+        if node.kind not in ("num", "stream", "panel", "universe"):
+            return False
+        attrs = dict(node.attrs)
+        if node.op in ("as_of", "latest_revision", "ever", "input_bitemporal"):
+            return False
+        if node.op == "rolling" and attrs["mode"] != "trailing":
+            return False
+        if node.op == "paired" and attrs["mode"] != "trailing":
+            return False
+        if node.op == "asof" and attrs["direction"] != "backward":
+            return False
+        if node.op in ("zscore", "minmax") and attrs["mode"] != "expanding":
+            return False
+        if node.op == "clip":
+            _, lo, hi = nodes_by_id[node.args[0]], nodes_by_id[node.args[1]], nodes_by_id[node.args[2]]
+            if lo.kind != "num" or hi.kind != "num":
+                return False
+        if node.op == "where":
+            _, a, b = nodes_by_id[node.args[0]], nodes_by_id[node.args[1]], nodes_by_id[node.args[2]]
+            if a.kind != "num" or b.kind != "num":
+                return False
+    return True
+
+
+def _emit_panel_stream_engine(ir_causal):
+    nodes_by_id = ir_causal.node_map()
+    fed_inputs = [
+        (_cpp_ident(name), nid, nodes_by_id[nid].kind)
+        for name, nid in ir_causal.inputs
+        if nodes_by_id[nid].kind in ("stream", "panel", "universe")
+    ]
+    num_inputs = [
+        (_cpp_ident(name), nid) for name, nid in ir_causal.inputs if nodes_by_id[nid].kind == "num"
+    ]
+    features = [(_cpp_ident(name), nid, nodes_by_id[nid].kind) for name, nid in ir_causal.features]
+
+    needs_end_ts = any(
+        n.op == "bar" and (nodes_by_id[n.args[0]].kind == "panel" or nodes_by_id[n.args[0]].from_panel)
+        for n in ir_causal.nodes
+    )
+
+    members = [
+        "  hto_rt::live::SymTable syms_;",
+        "  bool live_ = false;",
+        "  bool has_clock_ = false;",
+        "  std::int64_t clock_ = 0;",
+        "  bool has_max_ts_ = false;",
+        "  std::int64_t max_ts_ = std::numeric_limits<std::int64_t>::min();",
+        "  bool flushed_ = false;",
+    ]
+    ctor_inits = ["live_(live)"]
+    ctor_body = []
+    step_lines = []
+
+    sig_type = {
+        "stream": "hto_rt::live::StreamSignal",
+        "panel": "hto_rt::live::PanelSignal",
+        "universe": "hto_rt::live::UniverseSignal",
+    }
+    in_batch_type = {
+        "stream": "hto_rt::live::Batch",
+        "panel": "hto_rt::live::PanelBatch",
+        "universe": "hto_rt::live::UniverseBatch",
+    }
+    out_batch_type = {
+        "stream": "hto_rt::stream::Batch",
+        "panel": "hto_rt::live::PanelBatch",
+    }
+
+    def emit_pair_op(nid, l, r, stream_cls, pp_cls, ps_cls, make_expr, reads, is_asof=False):
+        if l.kind == "panel" and r.kind == "panel":
+            members.append("  hto_rt::live::%s op_%d_{%s, syms_};" % (pp_cls, nid, make_expr))
+            step_lines.append("    op_%d_.step(b_%d_, b_%d_, flush_flag, b_%d_);" % (nid, l.id, r.id, nid))
+        elif l.kind == "panel" and r.kind == "stream":
+            if is_asof:
+                members.append("  hto_rt::live::PanelStreamAsof op_%d_{syms_};" % nid)
+            else:
+                members.append(
+                    "  hto_rt::live::%s op_%d_{%s, %s, false, syms_};"
+                    % (ps_cls, nid, make_expr, "true" if reads else "false")
+                )
+            step_lines.append("    op_%d_.step(b_%d_, b_%d_, flush_flag, b_%d_);" % (nid, l.id, r.id, nid))
+        elif l.kind == "stream" and r.kind == "panel":
+            members.append(
+                "  hto_rt::live::%s op_%d_{%s, %s, true, syms_};"
+                % (ps_cls, nid, make_expr, "true" if reads else "false")
+            )
+            step_lines.append("    op_%d_.step(b_%d_, b_%d_, flush_flag, b_%d_);" % (nid, r.id, l.id, nid))
+        else:
+            members.append("  hto_rt::live::%s op_%d_%s;" % (stream_cls, nid, make_expr))
+            step_lines.append("    op_%d_.step(b_%d_, b_%d_, flush_flag, b_%d_);" % (nid, l.id, r.id, nid))
+
+    for node in ir_causal.nodes:
+        nid = node.id
+        op = node.op
+        attrs = dict(node.attrs)
+        args = node.args
+
+        if node.kind == "num":
+            members.append("  double s_%d_ = 0.0;" % nid)
+            if op == "input_num":
+                ctor_inits.append("s_%d_(%s)" % (nid, _cpp_ident(attrs["name"])))
+            elif op == "const_num":
+                ctor_inits.append("s_%d_(%s)" % (nid, _f64(attrs["value"])))
+            elif op == "neg":
+                ctor_body.append("    s_%d_ = -s_%d_;" % (nid, args[0]))
+            elif op == "binop":
+                ctor_body.append(
+                    "    s_%d_ = hto_rt::apply_binop(s_%d_, s_%d_, '%s');"
+                    % (nid, args[0], args[1], attrs["op"])
+                )
+            elif op == "unary_math":
+                ctor_body.append(
+                    '    s_%d_ = hto_rt::unary_math_scalar(s_%d_, "%s");' % (nid, args[0], attrs["op"])
+                )
+            elif op == "cmp_op":
+                ctor_body.append(
+                    '    s_%d_ = hto_rt::cmp_scalar(s_%d_, s_%d_, "%s");'
+                    % (nid, args[0], args[1], attrs["op"])
+                )
+            elif op == "clip":
+                ctor_body.append(
+                    "    s_%d_ = std::min(s_%d_, std::max(s_%d_, s_%d_));"
+                    % (nid, args[2], args[1], args[0])
+                )
+            elif op == "where":
+                ctor_body.append(
+                    "    s_%d_ = hto_rt::is_nan(s_%d_) ? hto_rt::kNaN : (s_%d_ != 0.0 ? s_%d_ : s_%d_);"
+                    % (nid, args[0], args[0], args[1], args[2])
+                )
+            continue
+
+        members.append("  %s b_%d_;" % (sig_type[node.kind], nid))
+
+        if op == "input_stream":
+            members.append("  %s in_%d_;" % (in_batch_type["stream"], nid))
+            members.append("  hto_rt::live::InputStream op_%d_;" % nid)
+            step_lines.append("    op_%d_.step(in_%d_, wm_in, b_%d_);" % (nid, nid, nid))
+            continue
+        if op == "input_panel":
+            members.append("  %s in_%d_;" % (in_batch_type["panel"], nid))
+            members.append("  hto_rt::live::InputPanel op_%d_;" % nid)
+            step_lines.append("    op_%d_.step(in_%d_, wm_in, b_%d_);" % (nid, nid, nid))
+            continue
+        if op == "input_universe":
+            members.append("  %s in_%d_;" % (in_batch_type["universe"], nid))
+            members.append("  hto_rt::live::InputUniverse op_%d_;" % nid)
+            step_lines.append("    op_%d_.step(in_%d_, wm_in, b_%d_);" % (nid, nid, nid))
+            continue
+
+        if op == "present":
+            members.append("  std::optional<std::int64_t> wm_%d_;" % nid)
+            step_lines.append(
+                "    if (b_%d_.empty()) { b_%d_.clear(); } else { hto_rt::live::map_present(b_%d_, b_%d_, wm_%d_); }"
+                % (args[0], nid, args[0], nid, nid)
+            )
+            continue
+
+        if op == "top":
+            members.append("  hto_rt::live::LiveTop op_%d_{%dU, syms_};" % (nid, attrs["n"]))
+            step_lines.append("    op_%d_.step(b_%d_, flush_flag, b_%d_);" % (nid, args[0], nid))
+            continue
+
+        if op == "across":
+            how = attrs["how"]
+            cls = "LiveAcrossStream" if how in ("mean", "sum", "count") else "LiveAcrossPanel"
+            members.append('  hto_rt::live::%s op_%d_{"%s", syms_};' % (cls, nid, how))
+            step_lines.append(
+                "    op_%d_.step(b_%d_, b_%d_, flush_flag, b_%d_);" % (nid, args[0], args[1], nid)
+            )
+            continue
+
+        if node.kind == "universe" and op == "shift":
+            members.append("  std::optional<std::int64_t> wm_%d_;" % nid)
+            step_lines.append(
+                "    if (b_%d_.empty()) { b_%d_.clear(); } else { hto_rt::live::map_move_universe(b_%d_, %s, b_%d_, wm_%d_); }"
+                % (args[0], nid, args[0], _i64(attrs["by_ns"]), nid, nid)
+            )
+            continue
+
+        is_panel = node.kind == "panel"
+        prefix = "map_panel_" if is_panel else "map_stream_"
+
+        if op == "neg":
+            members.append("  std::optional<std::int64_t> wm_%d_;" % nid)
+            step_lines.append(
+                "    if (b_%d_.empty()) { b_%d_.clear(); } else { hto_rt::live::%sneg(b_%d_, b_%d_, wm_%d_); }"
+                % (args[0], nid, prefix, args[0], nid, nid)
+            )
+        elif op == "shift":
+            members.append("  std::optional<std::int64_t> wm_%d_;" % nid)
+            step_lines.append(
+                "    if (b_%d_.empty()) { b_%d_.clear(); } else { hto_rt::live::%sshift(b_%d_, %s, b_%d_, wm_%d_); }"
+                % (args[0], nid, prefix, args[0], _i64(attrs["by_ns"]), nid, nid)
+            )
+        elif op == "unary_math":
+            members.append("  std::optional<std::int64_t> wm_%d_;" % nid)
+            step_lines.append(
+                '    if (b_%d_.empty()) { b_%d_.clear(); } else { hto_rt::live::%sunary_math(b_%d_, "%s", b_%d_, wm_%d_); }'
+                % (args[0], nid, prefix, args[0], attrs["op"], nid, nid)
+            )
+        elif op == "clip":
+            members.append("  std::optional<std::int64_t> wm_%d_;" % nid)
+            step_lines.append(
+                "    if (b_%d_.empty()) { b_%d_.clear(); } else { hto_rt::live::%sclip_scalar(b_%d_, s_%d_, s_%d_, b_%d_, wm_%d_); }"
+                % (args[0], nid, prefix, args[0], args[1], args[2], nid, nid)
+            )
+        elif op == "where":
+            members.append("  std::optional<std::int64_t> wm_%d_;" % nid)
+            step_lines.append(
+                "    if (b_%d_.empty()) { b_%d_.clear(); } else { hto_rt::live::%swhere_scalar(b_%d_, s_%d_, s_%d_, b_%d_, wm_%d_); }"
+                % (args[0], nid, prefix, args[0], args[1], args[2], nid, nid)
+            )
+        elif op == "bar":
+            src = nodes_by_id[args[0]]
+            w, how, stamp = _i64(attrs["width_ns"]), attrs["how"], attrs["stamp"]
+            if is_panel:
+                members.append(
+                    '  hto_rt::live::PanelBar op_%d_{%s, "%s", "%s", syms_};' % (nid, w, how, stamp)
+                )
+                step_lines.append("    op_%d_.step(b_%d_, flush_flag, end_ns, b_%d_);" % (nid, args[0], nid))
+            else:
+                extend = "true" if src.from_panel else "false"
+                end_arg = "end_ns" if src.from_panel else "std::nullopt"
+                members.append(
+                    '  hto_rt::live::LiveBar op_%d_{%s, "%s", "%s", %s};' % (nid, w, how, stamp, extend)
+                )
+                step_lines.append("    op_%d_.step(b_%d_, flush_flag, %s, b_%d_);" % (nid, args[0], end_arg, nid))
+        elif op == "rolling":
+            mc = attrs["min_count"]
+            mc_s = "std::optional<std::size_t>{%d}" % mc if mc is not None else "std::nullopt"
+            w, how = _i64(attrs["width_ns"]), attrs["how"]
+            if is_panel:
+                members.append(
+                    '  hto_rt::live::PanelRolling op_%d_{hto_rt::live::MakeRolling{%s, "%s", %s}};'
+                    % (nid, w, how, mc_s)
+                )
+            else:
+                members.append(
+                    '  hto_rt::live::LiveUnary<hto_rt::stream::OnlineRolling> op_%d_{%s, "%s", %s};'
+                    % (nid, w, how, mc_s)
+                )
+            step_lines.append("    op_%d_.step(b_%d_, b_%d_);" % (nid, args[0], nid))
+        elif op == "ewm":
+            h, how = _i64(attrs["halflife_ns"]), attrs["how"]
+            if is_panel:
+                members.append(
+                    '  hto_rt::live::PanelEwm op_%d_{hto_rt::live::MakeEwm{%s, "%s"}};' % (nid, h, how)
+                )
+            else:
+                members.append(
+                    '  hto_rt::live::LiveUnary<hto_rt::stream::OnlineEwm> op_%d_{%s, "%s"};' % (nid, h, how)
+                )
+            step_lines.append("    op_%d_.step(b_%d_, b_%d_);" % (nid, args[0], nid))
+        elif op == "zscore":
+            if is_panel:
+                members.append("  hto_rt::live::PanelZscore op_%d_{hto_rt::live::MakeZscore{}};" % nid)
+            else:
+                members.append("  hto_rt::live::LiveUnary<hto_rt::stream::OnlineZscore> op_%d_;" % nid)
+            step_lines.append("    op_%d_.step(b_%d_, b_%d_);" % (nid, args[0], nid))
+        elif op == "minmax":
+            if is_panel:
+                members.append("  hto_rt::live::PanelMinmax op_%d_{hto_rt::live::MakeMinmax{}};" % nid)
+            else:
+                members.append("  hto_rt::live::LiveUnary<hto_rt::stream::OnlineMinmax> op_%d_;" % nid)
+            step_lines.append("    op_%d_.step(b_%d_, b_%d_);" % (nid, args[0], nid))
+        elif op == "binop":
+            l, r = nodes_by_id[args[0]], nodes_by_id[args[1]]
+            bop = attrs["op"]
+            if r.kind == "num":
+                members.append("  std::optional<std::int64_t> wm_%d_;" % nid)
+                step_lines.append(
+                    "    if (b_%d_.empty()) { b_%d_.clear(); } else { hto_rt::live::%sbinop_scalar(b_%d_, s_%d_, '%s', false, b_%d_, wm_%d_); }"
+                    % (l.id, nid, prefix, l.id, r.id, bop, nid, nid)
+                )
+            elif l.kind == "num":
+                members.append("  std::optional<std::int64_t> wm_%d_;" % nid)
+                step_lines.append(
+                    "    if (b_%d_.empty()) { b_%d_.clear(); } else { hto_rt::live::%sbinop_scalar(b_%d_, s_%d_, '%s', true, b_%d_, wm_%d_); }"
+                    % (r.id, nid, prefix, r.id, l.id, bop, nid, nid)
+                )
+            else:
+                make = (
+                    "hto_rt::live::MakeBinop{'%s'}" % bop
+                    if "panel" in (l.kind, r.kind)
+                    else "{'%s'}" % bop
+                )
+                emit_pair_op(nid, l, r, "LiveBinop", "PanelBinopPair", "PanelStreamBinop", make, reads=False)
+        elif op == "cmp_op":
+            l, r = nodes_by_id[args[0]], nodes_by_id[args[1]]
+            cop = attrs["op"]
+            if r.kind == "num":
+                members.append("  std::optional<std::int64_t> wm_%d_;" % nid)
+                step_lines.append(
+                    '    if (b_%d_.empty()) { b_%d_.clear(); } else { hto_rt::live::%scmp_scalar(b_%d_, s_%d_, "%s", false, b_%d_, wm_%d_); }'
+                    % (l.id, nid, prefix, l.id, r.id, cop, nid, nid)
+                )
+            elif l.kind == "num":
+                members.append("  std::optional<std::int64_t> wm_%d_;" % nid)
+                step_lines.append(
+                    '    if (b_%d_.empty()) { b_%d_.clear(); } else { hto_rt::live::%scmp_scalar(b_%d_, s_%d_, "%s", true, b_%d_, wm_%d_); }'
+                    % (r.id, nid, prefix, r.id, l.id, cop, nid, nid)
+                )
+            else:
+                make = (
+                    'hto_rt::live::MakeCmp{"%s"}' % cop
+                    if "panel" in (l.kind, r.kind)
+                    else '{"%s"}' % cop
+                )
+                emit_pair_op(nid, l, r, "LiveCmp", "PanelCmpPair", "PanelStreamCmp", make, reads=False)
+        elif op == "fill":
+            s, x = nodes_by_id[args[0]], nodes_by_id[args[1]]
+            if x.kind == "num":
+                members.append("  std::optional<std::int64_t> wm_%d_;" % nid)
+                step_lines.append(
+                    "    if (b_%d_.empty()) { b_%d_.clear(); } else { hto_rt::live::%sfill_scalar(b_%d_, s_%d_, b_%d_, wm_%d_); }"
+                    % (s.id, nid, prefix, s.id, x.id, nid, nid)
+                )
+            else:
+                make = "hto_rt::live::MakeFillStream{}" if "panel" in (s.kind, x.kind) else ""
+                emit_pair_op(nid, s, x, "LiveFillStream", "PanelFillPair", "PanelStreamFill", make, reads=True)
+        elif op == "asof":
+            a, b = nodes_by_id[args[0]], nodes_by_id[args[1]]
+            make = "hto_rt::live::MakeAsof{}" if "panel" in (a.kind, b.kind) else ""
+            emit_pair_op(
+                nid, a, b, "LiveAsof", "PanelAsofPair", "PanelStreamAsofGen", make, reads=True, is_asof=True
+            )
+        elif op == "paired":
+            a, b = nodes_by_id[args[0]], nodes_by_id[args[1]]
+            w, how, mc = _i64(attrs["width_ns"]), attrs["how"], attrs["min_count"]
+            mc_s = "std::optional<std::size_t>{%d}" % mc if mc is not None else "std::nullopt"
+            make = (
+                'hto_rt::live::MakePaired{%s, "%s", %s}' % (w, how, mc_s)
+                if "panel" in (a.kind, b.kind)
+                else '{%s, "%s", %s}' % (w, how, mc_s)
+            )
+            emit_pair_op(nid, a, b, "LivePaired", "PanelPairedPair", "PanelStreamPaired", make, reads=False)
+        else:
+            raise emit.Unchecked("unsupported IR op `%s` in C++20 live engine" % op)
+
+    for fname, _, fkind in features:
+        members.append("  %s out_%s_;" % (out_batch_type[fkind], fname))
+
+    lines = [
+        "",
+        "class StreamEngine {",
+        " public:",
+    ]
+    if num_inputs:
+        ctor_params = ", ".join(["double %s" % n for n, _ in num_inputs] + ["bool live = false"])
+    else:
+        ctor_params = "bool live = false"
+    if ctor_body:
+        lines.append("  explicit StreamEngine(%s) : %s {" % (ctor_params, ", ".join(ctor_inits)))
+        lines.extend(ctor_body)
+        lines.append("  }")
+    else:
+        lines.append("  explicit StreamEngine(%s) : %s {}" % (ctor_params, ", ".join(ctor_inits)))
+    lines.append("")
+    lines.append("  void set_live(bool v) noexcept { live_ = v; }")
+    lines.append("  [[nodiscard]] bool live() const noexcept { return live_; }")
+    lines.append(
+        "  [[nodiscard]] hto_rt::live::SymId intern(std::string_view sym) { return syms_.intern(sym); }"
+    )
+    lines.append(
+        "  [[nodiscard]] const std::string& symbol_name(hto_rt::live::SymId id) const noexcept { return syms_.name(id); }"
+    )
+    lines.append(
+        "  [[nodiscard]] const hto_rt::live::SymTable& symbols() const noexcept { return syms_; }"
+    )
+    lines.append(
+        "  [[nodiscard]] std::optional<std::int64_t> max_ts() const noexcept { return has_max_ts_ ? std::optional<std::int64_t>{max_ts_} : std::nullopt; }"
+    )
+    lines.append("")
+
+    for name, nid, kind in fed_inputs:
+        if kind == "stream":
+            lines.append("  void push_%s(std::int64_t ts, double value) {" % name)
+            lines.append('    if (flushed_) throw std::runtime_error("cannot push into a flushed StreamEngine");')
+            lines.append("    clear_outputs();")
+            lines.append("    tick(ts);")
+            lines.append("    if (!has_max_ts_ || ts > max_ts_) { has_max_ts_ = true; max_ts_ = ts; }")
+            lines.append("    in_%d_.push_back({ts, value});" % nid)
+            lines.append("    step_dag(std::nullopt, false);")
+            lines.append("    in_%d_.clear();" % nid)
+            lines.append("  }")
+        elif kind == "panel":
+            lines.append("  void push_%s(hto_rt::live::SymId sym, std::int64_t ts, double value) {" % name)
+            lines.append('    if (flushed_) throw std::runtime_error("cannot push into a flushed StreamEngine");')
+            lines.append("    clear_outputs();")
+            lines.append("    tick(ts);")
+            lines.append("    if (!has_max_ts_ || ts > max_ts_) { has_max_ts_ = true; max_ts_ = ts; }")
+            lines.append("    in_%d_.push_back({sym, ts, value});" % nid)
+            lines.append("    step_dag(std::nullopt, false);")
+            lines.append("    in_%d_.clear();" % nid)
+            lines.append("  }")
+            lines.append("  void push_%s(std::string_view sym, std::int64_t ts, double value) {" % name)
+            lines.append("    push_%s(syms_.intern(sym), ts, value);" % name)
+            lines.append("  }")
+        else:
+            lines.append("  void push_%s(hto_rt::live::SymId sym, std::int64_t ts) {" % name)
+            lines.append('    if (flushed_) throw std::runtime_error("cannot push into a flushed StreamEngine");')
+            lines.append("    clear_outputs();")
+            lines.append("    tick(ts);")
+            lines.append("    in_%d_.push_back({sym, ts});" % nid)
+            lines.append("    step_dag(std::nullopt, false);")
+            lines.append("    in_%d_.clear();" % nid)
+            lines.append("  }")
+            lines.append("  void push_%s(std::string_view sym, std::int64_t ts) {" % name)
+            lines.append("    push_%s(syms_.intern(sym), ts);" % name)
+            lines.append("  }")
+        lines.append("")
+
+    lines.append("  void advance(std::int64_t wm) {")
+    lines.append('    if (flushed_) throw std::runtime_error("cannot advance a flushed StreamEngine");')
+    lines.append("    clear_outputs();")
+    lines.append("    step_dag(wm, false);")
+    lines.append("  }")
+    lines.append("")
+    lines.append("  void flush() {")
+    lines.append("    clear_outputs();")
+    lines.append("    if (flushed_) return;")
+    lines.append("    flushed_ = true;")
+    lines.append("    step_dag(std::nullopt, true);")
+    lines.append("  }")
+    lines.append("")
+
+    for fname, _, fkind in features:
+        lines.append(
+            "  [[nodiscard]] const %s& %s() const noexcept { return out_%s_; }"
+            % (out_batch_type[fkind], fname, fname)
+        )
+    lines.append("")
+    lines.append(" private:")
+    lines.append("  void clear_outputs() noexcept {")
+    for fname, _, _ in features:
+        lines.append("    out_%s_.clear();" % fname)
+    lines.append("  }")
+    lines.append("")
+    lines.append("  void tick(std::int64_t ts) {")
+    lines.append("    if (!live_) return;")
+    lines.append("    if (has_clock_) {")
+    lines.append("      if (ts < clock_) {")
+    lines.append(
+        '        throw std::invalid_argument("live mode needs rows in time order: got " + std::to_string(ts) + " after " + std::to_string(clock_));'
+    )
+    lines.append("      }")
+    lines.append("      if (ts > clock_) {")
+    lines.append("        step_dag(clock_, false);")
+    lines.append("      }")
+    lines.append("    }")
+    lines.append("    clock_ = ts;")
+    lines.append("    has_clock_ = true;")
+    lines.append("  }")
+    lines.append("")
+    lines.append("  void step_dag(std::optional<std::int64_t> wm_in, bool flush_flag) {")
+    lines.append("    (void)wm_in;")
+    lines.append("    (void)flush_flag;")
+    if needs_end_ts:
+        lines.append(
+            "    const std::optional<std::int64_t> end_ns = (flush_flag && has_max_ts_) ? std::optional<std::int64_t>{max_ts_} : std::nullopt;"
+        )
+    lines.extend(step_lines)
+    for fname, fnid, _ in features:
+        lines.append("    if (!b_%d_.rows.empty()) {" % fnid)
+        lines.append(
+            "      out_%s_.insert(out_%s_.end(), b_%d_.rows.begin(), b_%d_.rows.end());"
+            % (fname, fname, fnid, fnid)
+        )
+        lines.append("    }")
+    lines.append("  }")
+    lines.append("")
+    lines.extend(members)
+    lines.append("};")
+    return lines
+
+
 def program(source, checked):
     ir_full = ir.optimize(ir.lower(source, checked), keep_labels=True)
     nodes_by_id = ir_full.node_map()
@@ -593,6 +1082,8 @@ def program(source, checked):
     ir_causal = ir.optimize(ir.lower(source, checked), keep_labels=False)
     if _can_emit_stream_engine(ir_causal):
         lines.extend(_emit_stream_engine(ir_causal))
+    elif _can_emit_panel_stream_engine(ir_causal):
+        lines.extend(_emit_panel_stream_engine(ir_causal))
 
     lines.append("")
     lines.append("}  // namespace hitherto_gen")

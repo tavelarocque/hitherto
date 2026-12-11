@@ -2552,6 +2552,115 @@ BUGS = [
         '            if ts_ns > self._clock:',
         '            if ts_ns >= self._clock:',
     ),
+    # --- C++20 live panels and watermarks ---
+    (
+        "C++20 live bar drops the at_start offset on its output watermark",
+        "runtime/hto_rt.hpp",
+        "        wm_candidate = wm_ns + offset_;\n      } else if (acc_.has_last) {\n        wm_candidate = acc_.last_end + offset_;\n      }",
+        "        wm_candidate = wm_ns;\n      } else if (acc_.has_last) {\n        wm_candidate = acc_.last_end;\n      }",
+    ),
+    (
+        "C++20 live PanelBar extends empty bars one bar past the watermark",
+        "runtime/hto_rt.hpp",
+        "            for (std::int64_t b = ent.acc.last_end + width_ns_; b <= wm_ns; b += width_ns_) {\n              emit_bar(ent, b, empty_val_);",
+        "            for (std::int64_t b = ent.acc.last_end + width_ns_; b <= wm_ns + width_ns_; b += width_ns_) {\n              emit_bar(ent, b, empty_val_);",
+    ),
+    (
+        "C++20 live top releases bars only once the watermark is strictly past them",
+        "runtime/hto_rt.hpp",
+        "      while (!by_ts_.empty() && by_ts_.begin()->first <= wm_ns) {",
+        "      while (!by_ts_.empty() && by_ts_.begin()->first < wm_ns) {",
+    ),
+    (
+        "C++20 live across_panel releases bars only once the watermark is strictly past them",
+        "runtime/hto_rt.hpp",
+        "      const std::int64_t limit = std::min(*pwm_, *uwm_);\n      while (!pbuf_.empty() && pbuf_.begin()->first <= limit) {\n        auto it = pbuf_.begin();\n        auto uit = ubuf_.find(it->first);\n        if (uit != ubuf_.end()) {\n          eval_bar(it->first, it->second, &uit->second);\n          recycle_mem(uit->second);\n          ubuf_.erase(uit);\n        } else {\n          eval_bar(it->first, it->second, nullptr);\n        }\n        pbuf_.erase(it);\n      }\n      drop_stale_ubuf(limit);\n    }\n\n    if (wm_moved && pwm_.has_value() && uwm_.has_value()) {\n      out.wm = advance_wm(cur_wm_, std::min(*pwm_, *uwm_));\n    }\n  }\n\n private:\n  struct GroupEntry",
+        "      const std::int64_t limit = std::min(*pwm_, *uwm_);\n      while (!pbuf_.empty() && pbuf_.begin()->first < limit) {\n        auto it = pbuf_.begin();\n        auto uit = ubuf_.find(it->first);\n        if (uit != ubuf_.end()) {\n          eval_bar(it->first, it->second, &uit->second);\n          recycle_mem(uit->second);\n          ubuf_.erase(uit);\n        } else {\n          eval_bar(it->first, it->second, nullptr);\n        }\n        pbuf_.erase(it);\n      }\n      drop_stale_ubuf(limit);\n    }\n\n    if (wm_moved && pwm_.has_value() && uwm_.has_value()) {\n      out.wm = advance_wm(cur_wm_, std::min(*pwm_, *uwm_));\n    }\n  }\n\n private:\n  struct GroupEntry",
+    ),
+    (
+        "C++20 live across_panel takes the max instead of min of its inputs' watermarks",
+        "runtime/hto_rt.hpp",
+        "      const std::int64_t limit = std::min(*pwm_, *uwm_);\n      while (!pbuf_.empty() && pbuf_.begin()->first <= limit) {\n        auto it = pbuf_.begin();\n        auto uit = ubuf_.find(it->first);\n        if (uit != ubuf_.end()) {\n          eval_bar(it->first, it->second, &uit->second);\n          recycle_mem(uit->second);\n          ubuf_.erase(uit);\n        } else {\n          eval_bar(it->first, it->second, nullptr);\n        }\n        pbuf_.erase(it);\n      }\n      drop_stale_ubuf(limit);\n    }\n\n    if (wm_moved && pwm_.has_value() && uwm_.has_value()) {\n      out.wm = advance_wm(cur_wm_, std::min(*pwm_, *uwm_));\n    }\n  }\n\n private:\n  struct GroupEntry",
+        "      const std::int64_t limit = std::max(*pwm_, *uwm_);\n      while (!pbuf_.empty() && pbuf_.begin()->first <= limit) {\n        auto it = pbuf_.begin();\n        auto uit = ubuf_.find(it->first);\n        if (uit != ubuf_.end()) {\n          eval_bar(it->first, it->second, &uit->second);\n          recycle_mem(uit->second);\n          ubuf_.erase(uit);\n        } else {\n          eval_bar(it->first, it->second, nullptr);\n        }\n        pbuf_.erase(it);\n      }\n      drop_stale_ubuf(limit);\n    }\n\n    if (wm_moved && pwm_.has_value() && uwm_.has_value()) {\n      out.wm = advance_wm(cur_wm_, std::max(*pwm_, *uwm_));\n    }\n  }\n\n private:\n  struct GroupEntry",
+    ),
+    (
+        "C++20 live push at the clock's own time moves the watermark",
+        "hitherto/emit_cpp.py",
+        '    lines.append("      if (ts > clock_) {")',
+        '    lines.append("      if (ts >= clock_) {")',
+    ),
+    (
+        "C++20 live push moves the watermark to the new row instead of the previous clock",
+        "hitherto/emit_cpp.py",
+        '    lines.append("        step_dag(clock_, false);")',
+        '    lines.append("        step_dag(ts, false);")',
+    ),
+    (
+        "C++20 live PanelPair ignores a symbol with no watermark yet",
+        "runtime/hto_rt.hpp",
+        "      if (lwm_.has_value() && rwm_.has_value()) {\n        std::optional<std::int64_t> bound = std::min(*lwm_, *rwm_);\n        for (std::size_t slot : lagging_slots_) {\n          const auto swm = entries_[slot].op.wm();\n          if (!swm.has_value()) {\n            bound = std::nullopt;\n            break;\n          }\n          if (*swm < *bound) bound = *swm;\n        }\n        out.wm = advance_wm(cur_wm_, bound);\n      }",
+        "      if (lwm_.has_value() && rwm_.has_value()) {\n        std::optional<std::int64_t> bound = std::min(*lwm_, *rwm_);\n        for (std::size_t slot : lagging_slots_) {\n          const auto swm = entries_[slot].op.wm();\n          if (!swm.has_value()) {\n            continue;\n          }\n          if (*swm < *bound) bound = *swm;\n        }\n        out.wm = advance_wm(cur_wm_, bound);\n      }",
+    ),
+    (
+        "C++20 live map_panel_shift moves the watermark the wrong way",
+        "runtime/hto_rt.hpp",
+        "inline void map_panel_shift(const PanelSignal& in, std::int64_t by_ns, PanelSignal& out,\n                            std::optional<std::int64_t>& cur_wm) {\n  out.rows.clear();\n  out.rows.reserve(in.rows.size());\n  for (const PanelEvent& e : in.rows) out.rows.push_back({e.sym, e.ts + by_ns, e.value});\n  out.wm = in.wm.has_value() ? advance_wm(cur_wm, *in.wm + by_ns) : std::nullopt;\n}",
+        "inline void map_panel_shift(const PanelSignal& in, std::int64_t by_ns, PanelSignal& out,\n                            std::optional<std::int64_t>& cur_wm) {\n  out.rows.clear();\n  out.rows.reserve(in.rows.size());\n  for (const PanelEvent& e : in.rows) out.rows.push_back({e.sym, e.ts + by_ns, e.value});\n  out.wm = in.wm.has_value() ? advance_wm(cur_wm, *in.wm - by_ns) : std::nullopt;\n}",
+    ),
+    (
+        "C++20 live map_move_universe drops its shift on the watermark",
+        "runtime/hto_rt.hpp",
+        "inline void map_move_universe(const UniverseSignal& in, std::int64_t by_ns, UniverseSignal& out,\n                              std::optional<std::int64_t>& cur_wm) {\n  out.rows.clear();\n  out.rows.reserve(in.rows.size());\n  for (const UniverseEvent& e : in.rows) out.rows.push_back({e.sym, e.ts + by_ns});\n  out.wm = in.wm.has_value() ? advance_wm(cur_wm, *in.wm + by_ns) : std::nullopt;\n}",
+        "inline void map_move_universe(const UniverseSignal& in, std::int64_t by_ns, UniverseSignal& out,\n                              std::optional<std::int64_t>& cur_wm) {\n  out.rows.clear();\n  out.rows.reserve(in.rows.size());\n  for (const UniverseEvent& e : in.rows) out.rows.push_back({e.sym, e.ts + by_ns});\n  out.wm = advance_wm(cur_wm, in.wm);\n}",
+    ),
+    (
+        "C++20 live PanelUnary shares one operator state across all symbols",
+        "runtime/hto_rt.hpp",
+        "  Op& get_or_create(SymId sym) {\n    if (sym >= sym_to_slot_.size()) sym_to_slot_.resize(sym + 1, -1);\n    std::int32_t& slot = sym_to_slot_[sym];\n    if (slot < 0) {\n      slot = static_cast<std::int32_t>(ops_.size());\n      ops_.push_back(make_op_());\n    }\n    return ops_[static_cast<std::size_t>(slot)];\n  }",
+        "  Op& get_or_create(SymId sym) {\n    (void)sym;\n    if (ops_.empty()) ops_.push_back(make_op_());\n    return ops_[0];\n  }",
+    ),
+    (
+        "C++20 live SymTable mixes up interned symbol IDs on repeat lookup",
+        "runtime/hto_rt.hpp",
+        "  SymId intern(std::string_view sv) {\n    auto it = to_id_.find(sv);\n    if (it != to_id_.end()) return it->second;",
+        "  SymId intern(std::string_view sv) {\n    auto it = to_id_.find(sv);\n    if (it != to_id_.end()) return 0;",
+    ),
+    (
+        'C++20 live stream bar vouches for one bar past the last it emitted',
+        'runtime/hto_rt.hpp',
+        'wm_candidate = acc_.last_end + offset_;',
+        'wm_candidate = acc_.last_end + width_ns_ + offset_;',
+    ),
+    (
+        'C++20 live stream bar closes only once the watermark is past its end',
+        'runtime/hto_rt.hpp',
+        'if (acc_.has_cur && wm_ns >= acc_.cur_end) {',
+        'if (acc_.has_cur && wm_ns > acc_.cur_end) {',
+    ),
+    (
+        "C++20 live stream arithmetic releases a lone row on its own side's watermark",
+        'runtime/hto_rt.hpp',
+        '          out.push_back({x.ts, apply_binop(x.value, y.value, op_)});\n          update_wm(cur_wm_, x.ts);\n          qa_.pop_front();\n          qb_.pop_front();\n        } else if (x.ts < y.ts) {\n          out.push_back({x.ts, kNaN});\n          update_wm(cur_wm_, x.ts);\n          qa_.pop_front();\n        } else {\n          out.push_back({y.ts, kNaN});\n          update_wm(cur_wm_, y.ts);\n          qb_.pop_front();\n        }\n      } else if (!qa_.empty() && (flush || (rwm_.has_value() && qa_.front().ts <= *rwm_))',
+        '          out.push_back({x.ts, apply_binop(x.value, y.value, op_)});\n          update_wm(cur_wm_, x.ts);\n          qa_.pop_front();\n          qb_.pop_front();\n        } else if (x.ts < y.ts) {\n          out.push_back({x.ts, kNaN});\n          update_wm(cur_wm_, x.ts);\n          qa_.pop_front();\n        } else {\n          out.push_back({y.ts, kNaN});\n          update_wm(cur_wm_, y.ts);\n          qb_.pop_front();\n        }\n      } else if (!qa_.empty() && (flush || (lwm_.has_value() && qa_.front().ts <= *lwm_))',
+    ),
+    (
+        "C++20 live asof passes on the larger of its inputs' watermarks",
+        'runtime/hto_rt.hpp',
+        '      update_wm(cur_wm_, ta);\n    }\n  }\n\n  std::optional<std::int64_t> finalize_wm() noexcept {\n    if (lwm_.has_value() && rwm_.has_value()) {\n      return advance_wm(cur_wm_, std::min(*lwm_, *rwm_));',
+        '      update_wm(cur_wm_, ta);\n    }\n  }\n\n  std::optional<std::int64_t> finalize_wm() noexcept {\n    if (lwm_.has_value() && rwm_.has_value()) {\n      return advance_wm(cur_wm_, std::max(*lwm_, *rwm_));',
+    ),
+    (
+        'C++20 live across_stream releases bars only once the watermark is strictly past them',
+        'runtime/hto_rt.hpp',
+        '      out.rows.push_back({t, res});\n      recycle_row(row);\n    };\n\n    if (flush) {\n      for (auto it = pbuf_.begin(); it != pbuf_.end(); ++it) {\n        auto uit = ubuf_.find(it->first);\n        if (uit != ubuf_.end()) {\n          eval_bar(it->first, it->second, &uit->second);\n          recycle_mem(uit->second);\n          ubuf_.erase(uit);\n        } else {\n          eval_bar(it->first, it->second, nullptr);\n        }\n      }\n      pbuf_.clear();\n      for (auto it = ubuf_.begin(); it != ubuf_.end(); ++it) recycle_mem(it->second);\n      ubuf_.clear();\n    } else if (wm_moved && pwm_.has_value() && uwm_.has_value()) {\n      const std::int64_t limit = std::min(*pwm_, *uwm_);\n      while (!pbuf_.empty() && pbuf_.begin()->first <= limit) {',
+        '      out.rows.push_back({t, res});\n      recycle_row(row);\n    };\n\n    if (flush) {\n      for (auto it = pbuf_.begin(); it != pbuf_.end(); ++it) {\n        auto uit = ubuf_.find(it->first);\n        if (uit != ubuf_.end()) {\n          eval_bar(it->first, it->second, &uit->second);\n          recycle_mem(uit->second);\n          ubuf_.erase(uit);\n        } else {\n          eval_bar(it->first, it->second, nullptr);\n        }\n      }\n      pbuf_.clear();\n      for (auto it = ubuf_.begin(); it != ubuf_.end(); ++it) recycle_mem(it->second);\n      ubuf_.clear();\n    } else if (wm_moved && pwm_.has_value() && uwm_.has_value()) {\n      const std::int64_t limit = std::min(*pwm_, *uwm_);\n      while (!pbuf_.empty() && pbuf_.begin()->first < limit) {',
+    ),
+    (
+        'C++20 live panel asof skips a stream row at the same time as the panel row',
+        'runtime/hto_rt.hpp',
+        'history_[ent.b_pos].ts <= ta',
+        'history_[ent.b_pos].ts < ta',
+    ),
 ]
 
 # Bugs in the scripts that only the real day can show. They are run when
@@ -3719,11 +3828,14 @@ LEAK_CHECK = ("a leak that shipped", [sys.executable, "scripts/shipped_leak.py"]
 POLARS_CHECK = ("polars backend", [sys.executable, "scripts/check_polars_backend.py"])
 OCAML_INCR_CHECK = ("ocaml incremental", [sys.executable, "scripts/check_ocaml_panels.py", "--run"])
 OCAML_INCR_LIVE_CHECK = ("ocaml incremental live", [sys.executable, "scripts/check_ocaml_live.py"])
+CPP_LIVE_CHECK = ("cpp live", [sys.executable, "scripts/check_cpp_live.py"])
+CPP_BACKEND_CHECK = ("cpp backend", [sys.executable, "scripts/check_cpp_backend.py"])
 STREAM_LIVE_CHECK = ("stream live", [sys.executable, "scripts/check_stream_live.py"])
 STREAM_BACKEND_CHECK = ("stream backend", [sys.executable, "scripts/check_stream_backend.py"])
 STREAM_FILES = {"runtime/hto_rt_stream.py"}
 POLARS_FILES = {"runtime/hto_rt_polars.py", "hitherto/emit_polars.py"}
 OCAML_INCR_FILES = {"runtime/hto_rt_incr.ml", "hitherto/emit_ocaml.py"}
+CPP_LIVE_FILES = {"runtime/hto_rt.hpp", "hitherto/emit_cpp.py"}
 
 # Whether this pandas leaves anything behind in the spread of a window of
 # identical values. Version 3.0.5 does and 2.3.3 does not. Where it does
@@ -3816,6 +3928,8 @@ def try_bug(work, bug):
             checks = [STREAM_LIVE_CHECK, STREAM_BACKEND_CHECK]
         elif rel in OCAML_INCR_FILES:
             checks = [OCAML_INCR_CHECK, OCAML_INCR_LIVE_CHECK]
+        elif rel in CPP_LIVE_FILES:
+            checks = [CPP_LIVE_CHECK, CPP_BACKEND_CHECK]
         elif rel == "scripts/demo.py":
             checks = [DEMO_CHECK]
         else:
@@ -3915,6 +4029,12 @@ def main():
                 (dropped if bug[1] in OCAML_INCR_FILES else kept).append(bug)
             bugs = kept
             skipped += ["%s (OCaml Incremental check does not pass here: needs core + incremental)" % bug[0] for bug in dropped]
+        if run(CPP_LIVE_CHECK[1], works[0])[0] != 0:
+            kept, dropped = [], []
+            for bug in bugs:
+                (dropped if bug[1] in CPP_LIVE_FILES else kept).append(bug)
+            bugs = kept
+            skipped += ["%s (C++20 live check does not pass here: needs a C++20 compiler)" % bug[0] for bug in dropped]
         if run(REAL_DATA_CHECK[1], works[0])[0] == 0:
             bugs += REAL_DATA_BUGS
         else:

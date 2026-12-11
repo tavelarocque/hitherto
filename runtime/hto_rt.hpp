@@ -25,8 +25,10 @@
 #include <numeric>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -2406,6 +2408,10 @@ class OnlinePaired {
     }
   }
 
+  void push_aligned(std::int64_t ts, double x, double y, Batch& out) {
+    push_pair(ts, x, y, out);
+  }
+
  private:
   struct PairEvent {
     std::int64_t ts;
@@ -2801,4 +2807,2301 @@ inline void map_where_scalar(const Batch& in, double a, double b, Batch& out) {
 }
 
 }  // namespace stream
+
+// ============================================================================
+// Live watermark-driven streaming runtime for panels, universes and streams
+// (`hto_rt::live`)
+// ============================================================================
+namespace live {
+
+using SymId = std::uint32_t;
+using Event = stream::Event;
+using Batch = stream::Batch;
+
+struct PanelEvent {
+  SymId sym;
+  std::int64_t ts;
+  double value;
+};
+using PanelBatch = std::vector<PanelEvent>;
+
+struct UniverseEvent {
+  SymId sym;
+  std::int64_t ts;
+};
+using UniverseBatch = std::vector<UniverseEvent>;
+
+struct StreamSignal {
+  Batch rows;
+  std::optional<std::int64_t> wm;
+
+  void clear() noexcept {
+    rows.clear();
+    wm = std::nullopt;
+  }
+  [[nodiscard]] bool empty() const noexcept { return rows.empty() && !wm.has_value(); }
+};
+
+struct PanelSignal {
+  PanelBatch rows;
+  std::optional<std::int64_t> wm;
+
+  void clear() noexcept {
+    rows.clear();
+    wm = std::nullopt;
+  }
+  [[nodiscard]] bool empty() const noexcept { return rows.empty() && !wm.has_value(); }
+};
+
+struct UniverseSignal {
+  UniverseBatch rows;
+  std::optional<std::int64_t> wm;
+
+  void clear() noexcept {
+    rows.clear();
+    wm = std::nullopt;
+  }
+  [[nodiscard]] bool empty() const noexcept { return rows.empty() && !wm.has_value(); }
+};
+
+struct StringHash {
+  using is_transparent = void;
+  std::size_t operator()(std::string_view sv) const noexcept {
+    return std::hash<std::string_view>{}(sv);
+  }
+  std::size_t operator()(const std::string& s) const noexcept {
+    return std::hash<std::string_view>{}(s);
+  }
+};
+
+class SymTable {
+ public:
+  SymId intern(std::string_view sv) {
+    auto it = to_id_.find(sv);
+    if (it != to_id_.end()) return it->second;
+    const SymId id = static_cast<SymId>(names_.size());
+    names_.emplace_back(sv);
+    to_id_.emplace(names_.back(), id);
+    return id;
+  }
+
+  [[nodiscard]] const std::string& name(SymId id) const noexcept { return names_[id]; }
+  [[nodiscard]] std::size_t size() const noexcept { return names_.size(); }
+
+ private:
+  std::vector<std::string> names_;
+  std::unordered_map<std::string, SymId, StringHash, std::equal_to<>> to_id_;
+};
+
+inline void update_wm(std::optional<std::int64_t>& cur, std::int64_t w) noexcept {
+  if (!cur.has_value() || w > *cur) cur = w;
+}
+
+inline std::optional<std::int64_t> advance_wm(std::optional<std::int64_t>& cur,
+                                              std::optional<std::int64_t> w) noexcept {
+  if (!w.has_value()) return std::nullopt;
+  if (!cur.has_value() || *w > *cur) {
+    cur = *w;
+    return cur;
+  }
+  return std::nullopt;
+}
+
+inline void note_stream_events(std::optional<std::int64_t>& cur, const Batch& rows) noexcept {
+  for (const Event& e : rows) update_wm(cur, e.ts);
+}
+
+inline void neumaier_add(double& s, double& c, double v) noexcept {
+  const double t = s + v;
+  if (std::fabs(s) >= std::fabs(v)) {
+    c += (s - t) + v;
+  } else {
+    c += (v - t) + s;
+  }
+  s = t;
+}
+
+inline double neumaier_finish(double s, double c) noexcept {
+  const double r = s + c;
+  return (is_nan(r) && !is_nan(s)) ? s : r;
+}
+
+// ---------------------------------------------------------------------------
+// Input trackers
+// ---------------------------------------------------------------------------
+class InputStream {
+ public:
+  void step(const Batch& in, std::optional<std::int64_t> wm_in, StreamSignal& out) {
+    out.rows = in;
+    note_stream_events(cur_wm_, out.rows);
+    out.wm = advance_wm(cur_wm_, wm_in);
+  }
+
+ private:
+  std::optional<std::int64_t> cur_wm_;
+};
+
+class InputPanel {
+ public:
+  void step(const PanelBatch& in, std::optional<std::int64_t> wm_in, PanelSignal& out) {
+    out.rows = in;
+    out.wm = advance_wm(cur_wm_, wm_in);
+  }
+
+ private:
+  std::optional<std::int64_t> cur_wm_;
+};
+
+class InputUniverse {
+ public:
+  void step(const UniverseBatch& in, std::optional<std::int64_t> wm_in, UniverseSignal& out) {
+    out.rows = in;
+    out.wm = advance_wm(cur_wm_, wm_in);
+  }
+
+ private:
+  std::optional<std::int64_t> cur_wm_;
+};
+
+// ---------------------------------------------------------------------------
+// Stateless unary stream, panel, and universe mappers
+// ---------------------------------------------------------------------------
+inline void map_stream_neg(const StreamSignal& in, StreamSignal& out,
+                           std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const Event& e : in.rows) out.rows.push_back({e.ts, -e.value});
+  note_stream_events(cur_wm, out.rows);
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_stream_binop_scalar(const StreamSignal& in, double c, char op, bool scalar_left,
+                                    StreamSignal& out, std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const Event& e : in.rows) {
+    out.rows.push_back(
+        {e.ts, scalar_left ? apply_binop(c, e.value, op) : apply_binop(e.value, c, op)});
+  }
+  note_stream_events(cur_wm, out.rows);
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_stream_shift(const StreamSignal& in, std::int64_t by_ns, StreamSignal& out,
+                             std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const Event& e : in.rows) out.rows.push_back({e.ts + by_ns, e.value});
+  note_stream_events(cur_wm, out.rows);
+  out.wm = in.wm.has_value() ? advance_wm(cur_wm, *in.wm + by_ns) : std::nullopt;
+}
+
+inline void map_stream_fill_scalar(const StreamSignal& in, double c, StreamSignal& out,
+                                   std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const Event& e : in.rows) out.rows.push_back({e.ts, is_nan(e.value) ? c : e.value});
+  note_stream_events(cur_wm, out.rows);
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_stream_unary_math(const StreamSignal& in, std::string_view op, StreamSignal& out,
+                                  std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const Event& e : in.rows) out.rows.push_back({e.ts, unary_math_scalar(e.value, op)});
+  note_stream_events(cur_wm, out.rows);
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_stream_clip_scalar(const StreamSignal& in, double lo, double hi, StreamSignal& out,
+                                   std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const Event& e : in.rows) {
+    const double v = e.value;
+    out.rows.push_back(
+        {e.ts, (is_nan(v) || is_nan(lo) || is_nan(hi)) ? kNaN : std::min(hi, std::max(lo, v))});
+  }
+  note_stream_events(cur_wm, out.rows);
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_stream_cmp_scalar(const StreamSignal& in, double c, std::string_view op,
+                                  bool scalar_left, StreamSignal& out,
+                                  std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const Event& e : in.rows) {
+    out.rows.push_back(
+        {e.ts, scalar_left ? cmp_scalar(c, e.value, op) : cmp_scalar(e.value, c, op)});
+  }
+  note_stream_events(cur_wm, out.rows);
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_stream_where_scalar(const StreamSignal& in, double a, double b, StreamSignal& out,
+                                    std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const Event& e : in.rows) {
+    out.rows.push_back({e.ts, is_nan(e.value) ? kNaN : (e.value != 0.0 ? a : b)});
+  }
+  note_stream_events(cur_wm, out.rows);
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_panel_neg(const PanelSignal& in, PanelSignal& out,
+                          std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const PanelEvent& e : in.rows) out.rows.push_back({e.sym, e.ts, -e.value});
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_panel_binop_scalar(const PanelSignal& in, double c, char op, bool scalar_left,
+                                   PanelSignal& out, std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const PanelEvent& e : in.rows) {
+    out.rows.push_back(
+        {e.sym, e.ts, scalar_left ? apply_binop(c, e.value, op) : apply_binop(e.value, c, op)});
+  }
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_panel_shift(const PanelSignal& in, std::int64_t by_ns, PanelSignal& out,
+                            std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const PanelEvent& e : in.rows) out.rows.push_back({e.sym, e.ts + by_ns, e.value});
+  out.wm = in.wm.has_value() ? advance_wm(cur_wm, *in.wm + by_ns) : std::nullopt;
+}
+
+inline void map_panel_fill_scalar(const PanelSignal& in, double c, PanelSignal& out,
+                                  std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const PanelEvent& e : in.rows) out.rows.push_back({e.sym, e.ts, is_nan(e.value) ? c : e.value});
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_panel_unary_math(const PanelSignal& in, std::string_view op, PanelSignal& out,
+                                 std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const PanelEvent& e : in.rows) {
+    out.rows.push_back({e.sym, e.ts, unary_math_scalar(e.value, op)});
+  }
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_panel_clip_scalar(const PanelSignal& in, double lo, double hi, PanelSignal& out,
+                                  std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const PanelEvent& e : in.rows) {
+    const double v = e.value;
+    out.rows.push_back({e.sym, e.ts,
+                        (is_nan(v) || is_nan(lo) || is_nan(hi)) ? kNaN : std::min(hi, std::max(lo, v))});
+  }
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_panel_cmp_scalar(const PanelSignal& in, double c, std::string_view op,
+                                 bool scalar_left, PanelSignal& out,
+                                 std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const PanelEvent& e : in.rows) {
+    out.rows.push_back(
+        {e.sym, e.ts, scalar_left ? cmp_scalar(c, e.value, op) : cmp_scalar(e.value, c, op)});
+  }
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_panel_where_scalar(const PanelSignal& in, double a, double b, PanelSignal& out,
+                                   std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const PanelEvent& e : in.rows) {
+    out.rows.push_back({e.sym, e.ts, is_nan(e.value) ? kNaN : (e.value != 0.0 ? a : b)});
+  }
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_present(const PanelSignal& in, UniverseSignal& out,
+                        std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const PanelEvent& e : in.rows) {
+    if (!is_nan(e.value)) out.rows.push_back({e.sym, e.ts});
+  }
+  out.wm = advance_wm(cur_wm, in.wm);
+}
+
+inline void map_move_universe(const UniverseSignal& in, std::int64_t by_ns, UniverseSignal& out,
+                              std::optional<std::int64_t>& cur_wm) {
+  out.rows.clear();
+  out.rows.reserve(in.rows.size());
+  for (const UniverseEvent& e : in.rows) out.rows.push_back({e.sym, e.ts + by_ns});
+  out.wm = in.wm.has_value() ? advance_wm(cur_wm, *in.wm + by_ns) : std::nullopt;
+}
+
+// ---------------------------------------------------------------------------
+// Bar accumulator + LiveBar (stream) + PanelBar (panel)
+// ---------------------------------------------------------------------------
+enum class BarAgg { Count, Sum, Mean, Std, Min, Max, First, Last, Other };
+
+inline BarAgg parse_bar_agg(std::string_view how) noexcept {
+  if (how == "count") return BarAgg::Count;
+  if (how == "sum") return BarAgg::Sum;
+  if (how == "mean") return BarAgg::Mean;
+  if (how == "std") return BarAgg::Std;
+  if (how == "min") return BarAgg::Min;
+  if (how == "max") return BarAgg::Max;
+  if (how == "first") return BarAgg::First;
+  if (how == "last") return BarAgg::Last;
+  return BarAgg::Other;
+}
+
+struct BarAcc {
+  bool has_cur = false;
+  bool has_last = false;
+  std::int64_t cur_end = 0;
+  std::int64_t last_end = 0;
+  std::size_t n = 0;
+  double ksum = 0.0, kc = 0.0, wmean = 0.0, wm2 = 0.0;
+  double lo = kInf, hi = -kInf, first = kNaN, last = kNaN;
+
+  void reset_acc() noexcept {
+    n = 0;
+    ksum = 0.0;
+    kc = 0.0;
+    wmean = 0.0;
+    wm2 = 0.0;
+    lo = kInf;
+    hi = -kInf;
+    first = kNaN;
+    last = kNaN;
+  }
+
+  void add_val(double v) noexcept {
+    if (is_nan(v)) return;
+    if (n == 0) {
+      n = 1;
+      ksum = v;
+      kc = 0.0;
+      wmean = v;
+      wm2 = 0.0;
+      lo = v;
+      hi = v;
+      first = v;
+      last = v;
+    } else {
+      ++n;
+      const double y = v - kc;
+      const double t = ksum + y;
+      const double c = t - ksum - y;
+      kc = is_nan(c) ? 0.0 : c;
+      ksum = t;
+      const double before = wmean;
+      const double after = before + (v - before) / static_cast<double>(n);
+      wm2 += (v - after) * (v - before);
+      wmean = after;
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+      last = v;
+    }
+  }
+
+  [[nodiscard]] double finalize(BarAgg agg) const noexcept {
+    switch (agg) {
+      case BarAgg::Count: return static_cast<double>(n);
+      case BarAgg::Sum: return n == 0 ? kNaN : ksum;
+      case BarAgg::Mean: return n == 0 ? kNaN : (lo == hi ? lo : ksum / static_cast<double>(n));
+      case BarAgg::Std:
+        return n < 2 ? kNaN
+                     : (lo == hi ? 0.0 : std::sqrt(std::max(0.0, wm2 / static_cast<double>(n - 1))));
+      case BarAgg::Min: return n == 0 ? kNaN : lo;
+      case BarAgg::Max: return n == 0 ? kNaN : hi;
+      case BarAgg::First: return first;
+      case BarAgg::Last: return last;
+      default: return kNaN;
+    }
+  }
+};
+
+class LiveBar {
+ public:
+  LiveBar(std::int64_t width_ns, std::string_view how, std::string_view stamp, bool extend_to_end)
+      : width_ns_(width_ns),
+        agg_(parse_bar_agg(how)),
+        offset_(stamp == "at_start" ? -width_ns : 0),
+        empty_val_(agg_ == BarAgg::Count ? 0.0 : kNaN),
+        extend_to_end_(extend_to_end) {}
+
+  void step(const StreamSignal& in, bool flush, std::optional<std::int64_t> end_ns,
+            StreamSignal& out) {
+    out.clear();
+    if (in.empty() && !flush) return;
+
+    auto emit_bar = [&](std::int64_t bar_end, double v) {
+      acc_.last_end = bar_end;
+      acc_.has_last = true;
+      out.rows.push_back({bar_end + offset_, v});
+    };
+    auto fill_empty_before = [&](std::int64_t target_end) {
+      if (!acc_.has_last) return;
+      for (std::int64_t b = acc_.last_end + width_ns_; b < target_end; b += width_ns_) {
+        emit_bar(b, empty_val_);
+      }
+    };
+
+    for (const Event& e : in.rows) {
+      const std::int64_t b_end = ceil_div_mul(e.ts, width_ns_);
+      if (!acc_.has_cur) {
+        fill_empty_before(b_end);
+        acc_.has_cur = true;
+        acc_.cur_end = b_end;
+        acc_.reset_acc();
+        acc_.add_val(e.value);
+      } else if (b_end == acc_.cur_end) {
+        acc_.add_val(e.value);
+      } else {
+        emit_bar(acc_.cur_end, acc_.finalize(agg_));
+        acc_.reset_acc();
+        fill_empty_before(b_end);
+        acc_.cur_end = b_end;
+        acc_.add_val(e.value);
+      }
+    }
+
+    std::optional<std::int64_t> wm_candidate;
+    if (in.wm.has_value()) {
+      const std::int64_t wm_ns = *in.wm;
+      if (acc_.has_cur && wm_ns >= acc_.cur_end) {
+        emit_bar(acc_.cur_end, acc_.finalize(agg_));
+        acc_.reset_acc();
+        acc_.has_cur = false;
+      }
+      if (extend_to_end_) {
+        if (!acc_.has_cur && acc_.has_last) {
+          for (std::int64_t b = acc_.last_end + width_ns_; b <= wm_ns; b += width_ns_) {
+            emit_bar(b, empty_val_);
+          }
+        }
+        wm_candidate = wm_ns + offset_;
+      } else if (acc_.has_last) {
+        wm_candidate = acc_.last_end + offset_;
+      }
+    }
+
+    if (flush) {
+      if (acc_.has_cur) {
+        emit_bar(acc_.cur_end, acc_.finalize(agg_));
+        acc_.reset_acc();
+        acc_.has_cur = false;
+      }
+      if (extend_to_end_ && end_ns.has_value() && acc_.has_last) {
+        const std::int64_t final_end = ceil_div_mul(*end_ns, width_ns_);
+        for (std::int64_t b = acc_.last_end + width_ns_; b <= final_end; b += width_ns_) {
+          emit_bar(b, empty_val_);
+        }
+      }
+    }
+
+    note_stream_events(cur_wm_, out.rows);
+    out.wm = advance_wm(cur_wm_, wm_candidate);
+  }
+
+ private:
+  std::int64_t width_ns_;
+  BarAgg agg_;
+  std::int64_t offset_;
+  double empty_val_;
+  bool extend_to_end_;
+  BarAcc acc_;
+  std::optional<std::int64_t> cur_wm_;
+};
+
+class PanelBar {
+ public:
+  PanelBar(std::int64_t width_ns, std::string_view how, std::string_view stamp,
+           const SymTable& syms)
+      : width_ns_(width_ns),
+        agg_(parse_bar_agg(how)),
+        offset_(stamp == "at_start" ? -width_ns : 0),
+        empty_val_(agg_ == BarAgg::Count ? 0.0 : kNaN),
+        syms_(syms) {}
+
+  void step(const PanelSignal& in, bool flush, std::optional<std::int64_t> end_ns,
+            PanelSignal& out) {
+    out.clear();
+    if (in.empty() && !flush) return;
+
+    auto emit_bar = [&](Entry& ent, std::int64_t bar_end, double v) {
+      ent.acc.last_end = bar_end;
+      ent.acc.has_last = true;
+      out.rows.push_back({ent.sym, bar_end + offset_, v});
+    };
+    auto fill_empty_before = [&](Entry& ent, std::int64_t target_end) {
+      if (!ent.acc.has_last) return;
+      for (std::int64_t b = ent.acc.last_end + width_ns_; b < target_end; b += width_ns_) {
+        emit_bar(ent, b, empty_val_);
+      }
+    };
+
+    for (const PanelEvent& e : in.rows) {
+      Entry& ent = get_or_create(e.sym);
+      const std::int64_t b_end = ceil_div_mul(e.ts, width_ns_);
+      if (!ent.acc.has_cur) {
+        fill_empty_before(ent, b_end);
+        ent.acc.has_cur = true;
+        ent.acc.cur_end = b_end;
+        ent.acc.reset_acc();
+        ent.acc.add_val(e.value);
+      } else if (b_end == ent.acc.cur_end) {
+        ent.acc.add_val(e.value);
+      } else {
+        emit_bar(ent, ent.acc.cur_end, ent.acc.finalize(agg_));
+        ent.acc.reset_acc();
+        fill_empty_before(ent, b_end);
+        ent.acc.cur_end = b_end;
+        ent.acc.add_val(e.value);
+      }
+      if (b_end < next_bar_due_) next_bar_due_ = b_end;
+    }
+
+    if (in.wm.has_value()) {
+      const std::int64_t wm_ns = *in.wm;
+      if (wm_ns >= next_bar_due_) {
+        std::int64_t new_due = std::numeric_limits<std::int64_t>::max();
+        for (Entry& ent : entries_) {
+          if (ent.acc.has_cur && wm_ns >= ent.acc.cur_end) {
+            emit_bar(ent, ent.acc.cur_end, ent.acc.finalize(agg_));
+            ent.acc.reset_acc();
+            ent.acc.has_cur = false;
+          }
+          if (!ent.acc.has_cur && ent.acc.has_last) {
+            for (std::int64_t b = ent.acc.last_end + width_ns_; b <= wm_ns; b += width_ns_) {
+              emit_bar(ent, b, empty_val_);
+            }
+          }
+          const std::int64_t due = ent.acc.has_cur
+                                       ? ent.acc.cur_end
+                                       : (ent.acc.has_last ? ent.acc.last_end + width_ns_
+                                                           : std::numeric_limits<std::int64_t>::max());
+          if (due < new_due) new_due = due;
+        }
+        next_bar_due_ = new_due;
+      }
+      out.wm = advance_wm(cur_wm_, wm_ns + offset_);
+    }
+
+    if (flush && !entries_.empty()) {
+      std::vector<std::size_t> order(entries_.size());
+      std::iota(order.begin(), order.end(), 0);
+      std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return syms_.name(entries_[a].sym) < syms_.name(entries_[b].sym);
+      });
+      for (std::size_t idx : order) {
+        Entry& ent = entries_[idx];
+        if (ent.acc.has_cur) {
+          emit_bar(ent, ent.acc.cur_end, ent.acc.finalize(agg_));
+          ent.acc.reset_acc();
+          ent.acc.has_cur = false;
+        }
+        if (end_ns.has_value() && ent.acc.has_last) {
+          const std::int64_t final_end = ceil_div_mul(*end_ns, width_ns_);
+          for (std::int64_t b = ent.acc.last_end + width_ns_; b <= final_end; b += width_ns_) {
+            emit_bar(ent, b, empty_val_);
+          }
+        }
+      }
+    }
+  }
+
+ private:
+  struct Entry {
+    SymId sym;
+    BarAcc acc;
+  };
+
+  Entry& get_or_create(SymId sym) {
+    if (sym >= sym_to_slot_.size()) sym_to_slot_.resize(sym + 1, -1);
+    std::int32_t& slot = sym_to_slot_[sym];
+    if (slot < 0) {
+      slot = static_cast<std::int32_t>(entries_.size());
+      entries_.push_back(Entry{sym, BarAcc{}});
+    }
+    return entries_[static_cast<std::size_t>(slot)];
+  }
+
+  std::int64_t width_ns_;
+  BarAgg agg_;
+  std::int64_t offset_;
+  double empty_val_;
+  const SymTable& syms_;
+  std::vector<std::int32_t> sym_to_slot_;
+  std::vector<Entry> entries_;
+  std::int64_t next_bar_due_ = std::numeric_limits<std::int64_t>::max();
+  std::optional<std::int64_t> cur_wm_;
+};
+
+// ---------------------------------------------------------------------------
+// Stateful pass-through unary operators (rolling, ewm, zscore, minmax)
+// ---------------------------------------------------------------------------
+template <typename Op>
+class LiveUnary {
+ public:
+  template <typename... Args>
+  explicit LiveUnary(Args&&... args) : op_(std::forward<Args>(args)...) {}
+
+  void step(const StreamSignal& in, StreamSignal& out) {
+    out.clear();
+    if (in.empty()) return;
+    if (!in.rows.empty()) {
+      op_.step(in.rows, out.rows);
+      note_stream_events(cur_wm_, out.rows);
+    }
+    out.wm = advance_wm(cur_wm_, in.wm);
+  }
+
+ private:
+  Op op_;
+  std::optional<std::int64_t> cur_wm_;
+};
+
+template <typename Op, typename MakeOp>
+class PanelUnary {
+ public:
+  explicit PanelUnary(MakeOp make_op) : make_op_(std::move(make_op)) {
+    in1_.reserve(1);
+    out1_.reserve(1);
+  }
+
+  void step(const PanelSignal& in, PanelSignal& out) {
+    out.clear();
+    if (in.empty()) return;
+    if (!in.rows.empty()) {
+      out.rows.reserve(in.rows.size());
+      for (const PanelEvent& e : in.rows) {
+        Op& op = get_or_create(e.sym);
+        in1_.clear();
+        in1_.push_back({e.ts, e.value});
+        op.step(in1_, out1_);
+        for (const Event& r : out1_) out.rows.push_back({e.sym, r.ts, r.value});
+      }
+    }
+    out.wm = advance_wm(cur_wm_, in.wm);
+  }
+
+ private:
+  Op& get_or_create(SymId sym) {
+    if (sym >= sym_to_slot_.size()) sym_to_slot_.resize(sym + 1, -1);
+    std::int32_t& slot = sym_to_slot_[sym];
+    if (slot < 0) {
+      slot = static_cast<std::int32_t>(ops_.size());
+      ops_.push_back(make_op_());
+    }
+    return ops_[static_cast<std::size_t>(slot)];
+  }
+
+  MakeOp make_op_;
+  std::vector<std::int32_t> sym_to_slot_;
+  std::vector<Op> ops_;
+  Batch in1_;
+  Batch out1_;
+  std::optional<std::int64_t> cur_wm_;
+};
+
+// ---------------------------------------------------------------------------
+// Watermark-aware binary stream operators (shared by stream & panel pairs)
+// ---------------------------------------------------------------------------
+class LiveBinop {
+ public:
+  explicit LiveBinop(char op) : op_(op) {}
+
+  void push_left(Event e) {
+    update_wm(lwm_, e.ts);
+    qa_.push_back(e);
+  }
+  void push_right(Event e) {
+    update_wm(rwm_, e.ts);
+    qb_.push_back(e);
+  }
+  void advance_lwm(std::int64_t w) noexcept { update_wm(lwm_, w); }
+  void advance_rwm(std::int64_t w) noexcept { update_wm(rwm_, w); }
+
+  void drain(bool flush, Batch& out) {
+    while (true) {
+      if (!qa_.empty() && !qb_.empty()) {
+        const Event& x = qa_.front();
+        const Event& y = qb_.front();
+        if (x.ts == y.ts) {
+          out.push_back({x.ts, apply_binop(x.value, y.value, op_)});
+          update_wm(cur_wm_, x.ts);
+          qa_.pop_front();
+          qb_.pop_front();
+        } else if (x.ts < y.ts) {
+          out.push_back({x.ts, kNaN});
+          update_wm(cur_wm_, x.ts);
+          qa_.pop_front();
+        } else {
+          out.push_back({y.ts, kNaN});
+          update_wm(cur_wm_, y.ts);
+          qb_.pop_front();
+        }
+      } else if (!qa_.empty() && (flush || (rwm_.has_value() && qa_.front().ts <= *rwm_))) {
+        out.push_back({qa_.front().ts, kNaN});
+        update_wm(cur_wm_, qa_.front().ts);
+        qa_.pop_front();
+      } else if (!qb_.empty() && (flush || (lwm_.has_value() && qb_.front().ts <= *lwm_))) {
+        out.push_back({qb_.front().ts, kNaN});
+        update_wm(cur_wm_, qb_.front().ts);
+        qb_.pop_front();
+      } else {
+        break;
+      }
+    }
+  }
+
+  std::optional<std::int64_t> finalize_wm() noexcept {
+    if (lwm_.has_value() && rwm_.has_value()) {
+      return advance_wm(cur_wm_, std::min(*lwm_, *rwm_));
+    }
+    return std::nullopt;
+  }
+
+  void step(const StreamSignal& sa, const StreamSignal& sb, bool flush, StreamSignal& out) {
+    out.clear();
+    if (sa.empty() && sb.empty() && !flush) return;
+    for (const Event& e : sa.rows) push_left(e);
+    for (const Event& e : sb.rows) push_right(e);
+    if (sa.wm.has_value()) advance_lwm(*sa.wm);
+    if (sb.wm.has_value()) advance_rwm(*sb.wm);
+    drain(flush, out.rows);
+    if (sa.wm.has_value() || sb.wm.has_value()) {
+      out.wm = finalize_wm();
+    }
+  }
+
+  [[nodiscard]] bool has_wm() const noexcept { return cur_wm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> wm() const noexcept { return cur_wm_; }
+  [[nodiscard]] bool has_lwm() const noexcept { return lwm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> lwm() const noexcept { return lwm_; }
+  [[nodiscard]] bool has_rwm() const noexcept { return rwm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> rwm() const noexcept { return rwm_; }
+  [[nodiscard]] std::optional<std::int64_t> needed_lwm() const noexcept {
+    return (qa_.empty() && !qb_.empty()) ? std::optional<std::int64_t>{qb_.front().ts} : std::nullopt;
+  }
+  [[nodiscard]] std::optional<std::int64_t> needed_rwm() const noexcept {
+    return (!qa_.empty() && qb_.empty()) ? std::optional<std::int64_t>{qa_.front().ts} : std::nullopt;
+  }
+
+ private:
+  char op_;
+  std::deque<Event> qa_, qb_;
+  std::optional<std::int64_t> lwm_, rwm_, cur_wm_;
+};
+
+class LiveCmp {
+ public:
+  explicit LiveCmp(std::string op) : op_(std::move(op)) {}
+
+  void push_left(Event e) {
+    update_wm(lwm_, e.ts);
+    qa_.push_back(e);
+  }
+  void push_right(Event e) {
+    update_wm(rwm_, e.ts);
+    qb_.push_back(e);
+  }
+  void advance_lwm(std::int64_t w) noexcept { update_wm(lwm_, w); }
+  void advance_rwm(std::int64_t w) noexcept { update_wm(rwm_, w); }
+
+  void drain(bool flush, Batch& out) {
+    while (true) {
+      if (!qa_.empty() && !qb_.empty()) {
+        const Event& x = qa_.front();
+        const Event& y = qb_.front();
+        if (x.ts == y.ts) {
+          out.push_back({x.ts, cmp_scalar(x.value, y.value, op_)});
+          update_wm(cur_wm_, x.ts);
+          qa_.pop_front();
+          qb_.pop_front();
+        } else if (x.ts < y.ts) {
+          out.push_back({x.ts, kNaN});
+          update_wm(cur_wm_, x.ts);
+          qa_.pop_front();
+        } else {
+          out.push_back({y.ts, kNaN});
+          update_wm(cur_wm_, y.ts);
+          qb_.pop_front();
+        }
+      } else if (!qa_.empty() && (flush || (rwm_.has_value() && qa_.front().ts <= *rwm_))) {
+        out.push_back({qa_.front().ts, kNaN});
+        update_wm(cur_wm_, qa_.front().ts);
+        qa_.pop_front();
+      } else if (!qb_.empty() && (flush || (lwm_.has_value() && qb_.front().ts <= *lwm_))) {
+        out.push_back({qb_.front().ts, kNaN});
+        update_wm(cur_wm_, qb_.front().ts);
+        qb_.pop_front();
+      } else {
+        break;
+      }
+    }
+  }
+
+  std::optional<std::int64_t> finalize_wm() noexcept {
+    if (lwm_.has_value() && rwm_.has_value()) {
+      return advance_wm(cur_wm_, std::min(*lwm_, *rwm_));
+    }
+    return std::nullopt;
+  }
+
+  void step(const StreamSignal& sa, const StreamSignal& sb, bool flush, StreamSignal& out) {
+    out.clear();
+    if (sa.empty() && sb.empty() && !flush) return;
+    for (const Event& e : sa.rows) push_left(e);
+    for (const Event& e : sb.rows) push_right(e);
+    if (sa.wm.has_value()) advance_lwm(*sa.wm);
+    if (sb.wm.has_value()) advance_rwm(*sb.wm);
+    drain(flush, out.rows);
+    if (sa.wm.has_value() || sb.wm.has_value()) {
+      out.wm = finalize_wm();
+    }
+  }
+
+  [[nodiscard]] bool has_wm() const noexcept { return cur_wm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> wm() const noexcept { return cur_wm_; }
+  [[nodiscard]] bool has_lwm() const noexcept { return lwm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> lwm() const noexcept { return lwm_; }
+  [[nodiscard]] bool has_rwm() const noexcept { return rwm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> rwm() const noexcept { return rwm_; }
+  [[nodiscard]] std::optional<std::int64_t> needed_lwm() const noexcept {
+    return (qa_.empty() && !qb_.empty()) ? std::optional<std::int64_t>{qb_.front().ts} : std::nullopt;
+  }
+  [[nodiscard]] std::optional<std::int64_t> needed_rwm() const noexcept {
+    return (!qa_.empty() && qb_.empty()) ? std::optional<std::int64_t>{qa_.front().ts} : std::nullopt;
+  }
+
+ private:
+  std::string op_;
+  std::deque<Event> qa_, qb_;
+  std::optional<std::int64_t> lwm_, rwm_, cur_wm_;
+};
+
+class LiveFillStream {
+ public:
+  void push_left(Event e) {
+    update_wm(lwm_, e.ts);
+    qs_.push_back(e);
+  }
+  void push_right(Event e) {
+    update_wm(rwm_, e.ts);
+    qb_.push_back(e);
+  }
+  void advance_lwm(std::int64_t w) noexcept { update_wm(lwm_, w); }
+  void advance_rwm(std::int64_t w) noexcept { update_wm(rwm_, w); }
+
+  void drain(bool flush, Batch& out) {
+    while (!qs_.empty()) {
+      const Event& x = qs_.front();
+      if (!is_nan(x.value)) {
+        const std::int64_t t = x.ts;
+        out.push_back(x);
+        update_wm(cur_wm_, t);
+        qs_.pop_front();
+        while (!qb_.empty() && qb_.front().ts <= t) qb_.pop_front();
+      } else {
+        if (!flush && (!rwm_.has_value() || *rwm_ < x.ts)) break;
+        const std::int64_t t = x.ts;
+        qs_.pop_front();
+        while (!qb_.empty() && qb_.front().ts < t) qb_.pop_front();
+        double v = kNaN;
+        if (!qb_.empty() && qb_.front().ts == t) {
+          v = qb_.front().value;
+          qb_.pop_front();
+        }
+        out.push_back({t, v});
+        update_wm(cur_wm_, t);
+      }
+    }
+  }
+
+  std::optional<std::int64_t> finalize_wm() noexcept {
+    if (lwm_.has_value() && rwm_.has_value()) {
+      return advance_wm(cur_wm_, std::min(*lwm_, *rwm_));
+    }
+    return std::nullopt;
+  }
+
+  void step(const StreamSignal& sa, const StreamSignal& sb, bool flush, StreamSignal& out) {
+    out.clear();
+    if (sa.empty() && sb.empty() && !flush) return;
+    for (const Event& e : sa.rows) push_left(e);
+    for (const Event& e : sb.rows) push_right(e);
+    if (sa.wm.has_value()) advance_lwm(*sa.wm);
+    if (sb.wm.has_value()) advance_rwm(*sb.wm);
+    drain(flush, out.rows);
+    if (sa.wm.has_value() || sb.wm.has_value()) {
+      out.wm = finalize_wm();
+    }
+  }
+
+  [[nodiscard]] bool has_wm() const noexcept { return cur_wm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> wm() const noexcept { return cur_wm_; }
+  [[nodiscard]] bool has_lwm() const noexcept { return lwm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> lwm() const noexcept { return lwm_; }
+  [[nodiscard]] bool has_rwm() const noexcept { return rwm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> rwm() const noexcept { return rwm_; }
+  [[nodiscard]] std::optional<std::int64_t> needed_lwm() const noexcept { return std::nullopt; }
+  [[nodiscard]] std::optional<std::int64_t> needed_rwm() const noexcept {
+    return qs_.empty() ? std::nullopt : std::optional<std::int64_t>{qs_.front().ts};
+  }
+
+ private:
+  std::deque<Event> qs_, qb_;
+  std::optional<std::int64_t> lwm_, rwm_, cur_wm_;
+};
+
+class LiveAsof {
+ public:
+  void push_left(Event e) {
+    update_wm(lwm_, e.ts);
+    qa_.push_back(e.ts);
+  }
+  void push_right(Event e) {
+    update_wm(rwm_, e.ts);
+    qb_.push_back(e);
+  }
+  void advance_lwm(std::int64_t w) noexcept { update_wm(lwm_, w); }
+  void advance_rwm(std::int64_t w) noexcept { update_wm(rwm_, w); }
+
+  void drain(bool flush, Batch& out) {
+    while (!qa_.empty()) {
+      const std::int64_t ta = qa_.front();
+      if (!flush && (!rwm_.has_value() || *rwm_ < ta)) break;
+      qa_.pop_front();
+      while (!qb_.empty() && qb_.front().ts <= ta) {
+        last_val_ = qb_.front().value;
+        has_last_ = true;
+        qb_.pop_front();
+      }
+      out.push_back({ta, has_last_ ? last_val_ : kNaN});
+      update_wm(cur_wm_, ta);
+    }
+  }
+
+  std::optional<std::int64_t> finalize_wm() noexcept {
+    if (lwm_.has_value() && rwm_.has_value()) {
+      return advance_wm(cur_wm_, std::min(*lwm_, *rwm_));
+    }
+    return std::nullopt;
+  }
+
+  void step(const StreamSignal& sa, const StreamSignal& sb, bool flush, StreamSignal& out) {
+    out.clear();
+    if (sa.empty() && sb.empty() && !flush) return;
+    for (const Event& e : sa.rows) push_left(e);
+    for (const Event& e : sb.rows) push_right(e);
+    if (sa.wm.has_value()) advance_lwm(*sa.wm);
+    if (sb.wm.has_value()) advance_rwm(*sb.wm);
+    drain(flush, out.rows);
+    if (sa.wm.has_value() || sb.wm.has_value()) {
+      out.wm = finalize_wm();
+    }
+  }
+
+  [[nodiscard]] bool has_wm() const noexcept { return cur_wm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> wm() const noexcept { return cur_wm_; }
+  [[nodiscard]] bool has_lwm() const noexcept { return lwm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> lwm() const noexcept { return lwm_; }
+  [[nodiscard]] bool has_rwm() const noexcept { return rwm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> rwm() const noexcept { return rwm_; }
+  [[nodiscard]] std::optional<std::int64_t> needed_lwm() const noexcept { return std::nullopt; }
+  [[nodiscard]] std::optional<std::int64_t> needed_rwm() const noexcept {
+    return qa_.empty() ? std::nullopt : std::optional<std::int64_t>{qa_.front()};
+  }
+
+ private:
+  std::deque<std::int64_t> qa_;
+  std::deque<Event> qb_;
+  bool has_last_ = false;
+  double last_val_ = kNaN;
+  std::optional<std::int64_t> lwm_, rwm_, cur_wm_;
+};
+
+class LivePaired {
+ public:
+  LivePaired(std::int64_t width_ns, std::string how, std::optional<std::size_t> min_count)
+      : paired_(width_ns, std::move(how), min_count) {}
+
+  void push_left(Event e) {
+    update_wm(lwm_, e.ts);
+    qa_.push_back(e);
+  }
+  void push_right(Event e) {
+    update_wm(rwm_, e.ts);
+    qb_.push_back(e);
+  }
+  void advance_lwm(std::int64_t w) noexcept { update_wm(lwm_, w); }
+  void advance_rwm(std::int64_t w) noexcept { update_wm(rwm_, w); }
+
+  void drain(bool flush, Batch& out) {
+    while (true) {
+      if (!qa_.empty() && !qb_.empty()) {
+        const Event& x = qa_.front();
+        const Event& y = qb_.front();
+        if (x.ts == y.ts) {
+          paired_.push_aligned(x.ts, x.value, y.value, out);
+          update_wm(cur_wm_, x.ts);
+          qa_.pop_front();
+          qb_.pop_front();
+        } else if (x.ts < y.ts) {
+          paired_.push_aligned(x.ts, x.value, kNaN, out);
+          update_wm(cur_wm_, x.ts);
+          qa_.pop_front();
+        } else {
+          paired_.push_aligned(y.ts, kNaN, y.value, out);
+          update_wm(cur_wm_, y.ts);
+          qb_.pop_front();
+        }
+      } else if (!qa_.empty() && (flush || (rwm_.has_value() && qa_.front().ts <= *rwm_))) {
+        paired_.push_aligned(qa_.front().ts, qa_.front().value, kNaN, out);
+        update_wm(cur_wm_, qa_.front().ts);
+        qa_.pop_front();
+      } else if (!qb_.empty() && (flush || (lwm_.has_value() && qb_.front().ts <= *lwm_))) {
+        paired_.push_aligned(qb_.front().ts, kNaN, qb_.front().value, out);
+        update_wm(cur_wm_, qb_.front().ts);
+        qb_.pop_front();
+      } else {
+        break;
+      }
+    }
+  }
+
+  std::optional<std::int64_t> finalize_wm() noexcept {
+    if (lwm_.has_value() && rwm_.has_value()) {
+      return advance_wm(cur_wm_, std::min(*lwm_, *rwm_));
+    }
+    return std::nullopt;
+  }
+
+  void step(const StreamSignal& sa, const StreamSignal& sb, bool flush, StreamSignal& out) {
+    out.clear();
+    if (sa.empty() && sb.empty() && !flush) return;
+    for (const Event& e : sa.rows) push_left(e);
+    for (const Event& e : sb.rows) push_right(e);
+    if (sa.wm.has_value()) advance_lwm(*sa.wm);
+    if (sb.wm.has_value()) advance_rwm(*sb.wm);
+    drain(flush, out.rows);
+    if (sa.wm.has_value() || sb.wm.has_value()) {
+      out.wm = finalize_wm();
+    }
+  }
+
+  [[nodiscard]] bool has_wm() const noexcept { return cur_wm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> wm() const noexcept { return cur_wm_; }
+  [[nodiscard]] bool has_lwm() const noexcept { return lwm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> lwm() const noexcept { return lwm_; }
+  [[nodiscard]] bool has_rwm() const noexcept { return rwm_.has_value(); }
+  [[nodiscard]] std::optional<std::int64_t> rwm() const noexcept { return rwm_; }
+  [[nodiscard]] std::optional<std::int64_t> needed_lwm() const noexcept {
+    return (qa_.empty() && !qb_.empty()) ? std::optional<std::int64_t>{qb_.front().ts} : std::nullopt;
+  }
+  [[nodiscard]] std::optional<std::int64_t> needed_rwm() const noexcept {
+    return (!qa_.empty() && qb_.empty()) ? std::optional<std::int64_t>{qa_.front().ts} : std::nullopt;
+  }
+
+ private:
+  stream::OnlinePaired paired_;
+  std::deque<Event> qa_, qb_;
+  std::optional<std::int64_t> lwm_, rwm_, cur_wm_;
+};
+
+// ---------------------------------------------------------------------------
+// Panel-Panel and Panel-Stream binary operators with O(1) lazy watermarks
+// ---------------------------------------------------------------------------
+template <typename Op, typename MakeOp>
+class PanelPair {
+ public:
+  PanelPair(MakeOp make_op, const SymTable& syms) : make_op_(std::move(make_op)), syms_(syms) {}
+
+  void step(const PanelSignal& sa, const PanelSignal& sb, bool flush, PanelSignal& out) {
+    out.clear();
+    if (sa.empty() && sb.empty() && !flush) return;
+
+    if (!sa.rows.empty() || !sb.rows.empty()) {
+      for (const PanelEvent& e : sa.rows) {
+        const std::size_t slot = get_or_create(e.sym, /*catch_existing=*/true);
+        entries_[slot].op.push_left({e.ts, e.value});
+        mark_touched(slot);
+      }
+      for (const PanelEvent& e : sb.rows) {
+        const std::size_t slot = get_or_create(e.sym, /*catch_existing=*/true);
+        entries_[slot].op.push_right({e.ts, e.value});
+        mark_touched(slot);
+      }
+      for (std::size_t slot : touched_slots_) {
+        Entry& ent = entries_[slot];
+        ent.touched = false;
+        drain_slot(ent, false, out);
+        refresh_tracking(slot);
+      }
+      touched_slots_.clear();
+    }
+
+    if (sa.wm.has_value() || sb.wm.has_value()) {
+      if (sa.wm.has_value()) {
+        update_wm(lwm_, *sa.wm);
+        ++lgen_;
+      }
+      if (sb.wm.has_value()) {
+        update_wm(rwm_, *sb.wm);
+        ++rgen_;
+      }
+
+      if (!lagging_slots_.empty()) {
+        std::size_t write = 0;
+        for (std::size_t i = 0; i < lagging_slots_.size(); ++i) {
+          const std::size_t slot = lagging_slots_[i];
+          Entry& ent = entries_[slot];
+          catch_up_and_drain(ent, out);
+          if (is_lagging(ent)) {
+            lagging_slots_[write++] = slot;
+          } else {
+            ent.in_lagging = false;
+          }
+          refresh_wait(slot);
+        }
+        lagging_slots_.resize(write);
+      }
+
+      if (sa.wm.has_value() && *lwm_ >= min_need_l_) {
+        min_need_l_ = std::numeric_limits<std::int64_t>::max();
+        std::size_t write = 0;
+        for (std::size_t i = 0; i < wait_l_slots_.size(); ++i) {
+          const std::size_t slot = wait_l_slots_[i];
+          Entry& ent = entries_[slot];
+          catch_up_and_drain(ent, out);
+          if (auto nl = ent.op.needed_lwm()) {
+            if (*nl < min_need_l_) min_need_l_ = *nl;
+            wait_l_slots_[write++] = slot;
+          } else {
+            ent.in_wait_l = false;
+          }
+        }
+        wait_l_slots_.resize(write);
+      }
+
+      if (sb.wm.has_value() && *rwm_ >= min_need_r_) {
+        min_need_r_ = std::numeric_limits<std::int64_t>::max();
+        std::size_t write = 0;
+        for (std::size_t i = 0; i < wait_r_slots_.size(); ++i) {
+          const std::size_t slot = wait_r_slots_[i];
+          Entry& ent = entries_[slot];
+          catch_up_and_drain(ent, out);
+          if (auto nr = ent.op.needed_rwm()) {
+            if (*nr < min_need_r_) min_need_r_ = *nr;
+            wait_r_slots_[write++] = slot;
+          } else {
+            ent.in_wait_r = false;
+          }
+        }
+        wait_r_slots_.resize(write);
+      }
+
+      if (lwm_.has_value() && rwm_.has_value()) {
+        std::optional<std::int64_t> bound = std::min(*lwm_, *rwm_);
+        for (std::size_t slot : lagging_slots_) {
+          const auto swm = entries_[slot].op.wm();
+          if (!swm.has_value()) {
+            bound = std::nullopt;
+            break;
+          }
+          if (*swm < *bound) bound = *swm;
+        }
+        out.wm = advance_wm(cur_wm_, bound);
+      }
+    }
+
+    if (flush && !entries_.empty()) {
+      std::vector<std::size_t> order(entries_.size());
+      std::iota(order.begin(), order.end(), 0);
+      std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return syms_.name(entries_[a].sym) < syms_.name(entries_[b].sym);
+      });
+      for (std::size_t idx : order) {
+        drain_slot(entries_[idx], true, out);
+      }
+    }
+  }
+
+ private:
+  struct Entry {
+    SymId sym;
+    Op op;
+    std::uint64_t seen_lgen;
+    std::uint64_t seen_rgen;
+    bool touched = false;
+    bool in_lagging = false;
+    bool in_wait_l = false;
+    bool in_wait_r = false;
+  };
+
+  [[nodiscard]] bool is_lagging(const Entry& ent) const noexcept {
+    if (!ent.op.has_wm() || !ent.op.has_lwm() || !ent.op.has_rwm()) return true;
+    if (lwm_.has_value() && ent.seen_lgen == lgen_ && *ent.op.lwm() < *lwm_) return true;
+    if (rwm_.has_value() && ent.seen_rgen == rgen_ && *ent.op.rwm() < *rwm_) return true;
+    return false;
+  }
+
+  void catch_up_wm_only(Entry& ent) {
+    bool moved = false;
+    if (ent.seen_lgen < lgen_) {
+      ent.op.advance_lwm(*lwm_);
+      ent.seen_lgen = lgen_;
+      moved = true;
+    }
+    if (ent.seen_rgen < rgen_) {
+      ent.op.advance_rwm(*rwm_);
+      ent.seen_rgen = rgen_;
+      moved = true;
+    }
+    if (moved) {
+      ent.op.finalize_wm();
+    }
+  }
+
+  void catch_up_and_drain(Entry& ent, PanelSignal& out) {
+    bool moved = false;
+    if (ent.seen_lgen < lgen_) {
+      ent.op.advance_lwm(*lwm_);
+      ent.seen_lgen = lgen_;
+      moved = true;
+    }
+    if (ent.seen_rgen < rgen_) {
+      ent.op.advance_rwm(*rwm_);
+      ent.seen_rgen = rgen_;
+      moved = true;
+    }
+    if (moved) {
+      drain_slot(ent, false, out);
+      ent.op.finalize_wm();
+    }
+  }
+
+  void drain_slot(Entry& ent, bool flush, PanelSignal& out) {
+    tmp_out_.clear();
+    ent.op.drain(flush, tmp_out_);
+    for (const Event& ev : tmp_out_) out.rows.push_back({ent.sym, ev.ts, ev.value});
+  }
+
+  void refresh_wait(std::size_t slot) {
+    Entry& ent = entries_[slot];
+    if (auto nl = ent.op.needed_lwm()) {
+      if (*nl < min_need_l_) min_need_l_ = *nl;
+      if (!ent.in_wait_l) {
+        ent.in_wait_l = true;
+        wait_l_slots_.push_back(slot);
+      }
+    }
+    if (auto nr = ent.op.needed_rwm()) {
+      if (*nr < min_need_r_) min_need_r_ = *nr;
+      if (!ent.in_wait_r) {
+        ent.in_wait_r = true;
+        wait_r_slots_.push_back(slot);
+      }
+    }
+  }
+
+  void refresh_tracking(std::size_t slot) {
+    Entry& ent = entries_[slot];
+    if (is_lagging(ent) && !ent.in_lagging) {
+      ent.in_lagging = true;
+      lagging_slots_.push_back(slot);
+    }
+    refresh_wait(slot);
+  }
+
+  std::size_t get_or_create(SymId sym, bool catch_existing) {
+    if (sym >= sym_to_slot_.size()) sym_to_slot_.resize(sym + 1, -1);
+    std::int32_t& slot = sym_to_slot_[sym];
+    if (slot < 0) {
+      slot = static_cast<std::int32_t>(entries_.size());
+      entries_.push_back(Entry{sym, make_op_(), lgen_, rgen_, false, false, false, false});
+    } else if (catch_existing) {
+      catch_up_wm_only(entries_[static_cast<std::size_t>(slot)]);
+    }
+    return static_cast<std::size_t>(slot);
+  }
+
+  void mark_touched(std::size_t slot) {
+    if (!entries_[slot].touched) {
+      entries_[slot].touched = true;
+      touched_slots_.push_back(slot);
+    }
+  }
+
+  MakeOp make_op_;
+  const SymTable& syms_;
+  std::vector<std::int32_t> sym_to_slot_;
+  std::vector<Entry> entries_;
+  std::vector<std::size_t> touched_slots_;
+  std::vector<std::size_t> lagging_slots_;
+  std::vector<std::size_t> wait_l_slots_;
+  std::vector<std::size_t> wait_r_slots_;
+  std::int64_t min_need_l_ = std::numeric_limits<std::int64_t>::max();
+  std::int64_t min_need_r_ = std::numeric_limits<std::int64_t>::max();
+  std::optional<std::int64_t> lwm_, rwm_, cur_wm_;
+  std::uint64_t lgen_ = 0, rgen_ = 0;
+  Batch tmp_out_;
+};
+
+// Dedicated O(1)-per-stream-tick backward asof(panel, stream) sharing one stream history.
+class PanelStreamAsof {
+ public:
+  explicit PanelStreamAsof(const SymTable& syms) : syms_(syms) {}
+
+  void step(const PanelSignal& sp, const StreamSignal& ss, bool flush, PanelSignal& out) {
+    out.clear();
+    if (sp.empty() && ss.empty() && !flush) return;
+
+    if (!ss.rows.empty()) {
+      for (const Event& e : ss.rows) {
+        update_wm(swm_, e.ts);
+        history_.push_back(e);
+      }
+      if (swm_.has_value() && *swm_ >= min_need_r_) {
+        drain_wait_r(out);
+      }
+    }
+
+    if (!sp.rows.empty()) {
+      for (const PanelEvent& e : sp.rows) {
+        const std::size_t slot = get_or_create(e.sym);
+        Entry& ent = entries_[slot];
+        update_wm(ent.lwm, e.ts);
+        ent.pending_a.push_back(e.ts);
+        drain_entry(ent, false, out);
+        refresh_tracking(slot);
+      }
+    }
+
+    if (sp.wm.has_value() || ss.wm.has_value()) {
+      if (sp.wm.has_value()) {
+        update_wm(pwm_, *sp.wm);
+        ++pgen_;
+      }
+      if (ss.wm.has_value()) {
+        update_wm(swm_, *ss.wm);
+        ++sgen_;
+      }
+
+      if (!lagging_slots_.empty()) {
+        std::size_t write = 0;
+        for (std::size_t i = 0; i < lagging_slots_.size(); ++i) {
+          const std::size_t slot = lagging_slots_[i];
+          Entry& ent = entries_[slot];
+          catch_up_and_drain(ent, out);
+          if (is_lagging(ent)) {
+            lagging_slots_[write++] = slot;
+          } else {
+            ent.in_lagging = false;
+          }
+          refresh_wait_r(slot);
+        }
+        lagging_slots_.resize(write);
+      }
+
+      if (ss.wm.has_value() && swm_.has_value() && *swm_ >= min_need_r_) {
+        drain_wait_r(out);
+      }
+
+      if (pwm_.has_value() && swm_.has_value()) {
+        std::optional<std::int64_t> bound = std::min(*pwm_, *swm_);
+        for (std::size_t slot : lagging_slots_) {
+          const auto swm = entries_[slot].op_wm;
+          if (!swm.has_value()) {
+            bound = std::nullopt;
+            break;
+          }
+          if (*swm < *bound) bound = *swm;
+        }
+        out.wm = advance_wm(cur_wm_, bound);
+      }
+    }
+
+    if (flush && !entries_.empty()) {
+      std::vector<std::size_t> order(entries_.size());
+      std::iota(order.begin(), order.end(), 0);
+      std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return syms_.name(entries_[a].sym) < syms_.name(entries_[b].sym);
+      });
+      for (std::size_t idx : order) {
+        drain_entry(entries_[idx], true, out);
+      }
+    }
+  }
+
+ private:
+  struct Entry {
+    SymId sym;
+    std::deque<std::int64_t> pending_a;
+    std::size_t b_pos = 0;
+    bool has_last = false;
+    double last_val = kNaN;
+    std::optional<std::int64_t> lwm;
+    std::optional<std::int64_t> op_wm;
+    std::uint64_t seen_pgen = 0;
+    std::uint64_t seen_sgen = 0;
+    bool in_lagging = false;
+    bool in_wait_r = false;
+  };
+
+  [[nodiscard]] bool is_lagging(const Entry& ent) const noexcept {
+    if (!ent.op_wm.has_value() || !ent.lwm.has_value() || !swm_.has_value()) return true;
+    if (pwm_.has_value() && ent.seen_pgen == pgen_ && *ent.lwm < *pwm_) return true;
+    return false;
+  }
+
+  void drain_entry(Entry& ent, bool flush, PanelSignal& out) {
+    while (!ent.pending_a.empty()) {
+      const std::int64_t ta = ent.pending_a.front();
+      if (!flush && (!swm_.has_value() || *swm_ < ta)) break;
+      ent.pending_a.pop_front();
+      while (ent.b_pos < history_.size() && history_[ent.b_pos].ts <= ta) {
+        ent.last_val = history_[ent.b_pos].value;
+        ent.has_last = true;
+        ++ent.b_pos;
+      }
+      out.rows.push_back({ent.sym, ta, ent.has_last ? ent.last_val : kNaN});
+      update_wm(ent.op_wm, ta);
+    }
+  }
+
+  void catch_up_wm_only(Entry& ent) {
+    bool moved = false;
+    if (ent.seen_pgen < pgen_) {
+      update_wm(ent.lwm, *pwm_);
+      ent.seen_pgen = pgen_;
+      moved = true;
+    }
+    if (ent.seen_sgen < sgen_) {
+      ent.seen_sgen = sgen_;
+      moved = true;
+    }
+    if (moved && ent.lwm.has_value() && swm_.has_value()) {
+      update_wm(ent.op_wm, std::min(*ent.lwm, *swm_));
+    }
+  }
+
+  void catch_up_and_drain(Entry& ent, PanelSignal& out) {
+    bool moved = false;
+    if (ent.seen_pgen < pgen_) {
+      update_wm(ent.lwm, *pwm_);
+      ent.seen_pgen = pgen_;
+      moved = true;
+    }
+    if (ent.seen_sgen < sgen_) {
+      ent.seen_sgen = sgen_;
+      moved = true;
+    }
+    if (moved) {
+      drain_entry(ent, false, out);
+      if (ent.lwm.has_value() && swm_.has_value()) {
+        update_wm(ent.op_wm, std::min(*ent.lwm, *swm_));
+      }
+    }
+  }
+
+  void drain_wait_r(PanelSignal& out) {
+    min_need_r_ = std::numeric_limits<std::int64_t>::max();
+    std::size_t write = 0;
+    for (std::size_t i = 0; i < wait_r_slots_.size(); ++i) {
+      const std::size_t slot = wait_r_slots_[i];
+      Entry& ent = entries_[slot];
+      catch_up_wm_only(ent);
+      drain_entry(ent, false, out);
+      if (!ent.pending_a.empty()) {
+        if (ent.pending_a.front() < min_need_r_) min_need_r_ = ent.pending_a.front();
+        wait_r_slots_[write++] = slot;
+      } else {
+        ent.in_wait_r = false;
+      }
+    }
+    wait_r_slots_.resize(write);
+  }
+
+  void refresh_wait_r(std::size_t slot) {
+    Entry& ent = entries_[slot];
+    if (!ent.pending_a.empty()) {
+      if (ent.pending_a.front() < min_need_r_) min_need_r_ = ent.pending_a.front();
+      if (!ent.in_wait_r) {
+        ent.in_wait_r = true;
+        wait_r_slots_.push_back(slot);
+      }
+    }
+  }
+
+  void refresh_tracking(std::size_t slot) {
+    Entry& ent = entries_[slot];
+    if (is_lagging(ent) && !ent.in_lagging) {
+      ent.in_lagging = true;
+      lagging_slots_.push_back(slot);
+    }
+    refresh_wait_r(slot);
+  }
+
+  std::size_t get_or_create(SymId sym) {
+    if (sym >= sym_to_slot_.size()) sym_to_slot_.resize(sym + 1, -1);
+    std::int32_t& slot = sym_to_slot_[sym];
+    if (slot < 0) {
+      slot = static_cast<std::int32_t>(entries_.size());
+      entries_.push_back(Entry{sym, {}, 0, false, kNaN, std::nullopt, std::nullopt, pgen_, sgen_,
+                               false, false});
+    } else {
+      catch_up_wm_only(entries_[static_cast<std::size_t>(slot)]);
+    }
+    return static_cast<std::size_t>(slot);
+  }
+
+  const SymTable& syms_;
+  std::vector<Event> history_;
+  std::vector<std::int32_t> sym_to_slot_;
+  std::vector<Entry> entries_;
+  std::vector<std::size_t> lagging_slots_;
+  std::vector<std::size_t> wait_r_slots_;
+  std::int64_t min_need_r_ = std::numeric_limits<std::int64_t>::max();
+  std::optional<std::int64_t> pwm_, swm_, cur_wm_;
+  std::uint64_t pgen_ = 0, sgen_ = 0;
+};
+
+template <typename Op, typename MakeOp>
+class PanelStreamPair {
+ public:
+  PanelStreamPair(MakeOp make_op, bool reads, bool stream_left, const SymTable& syms)
+      : make_op_(std::move(make_op)), reads_(reads), stream_left_(stream_left), syms_(syms) {}
+
+  void step(const PanelSignal& sp, const StreamSignal& ss, bool flush, PanelSignal& out) {
+    out.clear();
+    if (sp.empty() && ss.empty() && !flush) return;
+
+    if (!ss.rows.empty()) {
+      for (const Event& e : ss.rows) {
+        update_wm(swm_, e.ts);
+        history_.push_back(e);
+      }
+      for (std::size_t slot = 0; slot < entries_.size(); ++slot) {
+        Entry& ent = entries_[slot];
+        catch_up_wm_only(ent);
+        bool pushed = false;
+        for (const Event& e : ss.rows) {
+          if (reads_ || e.ts >= ent.first_ts) {
+            push_stream_side(ent.op, e);
+            pushed = true;
+          }
+        }
+        if (pushed) {
+          drain_slot(ent, false, out);
+          refresh_tracking(slot);
+        }
+      }
+    }
+
+    if (!sp.rows.empty()) {
+      for (const PanelEvent& e : sp.rows) {
+        const std::size_t slot = get_or_create(e.sym, e.ts);
+        push_panel_side(entries_[slot].op, {e.ts, e.value});
+        mark_touched(slot);
+      }
+      for (std::size_t slot : touched_slots_) {
+        Entry& ent = entries_[slot];
+        ent.touched = false;
+        drain_slot(ent, false, out);
+        refresh_tracking(slot);
+      }
+      touched_slots_.clear();
+    }
+
+    if (sp.wm.has_value() || ss.wm.has_value()) {
+      if (sp.wm.has_value()) {
+        update_wm(pwm_, *sp.wm);
+        ++pgen_;
+      }
+      if (ss.wm.has_value()) {
+        update_wm(swm_, *ss.wm);
+        ++sgen_;
+      }
+
+      if (!lagging_slots_.empty()) {
+        std::size_t write = 0;
+        for (std::size_t i = 0; i < lagging_slots_.size(); ++i) {
+          const std::size_t slot = lagging_slots_[i];
+          Entry& ent = entries_[slot];
+          catch_up_and_drain(ent, out);
+          if (is_lagging(ent)) {
+            lagging_slots_[write++] = slot;
+          } else {
+            ent.in_lagging = false;
+          }
+          refresh_wait(slot);
+        }
+        lagging_slots_.resize(write);
+      }
+
+      if (sp.wm.has_value() && *pwm_ >= min_need_p_) {
+        min_need_p_ = std::numeric_limits<std::int64_t>::max();
+        std::size_t write = 0;
+        for (std::size_t i = 0; i < wait_p_slots_.size(); ++i) {
+          const std::size_t slot = wait_p_slots_[i];
+          Entry& ent = entries_[slot];
+          catch_up_and_drain(ent, out);
+          if (auto np = needed_panel_wm(ent.op)) {
+            if (*np < min_need_p_) min_need_p_ = *np;
+            wait_p_slots_[write++] = slot;
+          } else {
+            ent.in_wait_p = false;
+          }
+        }
+        wait_p_slots_.resize(write);
+      }
+
+      if (ss.wm.has_value() && *swm_ >= min_need_s_) {
+        min_need_s_ = std::numeric_limits<std::int64_t>::max();
+        std::size_t write = 0;
+        for (std::size_t i = 0; i < wait_s_slots_.size(); ++i) {
+          const std::size_t slot = wait_s_slots_[i];
+          Entry& ent = entries_[slot];
+          catch_up_and_drain(ent, out);
+          if (auto ns = needed_stream_wm(ent.op)) {
+            if (*ns < min_need_s_) min_need_s_ = *ns;
+            wait_s_slots_[write++] = slot;
+          } else {
+            ent.in_wait_s = false;
+          }
+        }
+        wait_s_slots_.resize(write);
+      }
+
+      if (pwm_.has_value() && swm_.has_value()) {
+        std::optional<std::int64_t> bound = std::min(*pwm_, *swm_);
+        for (std::size_t slot : lagging_slots_) {
+          const auto swm = entries_[slot].op.wm();
+          if (!swm.has_value()) {
+            bound = std::nullopt;
+            break;
+          }
+          if (*swm < *bound) bound = *swm;
+        }
+        out.wm = advance_wm(cur_wm_, bound);
+      }
+    }
+
+    if (flush && !entries_.empty()) {
+      std::vector<std::size_t> order(entries_.size());
+      std::iota(order.begin(), order.end(), 0);
+      std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
+        return syms_.name(entries_[a].sym) < syms_.name(entries_[b].sym);
+      });
+      for (std::size_t idx : order) {
+        drain_slot(entries_[idx], true, out);
+      }
+    }
+  }
+
+ private:
+  struct Entry {
+    SymId sym;
+    std::int64_t first_ts;
+    Op op;
+    std::uint64_t seen_pgen;
+    std::uint64_t seen_sgen;
+    bool touched = false;
+    bool in_lagging = false;
+    bool in_wait_p = false;
+    bool in_wait_s = false;
+  };
+
+  void push_panel_side(Op& op, Event e) const {
+    if (stream_left_) op.push_right(e);
+    else op.push_left(e);
+  }
+  void push_stream_side(Op& op, Event e) const {
+    if (stream_left_) op.push_left(e);
+    else op.push_right(e);
+  }
+  void advance_panel_side(Op& op, std::int64_t w) const noexcept {
+    if (stream_left_) op.advance_rwm(w);
+    else op.advance_lwm(w);
+  }
+  void advance_stream_side(Op& op, std::int64_t w) const noexcept {
+    if (stream_left_) op.advance_lwm(w);
+    else op.advance_rwm(w);
+  }
+  [[nodiscard]] std::optional<std::int64_t> panel_side_wm(const Op& op) const noexcept {
+    return stream_left_ ? op.rwm() : op.lwm();
+  }
+  [[nodiscard]] std::optional<std::int64_t> stream_side_wm(const Op& op) const noexcept {
+    return stream_left_ ? op.lwm() : op.rwm();
+  }
+  [[nodiscard]] std::optional<std::int64_t> needed_panel_wm(const Op& op) const noexcept {
+    return stream_left_ ? op.needed_rwm() : op.needed_lwm();
+  }
+  [[nodiscard]] std::optional<std::int64_t> needed_stream_wm(const Op& op) const noexcept {
+    return stream_left_ ? op.needed_lwm() : op.needed_rwm();
+  }
+
+  [[nodiscard]] bool is_lagging(const Entry& ent) const noexcept {
+    if (!ent.op.has_wm() || !ent.op.has_lwm() || !ent.op.has_rwm()) return true;
+    const auto pw = panel_side_wm(ent.op);
+    const auto sw = stream_side_wm(ent.op);
+    if (pwm_.has_value() && ent.seen_pgen == pgen_ && *pw < *pwm_) return true;
+    if (swm_.has_value() && ent.seen_sgen == sgen_ && *sw < *swm_) return true;
+    return false;
+  }
+
+  void catch_up_wm_only(Entry& ent) {
+    bool moved = false;
+    if (ent.seen_pgen < pgen_) {
+      advance_panel_side(ent.op, *pwm_);
+      ent.seen_pgen = pgen_;
+      moved = true;
+    }
+    if (ent.seen_sgen < sgen_) {
+      advance_stream_side(ent.op, *swm_);
+      ent.seen_sgen = sgen_;
+      moved = true;
+    }
+    if (moved) {
+      ent.op.finalize_wm();
+    }
+  }
+
+  void catch_up_and_drain(Entry& ent, PanelSignal& out) {
+    bool moved = false;
+    if (ent.seen_pgen < pgen_) {
+      advance_panel_side(ent.op, *pwm_);
+      ent.seen_pgen = pgen_;
+      moved = true;
+    }
+    if (ent.seen_sgen < sgen_) {
+      advance_stream_side(ent.op, *swm_);
+      ent.seen_sgen = sgen_;
+      moved = true;
+    }
+    if (moved) {
+      drain_slot(ent, false, out);
+      ent.op.finalize_wm();
+    }
+  }
+
+  void drain_slot(Entry& ent, bool flush, PanelSignal& out) {
+    tmp_out_.clear();
+    ent.op.drain(flush, tmp_out_);
+    for (const Event& ev : tmp_out_) out.rows.push_back({ent.sym, ev.ts, ev.value});
+  }
+
+  void refresh_wait(std::size_t slot) {
+    Entry& ent = entries_[slot];
+    if (auto np = needed_panel_wm(ent.op)) {
+      if (*np < min_need_p_) min_need_p_ = *np;
+      if (!ent.in_wait_p) {
+        ent.in_wait_p = true;
+        wait_p_slots_.push_back(slot);
+      }
+    }
+    if (auto ns = needed_stream_wm(ent.op)) {
+      if (*ns < min_need_s_) min_need_s_ = *ns;
+      if (!ent.in_wait_s) {
+        ent.in_wait_s = true;
+        wait_s_slots_.push_back(slot);
+      }
+    }
+  }
+
+  void refresh_tracking(std::size_t slot) {
+    Entry& ent = entries_[slot];
+    if (is_lagging(ent) && !ent.in_lagging) {
+      ent.in_lagging = true;
+      lagging_slots_.push_back(slot);
+    }
+    refresh_wait(slot);
+  }
+
+  std::size_t get_or_create(SymId sym, std::int64_t first_ts) {
+    if (sym >= sym_to_slot_.size()) sym_to_slot_.resize(sym + 1, -1);
+    std::int32_t& slot = sym_to_slot_[sym];
+    if (slot < 0) {
+      slot = static_cast<std::int32_t>(entries_.size());
+      entries_.push_back(Entry{sym, first_ts, make_op_(), pgen_, sgen_, false, false, false, false});
+      Entry& ent = entries_.back();
+      if (!history_.empty()) {
+        std::size_t start = 0;
+        if (!reads_) {
+          auto it = std::lower_bound(
+              history_.begin(), history_.end(), first_ts,
+              [](const Event& e, std::int64_t t) { return e.ts < t; });
+          start = static_cast<std::size_t>(it - history_.begin());
+        }
+        for (std::size_t i = start; i < history_.size(); ++i) {
+          push_stream_side(ent.op, history_[i]);
+        }
+      }
+      if (swm_.has_value()) {
+        advance_stream_side(ent.op, *swm_);
+      }
+    } else {
+      catch_up_wm_only(entries_[static_cast<std::size_t>(slot)]);
+    }
+    return static_cast<std::size_t>(slot);
+  }
+
+  void mark_touched(std::size_t slot) {
+    if (!entries_[slot].touched) {
+      entries_[slot].touched = true;
+      touched_slots_.push_back(slot);
+    }
+  }
+
+  MakeOp make_op_;
+  bool reads_;
+  bool stream_left_;
+  const SymTable& syms_;
+  std::vector<Event> history_;
+  std::vector<std::int32_t> sym_to_slot_;
+  std::vector<Entry> entries_;
+  std::vector<std::size_t> touched_slots_;
+  std::vector<std::size_t> lagging_slots_;
+  std::vector<std::size_t> wait_p_slots_;
+  std::vector<std::size_t> wait_s_slots_;
+  std::int64_t min_need_p_ = std::numeric_limits<std::int64_t>::max();
+  std::int64_t min_need_s_ = std::numeric_limits<std::int64_t>::max();
+  std::optional<std::int64_t> pwm_, swm_, cur_wm_;
+  std::uint64_t pgen_ = 0, sgen_ = 0;
+  Batch tmp_out_;
+};
+
+// ---------------------------------------------------------------------------
+// Cross-sectional operators: LiveTop, LiveAcrossStream, LiveAcrossPanel
+// ---------------------------------------------------------------------------
+class LiveTop {
+ public:
+  LiveTop(std::size_t n, const SymTable& syms) : n_(n), syms_(syms) {}
+
+  void step(const PanelSignal& sp, bool flush, UniverseSignal& out) {
+    out.clear();
+    if (sp.empty() && !flush) return;
+
+    for (const PanelEvent& e : sp.rows) {
+      if (!is_nan(e.value)) {
+        auto it = by_ts_.find(e.ts);
+        if (it == by_ts_.end()) {
+          RowVec v;
+          if (!pool_.empty()) {
+            v = std::move(pool_.back());
+            pool_.pop_back();
+            v.clear();
+          }
+          it = by_ts_.emplace(e.ts, std::move(v)).first;
+        }
+        it->second.emplace_back(e.sym, e.value);
+      }
+    }
+
+    auto emit_bar = [&](std::int64_t t, RowVec& row) {
+      if (n_ > 0 && !row.empty()) {
+        auto cmp = [&](const std::pair<SymId, double>& a, const std::pair<SymId, double>& b) {
+          if (a.second != b.second) return a.second > b.second;
+          return syms_.name(a.first) < syms_.name(b.first);
+        };
+        const std::size_t k = std::min(n_, row.size());
+        if (k < row.size()) {
+          std::partial_sort(row.begin(), row.begin() + static_cast<std::ptrdiff_t>(k), row.end(),
+                            cmp);
+        } else {
+          std::sort(row.begin(), row.end(), cmp);
+        }
+        for (std::size_t i = 0; i < k; ++i) out.rows.push_back({row[i].first, t});
+      }
+      row.clear();
+      pool_.push_back(std::move(row));
+    };
+
+    if (flush) {
+      for (auto it = by_ts_.begin(); it != by_ts_.end(); ++it) {
+        emit_bar(it->first, it->second);
+      }
+      by_ts_.clear();
+    } else if (sp.wm.has_value()) {
+      const std::int64_t wm_ns = *sp.wm;
+      while (!by_ts_.empty() && by_ts_.begin()->first <= wm_ns) {
+        auto it = by_ts_.begin();
+        emit_bar(it->first, it->second);
+        by_ts_.erase(it);
+      }
+    }
+
+    out.wm = advance_wm(cur_wm_, sp.wm);
+  }
+
+ private:
+  using RowVec = std::vector<std::pair<SymId, double>>;
+  std::size_t n_;
+  const SymTable& syms_;
+  std::map<std::int64_t, RowVec> by_ts_;
+  std::vector<RowVec> pool_;
+  std::optional<std::int64_t> cur_wm_;
+};
+
+enum class AcrossAgg { Count, Sum, Mean, Demean, Zscore, Rank, Other };
+
+inline AcrossAgg parse_across_agg(std::string_view how) noexcept {
+  if (how == "count") return AcrossAgg::Count;
+  if (how == "sum") return AcrossAgg::Sum;
+  if (how == "mean") return AcrossAgg::Mean;
+  if (how == "demean") return AcrossAgg::Demean;
+  if (how == "zscore") return AcrossAgg::Zscore;
+  if (how == "rank") return AcrossAgg::Rank;
+  return AcrossAgg::Other;
+}
+
+class LiveAcrossBase {
+ protected:
+  using RowVec = std::vector<std::pair<SymId, double>>;
+  using MemVec = std::vector<SymId>;
+
+  LiveAcrossBase(std::string_view how, const SymTable& syms)
+      : agg_(parse_across_agg(how)), syms_(syms) {}
+
+  void ingest(const PanelSignal& sp, const UniverseSignal& su) {
+    for (const PanelEvent& e : sp.rows) {
+      auto it = pbuf_.find(e.ts);
+      if (it == pbuf_.end()) {
+        RowVec v;
+        if (!row_pool_.empty()) {
+          v = std::move(row_pool_.back());
+          row_pool_.pop_back();
+          v.clear();
+        }
+        it = pbuf_.emplace(e.ts, std::move(v)).first;
+      }
+      it->second.emplace_back(e.sym, e.value);
+    }
+    for (const UniverseEvent& u : su.rows) {
+      auto it = ubuf_.find(u.ts);
+      if (it == ubuf_.end()) {
+        MemVec v;
+        if (!mem_pool_.empty()) {
+          v = std::move(mem_pool_.back());
+          mem_pool_.pop_back();
+          v.clear();
+        }
+        it = ubuf_.emplace(u.ts, std::move(v)).first;
+      }
+      it->second.push_back(u.sym);
+    }
+  }
+
+  void mark_members(const MemVec* members) {
+    ++mark_epoch_;
+    if (mark_epoch_ == 0) {
+      std::fill(member_mark_.begin(), member_mark_.end(), 0);
+      mark_epoch_ = 1;
+    }
+    if (member_mark_.size() < syms_.size()) member_mark_.resize(syms_.size(), 0);
+    if (members != nullptr) {
+      for (SymId s : *members) {
+        if (s >= member_mark_.size()) member_mark_.resize(s + 1, 0);
+        member_mark_[s] = mark_epoch_;
+      }
+    }
+  }
+
+  void recycle_row(RowVec& r) {
+    r.clear();
+    row_pool_.push_back(std::move(r));
+  }
+
+  void recycle_mem(MemVec& m) {
+    m.clear();
+    mem_pool_.push_back(std::move(m));
+  }
+
+  void drop_stale_ubuf(std::int64_t limit) {
+    while (!ubuf_.empty() && ubuf_.begin()->first <= limit) {
+      auto it = ubuf_.begin();
+      recycle_mem(it->second);
+      ubuf_.erase(it);
+    }
+  }
+
+  AcrossAgg agg_;
+  const SymTable& syms_;
+  std::map<std::int64_t, RowVec> pbuf_;
+  std::map<std::int64_t, MemVec> ubuf_;
+  std::vector<RowVec> row_pool_;
+  std::vector<MemVec> mem_pool_;
+  std::vector<std::uint32_t> member_mark_;
+  std::uint32_t mark_epoch_ = 0;
+  std::optional<std::int64_t> pwm_, uwm_, cur_wm_;
+};
+
+class LiveAcrossStream : public LiveAcrossBase {
+ public:
+  LiveAcrossStream(std::string_view how, const SymTable& syms) : LiveAcrossBase(how, syms) {}
+
+  void step(const PanelSignal& sp, const UniverseSignal& su, bool flush, StreamSignal& out) {
+    out.clear();
+    if (sp.empty() && su.empty() && !flush) return;
+
+    ingest(sp, su);
+    const bool wm_moved = sp.wm.has_value() || su.wm.has_value();
+    if (sp.wm.has_value()) update_wm(pwm_, *sp.wm);
+    if (su.wm.has_value()) update_wm(uwm_, *su.wm);
+
+    auto eval_bar = [&](std::int64_t t, RowVec& row, const MemVec* members) {
+      mark_members(members);
+      std::size_t n = 0;
+      double s = 0.0, c = 0.0, lo = kInf, hi = -kInf;
+      for (const auto& [sym, v] : row) {
+        if (sym < member_mark_.size() && member_mark_[sym] == mark_epoch_ && !is_nan(v)) {
+          ++n;
+          neumaier_add(s, c, v);
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+      }
+      double res = kNaN;
+      if (agg_ == AcrossAgg::Count) {
+        res = static_cast<double>(n);
+      } else if (agg_ == AcrossAgg::Sum) {
+        res = (n == 0) ? kNaN : neumaier_finish(s, c);
+      } else if (agg_ == AcrossAgg::Mean) {
+        res = (n == 0) ? kNaN : (lo == hi ? lo : neumaier_finish(s, c) / static_cast<double>(n));
+      }
+      out.rows.push_back({t, res});
+      recycle_row(row);
+    };
+
+    if (flush) {
+      for (auto it = pbuf_.begin(); it != pbuf_.end(); ++it) {
+        auto uit = ubuf_.find(it->first);
+        if (uit != ubuf_.end()) {
+          eval_bar(it->first, it->second, &uit->second);
+          recycle_mem(uit->second);
+          ubuf_.erase(uit);
+        } else {
+          eval_bar(it->first, it->second, nullptr);
+        }
+      }
+      pbuf_.clear();
+      for (auto it = ubuf_.begin(); it != ubuf_.end(); ++it) recycle_mem(it->second);
+      ubuf_.clear();
+    } else if (wm_moved && pwm_.has_value() && uwm_.has_value()) {
+      const std::int64_t limit = std::min(*pwm_, *uwm_);
+      while (!pbuf_.empty() && pbuf_.begin()->first <= limit) {
+        auto it = pbuf_.begin();
+        auto uit = ubuf_.find(it->first);
+        if (uit != ubuf_.end()) {
+          eval_bar(it->first, it->second, &uit->second);
+          recycle_mem(uit->second);
+          ubuf_.erase(uit);
+        } else {
+          eval_bar(it->first, it->second, nullptr);
+        }
+        pbuf_.erase(it);
+      }
+      drop_stale_ubuf(limit);
+    }
+
+    note_stream_events(cur_wm_, out.rows);
+    if (wm_moved && pwm_.has_value() && uwm_.has_value()) {
+      out.wm = advance_wm(cur_wm_, std::min(*pwm_, *uwm_));
+    }
+  }
+};
+
+class LiveAcrossPanel : public LiveAcrossBase {
+ public:
+  LiveAcrossPanel(std::string_view how, const SymTable& syms) : LiveAcrossBase(how, syms) {}
+
+  void step(const PanelSignal& sp, const UniverseSignal& su, bool flush, PanelSignal& out) {
+    out.clear();
+    if (sp.empty() && su.empty() && !flush) return;
+
+    ingest(sp, su);
+    const bool wm_moved = sp.wm.has_value() || su.wm.has_value();
+    if (sp.wm.has_value()) update_wm(pwm_, *sp.wm);
+    if (su.wm.has_value()) update_wm(uwm_, *su.wm);
+
+    auto eval_bar = [&](std::int64_t t, RowVec& row, const MemVec* members) {
+      mark_members(members);
+      out_vals_.assign(row.size(), kNaN);
+      group_.clear();
+      for (std::size_t idx = 0; idx < row.size(); ++idx) {
+        const SymId sym = row[idx].first;
+        const double v = row[idx].second;
+        if (sym < member_mark_.size() && member_mark_[sym] == mark_epoch_ && !is_nan(v)) {
+          group_.push_back({idx, v});
+        }
+      }
+      const std::size_t n = group_.size();
+      if (n > 0) {
+        if (agg_ == AcrossAgg::Rank) {
+          if (n == 1) {
+            out_vals_[group_[0].idx] = 0.5;
+          } else {
+            std::sort(group_.begin(), group_.end(),
+                      [](const GroupEntry& a, const GroupEntry& b) { return a.v < b.v; });
+            std::size_t i = 0;
+            while (i < n) {
+              std::size_t j = i;
+              while (j + 1 < n && group_[j + 1].v == group_[i].v) ++j;
+              const double r = 0.5 * static_cast<double>(i + j) / static_cast<double>(n - 1);
+              for (std::size_t m = i; m <= j; ++m) out_vals_[group_[m].idx] = r;
+              i = j + 1;
+            }
+          }
+        } else {
+          double s = 0.0, c = 0.0, lo = kInf, hi = -kInf;
+          for (const auto& e : group_) {
+            neumaier_add(s, c, e.v);
+            if (e.v < lo) lo = e.v;
+            if (e.v > hi) hi = e.v;
+          }
+          const double mean = (lo == hi) ? lo : neumaier_finish(s, c) / static_cast<double>(n);
+          if (agg_ == AcrossAgg::Demean) {
+            for (const auto& e : group_) out_vals_[e.idx] = e.v - mean;
+          } else if (agg_ == AcrossAgg::Zscore && n >= 2) {
+            double sd = 0.0;
+            if (lo != hi) {
+              double ss = 0.0, sc = 0.0;
+              for (const auto& e : group_) {
+                const double d = e.v - mean;
+                neumaier_add(ss, sc, d * d);
+              }
+              sd = std::sqrt(std::max(0.0, neumaier_finish(ss, sc) / static_cast<double>(n - 1)));
+            }
+            for (const auto& e : group_) out_vals_[e.idx] = (e.v - mean) / sd;
+          }
+        }
+      }
+      for (std::size_t idx = 0; idx < row.size(); ++idx) {
+        out.rows.push_back({row[idx].first, t, out_vals_[idx]});
+      }
+      recycle_row(row);
+    };
+
+    if (flush) {
+      for (auto it = pbuf_.begin(); it != pbuf_.end(); ++it) {
+        auto uit = ubuf_.find(it->first);
+        if (uit != ubuf_.end()) {
+          eval_bar(it->first, it->second, &uit->second);
+          recycle_mem(uit->second);
+          ubuf_.erase(uit);
+        } else {
+          eval_bar(it->first, it->second, nullptr);
+        }
+      }
+      pbuf_.clear();
+      for (auto it = ubuf_.begin(); it != ubuf_.end(); ++it) recycle_mem(it->second);
+      ubuf_.clear();
+    } else if (wm_moved && pwm_.has_value() && uwm_.has_value()) {
+      const std::int64_t limit = std::min(*pwm_, *uwm_);
+      while (!pbuf_.empty() && pbuf_.begin()->first <= limit) {
+        auto it = pbuf_.begin();
+        auto uit = ubuf_.find(it->first);
+        if (uit != ubuf_.end()) {
+          eval_bar(it->first, it->second, &uit->second);
+          recycle_mem(uit->second);
+          ubuf_.erase(uit);
+        } else {
+          eval_bar(it->first, it->second, nullptr);
+        }
+        pbuf_.erase(it);
+      }
+      drop_stale_ubuf(limit);
+    }
+
+    if (wm_moved && pwm_.has_value() && uwm_.has_value()) {
+      out.wm = advance_wm(cur_wm_, std::min(*pwm_, *uwm_));
+    }
+  }
+
+ private:
+  struct GroupEntry {
+    std::size_t idx;
+    double v;
+  };
+  std::vector<GroupEntry> group_;
+  std::vector<double> out_vals_;
+};
+
+// Concrete factory functors and aliases for generated panel StreamEngine classes.
+struct MakeRolling {
+  std::int64_t width_ns;
+  std::string how;
+  std::optional<std::size_t> min_count;
+  stream::OnlineRolling operator()() const { return stream::OnlineRolling(width_ns, how, min_count); }
+};
+
+struct MakeEwm {
+  std::int64_t halflife_ns;
+  std::string how;
+  stream::OnlineEwm operator()() const { return stream::OnlineEwm(halflife_ns, how); }
+};
+
+struct MakeZscore {
+  stream::OnlineZscore operator()() const { return stream::OnlineZscore(); }
+};
+
+struct MakeMinmax {
+  stream::OnlineMinmax operator()() const { return stream::OnlineMinmax(); }
+};
+
+struct MakeBinop {
+  char op;
+  LiveBinop operator()() const { return LiveBinop(op); }
+};
+
+struct MakeCmp {
+  std::string op;
+  LiveCmp operator()() const { return LiveCmp(op); }
+};
+
+struct MakeFillStream {
+  LiveFillStream operator()() const { return LiveFillStream(); }
+};
+
+struct MakeAsof {
+  LiveAsof operator()() const { return LiveAsof(); }
+};
+
+struct MakePaired {
+  std::int64_t width_ns;
+  std::string how;
+  std::optional<std::size_t> min_count;
+  LivePaired operator()() const { return LivePaired(width_ns, how, min_count); }
+};
+
+using PanelRolling = PanelUnary<stream::OnlineRolling, MakeRolling>;
+using PanelEwm = PanelUnary<stream::OnlineEwm, MakeEwm>;
+using PanelZscore = PanelUnary<stream::OnlineZscore, MakeZscore>;
+using PanelMinmax = PanelUnary<stream::OnlineMinmax, MakeMinmax>;
+using PanelBinopPair = PanelPair<LiveBinop, MakeBinop>;
+using PanelCmpPair = PanelPair<LiveCmp, MakeCmp>;
+using PanelFillPair = PanelPair<LiveFillStream, MakeFillStream>;
+using PanelAsofPair = PanelPair<LiveAsof, MakeAsof>;
+using PanelPairedPair = PanelPair<LivePaired, MakePaired>;
+using PanelStreamBinop = PanelStreamPair<LiveBinop, MakeBinop>;
+using PanelStreamCmp = PanelStreamPair<LiveCmp, MakeCmp>;
+using PanelStreamFill = PanelStreamPair<LiveFillStream, MakeFillStream>;
+using PanelStreamAsofGen = PanelStreamPair<LiveAsof, MakeAsof>;
+using PanelStreamPaired = PanelStreamPair<LivePaired, MakePaired>;
+
+}  // namespace live
 }  // namespace hto_rt

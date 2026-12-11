@@ -56,3 +56,7 @@ The betas themselves say something about high-frequency data. Over the last hour
 - A centred `paired` carries pandas' rounding from earlier rows, as a centred `rolling` does.
 - A beta is only as good as the clock its two sides are put on. The checker cannot tell a beta on one-second returns from one on one-minute returns, and the first is mostly the Epps effect.
 - One real day of one exchange.
+
+## Version 0.8.0
+
+Version 0.8.0 covers this, the trailing windows worked out from their own rows in pandas (docs/41) and in Rust and C++ (docs/43), and `paired` in the streaming, Rust and C++ backends.

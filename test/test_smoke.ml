@@ -1,3 +1,3 @@
 let%expect_test "version" =
   print_endline Hitherto.Version.version;
-  [%expect {| 0.7.0 |}]
+  [%expect {| 0.8.0 |}]

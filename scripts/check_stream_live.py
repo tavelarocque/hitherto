@@ -28,10 +28,14 @@ sys.path.insert(0, os.path.join(ROOT, "runtime"))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 
 import hitherto  # noqa: E402
-from check_ocaml_panels import MANY, MANY_FEATURES, check_against, invented_panel, ordered_many  # noqa: E402
+from check_ocaml_panels import MANY, MANY_FEATURES, check_against, invented_panel, ordered_many, snapped_panel  # noqa: E402
 
 CROSS = ("relative", "strength", "vs_market")
 SEEDS = (7, 8, 9, 10)
+# Seed 11 with its times snapped to 100 ms, so many rows share a timestamp: a
+# row at the clock's own time must not move the watermark. It is checked like
+# the others and left out of the release figures.
+SNAPPED_SEED = 11
 SEC = 1_000_000_000
 
 
@@ -67,8 +71,8 @@ def replay_live(mid, flow, index):
 def main():
     totals = {name: [0, 0] for name in CROSS}  # live rows, all rows
     lags = {name: [] for name in CROSS}
-    for seed in SEEDS:
-        mid, flow, index = invented_panel(seed)
+    for seed in SEEDS + (SNAPPED_SEED,):
+        mid, flow, index = snapped_panel(seed) if seed == SNAPPED_SEED else invented_panel(seed)
         expected = hitherto.compile_file(MANY, backend="pandas").run(mid=mid, flow=flow, index=index)["features"]
         emitted, when = replay_live(mid, flow, index)
 
@@ -87,8 +91,9 @@ def main():
                             "seed %d: %s[%s] row at %d released before the watermark reached it (%r)"
                             % (seed, name, sym, t, wm)
                         )
-                        lags[name].append((clock - t) / SEC)
-                if name in CROSS:
+                        if seed in SEEDS:
+                            lags[name].append((clock - t) / SEC)
+                if name in CROSS and seed in SEEDS:
                     totals[name][0] += sum(1 for w in when[name][sym] if w is not None)
                     totals[name][1] += len(rows)
         print("  seed %d: %s feature rows match pandas; no row released early" % (seed, format(n_rows, ",")))
@@ -101,7 +106,8 @@ def main():
         print("  %-9s %5.1f%% of %s rows released before the end; lag median %.2fs, 95th %.2fs"
               % (name, 100 * frac, format(total, ","), med, p95))
         assert frac > 0.9, "%s: only %.1f%% released live" % (name, 100 * frac)
-    print("live top/across verified: pandas parity on %d seeds, nothing released early, most rows released live" % len(SEEDS))
+    print("live top/across verified: pandas parity on %d seeds (one with shared timestamps), nothing released early, "
+          "most rows released live" % (len(SEEDS) + 1))
     return 0
 
 

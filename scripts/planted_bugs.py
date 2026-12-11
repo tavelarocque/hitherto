@@ -2461,6 +2461,97 @@ BUGS = [
         "          else Float.min 1.0 (Float.max (-1.0) (cxy /. Float.sqrt (cxx *. cyy)))",
         "          else cxy /. Float.sqrt (cxx *. cyy) *. 1.0000001",
     ),
+    # Live watermarks in OCaml Incremental.
+    (
+        "OCaml Incremental bar watermark drops the at_start offset",
+        "runtime/hto_rt_incr.ml",
+        "              Some Int64.(wm_ns + offset))",
+        "              Some wm_ns)",
+    ),
+    (
+        "OCaml Incremental top releases bars strictly before the watermark",
+        "runtime/hto_rt_incr.ml",
+        "               (List.filter (Hashtbl.keys by_ts) ~f:(fun t -> Int64.(t <= wm_ns)))",
+        "               (List.filter (Hashtbl.keys by_ts) ~f:(fun t -> Int64.(t < wm_ns)))",
+    ),
+    (
+        "OCaml Incremental across takes the max rather than the min of its inputs' watermarks",
+        "runtime/hto_rt_incr.ml",
+        "       let limit_opt =\n         match !pwm, !uwm with\n         | Some pw, Some uw -> Some (Int64.min pw uw)\n         | _ -> None\n       in",
+        "       let limit_opt =\n         match !pwm, !uwm with\n         | Some pw, Some uw -> Some (Int64.max pw uw)\n         | _ -> None\n       in",
+    ),
+    (
+        "OCaml Incremental shift moves the watermark the wrong way",
+        "runtime/hto_rt_incr.ml",
+        "        let wm = advance (Option.map wm_in ~f:(fun w -> Int64.(w + by_ns))) in",
+        "        let wm = advance (Option.map wm_in ~f:(fun w -> Int64.(w - by_ns))) in",
+    ),
+    (
+        "OCaml Incremental extend_to_end releases empty bars one bar past the watermark",
+        "runtime/hto_rt_incr.ml",
+        "                 while Int64.(!b <= wm_ns) do\n                   emit_bar out !b empty_val;",
+        "                 while Int64.(!b <= Int64.(wm_ns + width_ns)) do\n                   emit_bar out !b empty_val;",
+    ),
+    (
+        "OCaml Incremental live push does not advance the watermark",
+        "hitherto/emit_ocaml.py",
+        '        lines.append("         Incr.Var.set t.wm_var (Some prev);")',
+        '        lines.append("         ignore prev;")',
+    ),
+    (
+        "OCaml Incremental panel_wm ignores a symbol with no watermark yet",
+        "runtime/hto_rt_incr.ml",
+        "  Hashtbl.fold steps ~init:(Some bound) ~f:(fun ~key:_ ~data:st acc ->\n    match acc, get_wm st with\n    | None, _ | _, None -> None\n    | Some a, Some b -> Some (Int64.min a b))",
+        "  Hashtbl.fold steps ~init:(Some bound) ~f:(fun ~key:_ ~data:st acc ->\n    match acc, get_wm st with\n    | None, _ -> None\n    | Some a, None -> Some a\n    | Some a, Some b -> Some (Int64.min a b))",
+    ),
+    (
+        "OCaml Incremental move_universe drops its shift on the watermark",
+        "runtime/hto_rt_incr.ml",
+        "       let wm = advance_wm (Option.map su.wm ~f:(fun w -> Int64.(w + by_ns))) in",
+        "       let wm = advance_wm su.wm in",
+    ),
+    (
+        'OCaml Incremental live push moves the watermark to the new row, not the previous one',
+        'hitherto/emit_ocaml.py',
+        'lines.append("         Incr.Var.set t.wm_var (Some prev);")',
+        'lines.append("         Incr.Var.set t.wm_var (Some ts);")',
+    ),
+    (
+        "OCaml Incremental live push at the clock's own time moves the watermark",
+        'hitherto/emit_ocaml.py',
+        'lines.append("       if Int64.(ts > prev)")',
+        'lines.append("       if Int64.(ts >= prev)")',
+    ),
+    (
+        'OCaml Incremental across releases a bar only once the watermark is past it',
+        'runtime/hto_rt_incr.ml',
+        '(List.filter (Hashtbl.keys pbuf) ~f:(fun t -> Int64.(t <= limit)))',
+        '(List.filter (Hashtbl.keys pbuf) ~f:(fun t -> Int64.(t < limit)))',
+    ),
+    (
+        'OCaml Incremental stream bar vouches for one bar past the last it emitted',
+        'runtime/hto_rt_incr.ml',
+        '| Some le -> Some Int64.(le + offset)',
+        '| Some le -> Some Int64.(le + width_ns + offset)',
+    ),
+    (
+        'OCaml Incremental bar closes only once the watermark is past its end',
+        'runtime/hto_rt_incr.ml',
+        '| Some ce when Int64.(wm_ns >= ce) ->',
+        '| Some ce when Int64.(wm_ns > ce) ->',
+    ),
+    (
+        "OCaml Incremental stream arithmetic releases a lone row on its own side's watermark",
+        'runtime/hto_rt_incr.ml',
+        'out := { ts = x.ts; value = apply_binop x.value y.value op } :: !out)\n            else if c < 0\n            then (\n              ignore (Queue.dequeue_exn qa);\n              out := { ts = x.ts; value = Float.nan } :: !out)\n            else (\n              ignore (Queue.dequeue_exn qb);\n              out := { ts = y.ts; value = Float.nan } :: !out)\n          | Some x, None when fl || rwm_ge x.ts ->',
+        'out := { ts = x.ts; value = apply_binop x.value y.value op } :: !out)\n            else if c < 0\n            then (\n              ignore (Queue.dequeue_exn qa);\n              out := { ts = x.ts; value = Float.nan } :: !out)\n            else (\n              ignore (Queue.dequeue_exn qb);\n              out := { ts = y.ts; value = Float.nan } :: !out)\n          | Some x, None when fl || lwm_ge x.ts ->',
+    ),
+    (
+        "Python streaming live push at the clock's own time moves the watermark",
+        'runtime/hto_rt_stream.py',
+        '            if ts_ns > self._clock:',
+        '            if ts_ns >= self._clock:',
+    ),
 ]
 
 # Bugs in the scripts that only the real day can show. They are run when
@@ -3627,6 +3718,10 @@ PACKAGE_CHECK = ("the package", [sys.executable, "scripts/check_package.py"])
 LEAK_CHECK = ("a leak that shipped", [sys.executable, "scripts/shipped_leak.py"])
 POLARS_CHECK = ("polars backend", [sys.executable, "scripts/check_polars_backend.py"])
 OCAML_INCR_CHECK = ("ocaml incremental", [sys.executable, "scripts/check_ocaml_panels.py", "--run"])
+OCAML_INCR_LIVE_CHECK = ("ocaml incremental live", [sys.executable, "scripts/check_ocaml_live.py"])
+STREAM_LIVE_CHECK = ("stream live", [sys.executable, "scripts/check_stream_live.py"])
+STREAM_BACKEND_CHECK = ("stream backend", [sys.executable, "scripts/check_stream_backend.py"])
+STREAM_FILES = {"runtime/hto_rt_stream.py"}
 POLARS_FILES = {"runtime/hto_rt_polars.py", "hitherto/emit_polars.py"}
 OCAML_INCR_FILES = {"runtime/hto_rt_incr.ml", "hitherto/emit_ocaml.py"}
 
@@ -3717,8 +3812,10 @@ def try_bug(work, bug):
             checks = [PACKAGE_CHECK]
         elif rel in POLARS_FILES:
             checks = [POLARS_CHECK]
+        elif rel in STREAM_FILES:
+            checks = [STREAM_LIVE_CHECK, STREAM_BACKEND_CHECK]
         elif rel in OCAML_INCR_FILES:
-            checks = [OCAML_INCR_CHECK]
+            checks = [OCAML_INCR_CHECK, OCAML_INCR_LIVE_CHECK]
         elif rel == "scripts/demo.py":
             checks = [DEMO_CHECK]
         else:
@@ -3812,7 +3909,7 @@ def main():
                 (dropped if bug[1] in POLARS_FILES else kept).append(bug)
             bugs = kept
             skipped += ["%s (polars is not installed in this Python)" % bug[0] for bug in dropped]
-        if run(OCAML_INCR_CHECK[1], works[0])[0] != 0:
+        if run(OCAML_INCR_CHECK[1], works[0])[0] != 0 or run(OCAML_INCR_LIVE_CHECK[1], works[0])[0] != 0:
             kept, dropped = [], []
             for bug in bugs:
                 (dropped if bug[1] in OCAML_INCR_FILES else kept).append(bug)

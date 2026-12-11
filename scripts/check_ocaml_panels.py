@@ -507,6 +507,20 @@ def invented_paired_streams(seed=2026):
     return a_hi, b_hi, a_edge, b_edge, p1, p2, idx_s
 
 
+def snapped_panel(seed, grid="100ms"):
+    """invented_panel(seed) with every time floored to `grid`, keeping the last
+    row of each symbol at each snapped time, so that many rows of different
+    symbols and inputs share a timestamp, as on a real tape."""
+    mid, flow, index = invented_panel(seed)
+
+    def snap(s):
+        t = s.index.floor(grid)
+        keep = ~t.duplicated(keep="last")
+        return pd.Series(s.to_numpy()[keep], index=t[keep])
+
+    return {k: snap(v) for k, v in mid.items()}, {k: snap(v) for k, v in flow.items()}, snap(index)
+
+
 def ordered_beta(mid, index):
     rows, seq = [], 0
     for t, v in zip(ns(index.index).tolist(), index.to_numpy(dtype="float64").tolist()):

@@ -27,7 +27,9 @@ import argparse
 import os
 import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 
 import numpy as np
 import pandas as pd
@@ -41,9 +43,38 @@ import hitherto  # noqa: E402
 OUT_DIR = "/tmp/hto-ocaml-panels"
 MANY = os.path.join(ROOT, "examples", "many_stocks.hto")
 FILL = os.path.join(ROOT, "examples", "pipeline_fill.hto")
+BETA = os.path.join(ROOT, "examples", "market_beta.hto")
+BETA_LAG = os.path.join(ROOT, "examples", "market_beta_lagged.hto")
 MANY_FEATURES = ("momentum", "imbalance", "excess", "relative", "vs_market", "strength")
 FILL_FEATURES = ("momentum", "imbalance")
+BETA_FEATURES = ("exposure", "residual", "fit")
+BETA_LAG_FEATURES = ("exposure", "same")
+PAIRED_STREAM_FEATURES = ("cov10", "corr10", "beta10", "cov5_4", "corr5_4", "beta5_4", "cov5_1")
+PAIRED_PANEL_FEATURES = ("pp_cov", "pp_corr", "pp_beta", "sp_beta", "sp_corr")
 TOL = 1e-9
+
+PAIRED_STREAM_SRC = """\
+input a : Stream[event, lag 0ms]
+input b : Stream[event, lag 0ms]
+feature cov10   = paired(a, b, 10s, trailing, cov)
+feature corr10  = paired(a, b, 10s, trailing, corr)
+feature beta10  = paired(a, b, 10s, trailing, beta)
+feature cov5_4  = paired(a, b, 5s, trailing, cov, 4)
+feature corr5_4 = paired(a, b, 5s, trailing, corr, 4)
+feature beta5_4 = paired(a, b, 5s, trailing, beta, 4)
+feature cov5_1  = paired(a, b, 5s, trailing, cov, 1)
+"""
+
+PAIRED_PANEL_SRC = """\
+input p1  : Panel[event, lag 0ms]
+input p2  : Panel[event, lag 0ms]
+input idx : Stream[event, lag 0ms]
+feature pp_cov  = paired(p1, p2, 10s, trailing, cov)
+feature pp_corr = paired(p1, p2, 10s, trailing, corr, 3)
+feature pp_beta = paired(p1, p2, 10s, trailing, beta)
+feature sp_beta = paired(idx, p1, 10s, trailing, beta)
+feature sp_corr = paired(idx, p1, 10s, trailing, corr)
+"""
 
 DUNE_PROJECT = "(lang dune 3.0)\n(name hto_ocaml_panels)\n"
 DUNE = "(executable\n (name panel_main)\n (libraries core incremental))\n"
@@ -147,11 +178,171 @@ let replay_fill dir =
   printf "pipeline_fill: %d rows\n%!" n
 ;;
 
+let write_panel_out path queues =
+  let out = Stdlib.Buffer.create 65536 in
+  List.iter queues ~f:(fun (_, _, q) ->
+    Stdlib.Buffer.add_int64_le out (Int64.of_int (Queue.length q));
+    Queue.iter q ~f:(fun (sym, (e : Hto_rt_incr.event)) ->
+      Stdlib.Buffer.add_uint16_le out (String.length sym);
+      Stdlib.Buffer.add_string out sym;
+      Stdlib.Buffer.add_int64_le out e.ts;
+      Stdlib.Buffer.add_int64_le out (Int64.bits_of_float e.value)));
+  Out_channel.write_all path ~data:(Stdlib.Buffer.contents out)
+;;
+
+let replay_beta dir =
+  let buf = In_channel.read_all (dir ^/ "beta_events.bin") in
+  let pos = ref 0 in
+  let i64 () =
+    let v = Stdlib.String.get_int64_le buf !pos in
+    pos := !pos + 8;
+    v
+  in
+  let n = Int64.to_int_exn (i64 ()) in
+  let eng1 = Market_beta.create () in
+  let eng2 = Market_beta_lagged.create () in
+  let q1 =
+    [ "exposure", Market_beta.exposure, Queue.create ()
+    ; "residual", Market_beta.residual, Queue.create ()
+    ; "fit", Market_beta.fit, Queue.create ()
+    ]
+  in
+  let q2 =
+    [ "exposure", Market_beta_lagged.exposure, Queue.create ()
+    ; "same", Market_beta_lagged.same, Queue.create ()
+    ]
+  in
+  let drain1 () =
+    List.iter q1 ~f:(fun (_, get, q) -> List.iter (get eng1) ~f:(Queue.enqueue q))
+  in
+  let drain2 () =
+    List.iter q2 ~f:(fun (_, get, q) -> List.iter (get eng2) ~f:(Queue.enqueue q))
+  in
+  for _ = 1 to n do
+    let ts = i64 () in
+    let input = Char.to_int (String.get buf !pos) in
+    pos := !pos + 1;
+    let len = Stdlib.String.get_uint16_le buf !pos in
+    pos := !pos + 2;
+    let sym = String.sub buf ~pos:!pos ~len in
+    pos := !pos + len;
+    let value = Int64.float_of_bits (i64 ()) in
+    (match input with
+     | 0 ->
+       Market_beta.push_mid eng1 ~sym ~ts value;
+       Market_beta_lagged.push_mid eng2 ~sym ~ts value
+     | _ ->
+       Market_beta.push_index eng1 ~ts value;
+       Market_beta_lagged.push_index eng2 ~ts value);
+    drain1 ();
+    drain2 ()
+  done;
+  Market_beta.flush eng1;
+  drain1 ();
+  Market_beta_lagged.flush eng2;
+  drain2 ();
+  write_panel_out (dir ^/ "beta_out.bin") q1;
+  write_panel_out (dir ^/ "beta_lag_out.bin") q2;
+  printf "market_beta + market_beta_lagged: %d rows\n%!" n
+;;
+
+let replay_paired_stream dir in_name out_name =
+  let buf = In_channel.read_all (dir ^/ in_name) in
+  let pos = ref 0 in
+  let i64 () =
+    let v = Stdlib.String.get_int64_le buf !pos in
+    pos := !pos + 8;
+    v
+  in
+  let n = Int64.to_int_exn (i64 ()) in
+  let eng = Paired_stream.create () in
+  let queues =
+    [ Paired_stream.cov10, Queue.create ()
+    ; Paired_stream.corr10, Queue.create ()
+    ; Paired_stream.beta10, Queue.create ()
+    ; Paired_stream.cov5_4, Queue.create ()
+    ; Paired_stream.corr5_4, Queue.create ()
+    ; Paired_stream.beta5_4, Queue.create ()
+    ; Paired_stream.cov5_1, Queue.create ()
+    ]
+  in
+  let drain () =
+    List.iter queues ~f:(fun (get, q) -> List.iter (get eng) ~f:(Queue.enqueue q))
+  in
+  for _ = 1 to n do
+    let ts = i64 () in
+    let input = Char.to_int (String.get buf !pos) in
+    pos := !pos + 1;
+    let value = Int64.float_of_bits (i64 ()) in
+    if input = 0
+    then Paired_stream.push_a eng ~ts value
+    else Paired_stream.push_b eng ~ts value;
+    drain ()
+  done;
+  Paired_stream.flush eng;
+  drain ();
+  let out = Stdlib.Buffer.create 65536 in
+  List.iter queues ~f:(fun (_, q) ->
+    Stdlib.Buffer.add_int64_le out (Int64.of_int (Queue.length q));
+    Queue.iter q ~f:(fun (e : Hto_rt_incr.event) ->
+      Stdlib.Buffer.add_uint16_le out 0;
+      Stdlib.Buffer.add_int64_le out e.ts;
+      Stdlib.Buffer.add_int64_le out (Int64.bits_of_float e.value)));
+  Out_channel.write_all (dir ^/ out_name) ~data:(Stdlib.Buffer.contents out);
+  printf "%s: %d rows\n%!" in_name n
+;;
+
+let replay_paired_panel dir =
+  let buf = In_channel.read_all (dir ^/ "paired_panel_events.bin") in
+  let pos = ref 0 in
+  let i64 () =
+    let v = Stdlib.String.get_int64_le buf !pos in
+    pos := !pos + 8;
+    v
+  in
+  let n = Int64.to_int_exn (i64 ()) in
+  let eng = Paired_panel.create () in
+  let queues =
+    [ "pp_cov", Paired_panel.pp_cov, Queue.create ()
+    ; "pp_corr", Paired_panel.pp_corr, Queue.create ()
+    ; "pp_beta", Paired_panel.pp_beta, Queue.create ()
+    ; "sp_beta", Paired_panel.sp_beta, Queue.create ()
+    ; "sp_corr", Paired_panel.sp_corr, Queue.create ()
+    ]
+  in
+  let drain () =
+    List.iter queues ~f:(fun (_, get, q) -> List.iter (get eng) ~f:(Queue.enqueue q))
+  in
+  for _ = 1 to n do
+    let ts = i64 () in
+    let input = Char.to_int (String.get buf !pos) in
+    pos := !pos + 1;
+    let len = Stdlib.String.get_uint16_le buf !pos in
+    pos := !pos + 2;
+    let sym = String.sub buf ~pos:!pos ~len in
+    pos := !pos + len;
+    let value = Int64.float_of_bits (i64 ()) in
+    (match input with
+     | 0 -> Paired_panel.push_p1 eng ~sym ~ts value
+     | 1 -> Paired_panel.push_p2 eng ~sym ~ts value
+     | _ -> Paired_panel.push_idx eng ~ts value);
+    drain ()
+  done;
+  Paired_panel.flush eng;
+  drain ();
+  write_panel_out (dir ^/ "paired_panel_out.bin") queues;
+  printf "paired_panel: %d rows\n%!" n
+;;
+
 let () =
   let argv = Sys.get_argv () in
   let dir = if Array.length argv > 1 then argv.(1) else "." in
   replay_many dir;
-  replay_fill dir
+  replay_fill dir;
+  replay_beta dir;
+  replay_paired_stream dir "paired_hi_events.bin" "paired_hi_out.bin";
+  replay_paired_stream dir "paired_edge_events.bin" "paired_edge_out.bin";
+  replay_paired_panel dir
 ;;
 '''
 
@@ -226,29 +417,164 @@ def ordered_fill(mid, flow):
     return rows
 
 
-def prepare(out_dir):
-    os.makedirs(out_dir, exist_ok=True)
-    mid, flow, index = invented_panel()
-    rows = ordered_many(mid, flow, index)
-    with open(os.path.join(out_dir, "many_events.bin"), "wb") as f:
+def invented_beta_panel(seed=77):
+    """Six symbols over ~90 minutes starting and stopping at different times,
+    beside an index stream, so 60-minute windows with min_count=30 populate."""
+    rng = np.random.default_rng(seed)
+    base = pd.Timestamp("2020-01-30 09:30:00")
+    ti = base + pd.to_timedelta(np.cumsum(rng.integers(5_000_000_000, 25_000_000_000, size=360)), unit="ns")
+    index = pd.Series(300.0 * np.exp(np.cumsum(rng.normal(0.0, 0.001, size=len(ti)))), index=ti)
+    plan = {
+        "AAPL": (0, 320, None, 1.2),
+        "AMD": (120, 240, 3600, 1.5),
+        "META": (600, 220, None, 0.9),
+        "MSFT": (30, 300, None, 1.0),
+        "NVDA": (300, 150, 2700, 1.4),
+        "TSLA": (60, 40, None, 0.5),
+    }
+    mid = {}
+    for sym, (start_s, count, stop_s, beta_true) in sorted(plan.items()):
+        ns_arr = start_s * 1_000_000_000 + np.cumsum(rng.integers(5_000_000_000, 30_000_000_000, size=count))
+        if stop_s is not None:
+            ns_arr = ns_arr[ns_arr < stop_s * 1_000_000_000]
+        ts_sym = base + pd.to_timedelta(ns_arr, unit="ns")
+        idx_at = index.reindex(ts_sym, method="ffill").bfill().to_numpy()
+        log_idx = np.log(idx_at / idx_at[0])
+        px = 100.0 * np.exp(beta_true * log_idx + np.cumsum(rng.normal(0.0, 0.0005, size=len(ts_sym))))
+        mid[sym] = pd.Series(px, index=ts_sym)
+    return mid, index
+
+
+def invented_paired_streams(seed=2026):
+    """High-level (10,000 + spread 1e-4) and edge-case (2-pair, constant, inf, pre-epoch) stream pairs."""
+    rng = np.random.default_rng(seed)
+    base = pd.Timestamp("2020-01-30 09:30:00")
+    n = 600
+    all_dt = np.cumsum(rng.integers(150_000_000, 900_000_000, size=n))
+    all_idx = base + pd.to_timedelta(all_dt, unit="ns")
+    common_z = rng.normal(0.0, 1e-4, size=n)
+    va_all = 10000.0 + 1.7 * common_z + rng.normal(0.0, 4e-5, size=n)
+    vb_all = 10000.0 + common_z + rng.normal(0.0, 4e-5, size=n)
+    va_all[rng.random(n) < 0.08] = np.nan
+    vb_all[rng.random(n) < 0.08] = np.nan
+    kind = rng.random(n)
+    a_hi = pd.Series(va_all[kind < 0.82], index=all_idx[kind < 0.82])
+    b_hi = pd.Series(vb_all[kind > 0.18], index=all_idx[kind > 0.18])
+
+    edge_sec = np.array([
+        -29, -27,
+        -12, -8,
+        11, 12, 13, 14,
+        31, 32, 33, 34,
+        51, 52, 53, 54,
+        71, 72, 73, 74, 75, 86, 87, 88, 89,
+        111, 112, 113, 114, 115,
+        141, 143, 145, 147,
+        161, 162, 163, 164,
+        181, 182, 183, 184,
+    ], dtype="int64") * 1_000_000_000
+    edge_a = np.array([
+        3.8, 3.5,
+        2.6, -5.0,
+        7.0, 7.0, 7.0, 7.0,
+        1.0, 2.0, 4.0, 8.0,
+        3.0, 3.0, 3.0, 3.0,
+        1.0, 2.0, np.inf, 4.0, 5.0, 10.0, 12.0, 15.0, 19.0,
+        1.0, np.inf, 3.0, np.nan, 6.0,
+        2.0, np.nan, 5.0, 9.0,
+        7.0, 7.0, 7.0, 7.0,
+        np.inf, 1.0, 2.0, 5.0,
+    ], dtype="float64")
+    edge_b = np.array([
+        -0.1, -0.9,
+        -0.5, 2.2,
+        1.0, 3.0, 2.0, 5.0,
+        9.0, 9.0, 9.0, 9.0,
+        4.0, 4.0, 4.0, 4.0,
+        2.0, 3.0, 1.0, -np.inf, 6.0, 1.0, 2.0, 4.0, 5.0,
+        2.0, np.nan, 5.0, -np.inf, 9.0,
+        10.0, 11.0, np.nan, 4.0,
+        2.0, -np.inf, 5.0, 1.0,
+        4.0, 4.0, 4.0, 4.0,
+    ], dtype="float64")
+    edge_idx = pd.DatetimeIndex(edge_sec.astype("datetime64[ns]"))
+    a_edge = pd.Series(edge_a, index=edge_idx)
+    b_edge = pd.Series(edge_b, index=edge_idx)
+
+    p1 = {"AAA": a_hi.iloc[20:260], "BBB": a_hi.iloc[100:340], "ONLY1": a_hi.iloc[40:180]}
+    p2 = {"AAA": b_hi.iloc[10:250], "BBB": b_hi.iloc[110:360], "ONLY2": b_hi.iloc[50:200]}
+    idx_s = b_hi.iloc[:380]
+    return a_hi, b_hi, a_edge, b_edge, p1, p2, idx_s
+
+
+def ordered_beta(mid, index):
+    rows, seq = [], 0
+    for t, v in zip(ns(index.index).tolist(), index.to_numpy(dtype="float64").tolist()):
+        rows.append((t, seq, 1, "", v))
+        seq += 1
+    for sym in sorted(mid):
+        s = mid[sym]
+        for t, v in zip(ns(s.index).tolist(), s.to_numpy(dtype="float64").tolist()):
+            rows.append((t, seq, 0, sym, v))
+            seq += 1
+    rows.sort(key=lambda r: (r[0], r[1]))
+    return rows
+
+
+def write_panel_events(path, rows):
+    with open(path, "wb") as f:
         f.write(struct.pack("<Q", len(rows)))
         for t, _, code, sym, v in rows:
             sb = sym.encode("utf-8")
             f.write(struct.pack("<qBH", t, code, len(sb)) + sb + struct.pack("<d", v))
+
+
+def write_stream_events(path, rows):
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(rows)))
+        for t, _, code, v in rows:
+            f.write(struct.pack("<qBd", t, code, v))
+
+
+def prepare(out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    mid, flow, index = invented_panel()
+    rows = ordered_many(mid, flow, index)
+    write_panel_events(os.path.join(out_dir, "many_events.bin"), rows)
     smid, sflow = invented_stream()
     frows = ordered_fill(smid, sflow)
-    with open(os.path.join(out_dir, "fill_events.bin"), "wb") as f:
-        f.write(struct.pack("<Q", len(frows)))
-        for t, _, code, v in frows:
-            f.write(struct.pack("<qBd", t, code, v))
-    for path, module in ((MANY, "many_stocks.ml"), (FILL, "pipeline_fill.ml")):
+    write_stream_events(os.path.join(out_dir, "fill_events.bin"), frows)
+
+    bmid, bindex = invented_beta_panel()
+    brows = ordered_beta(bmid, bindex)
+    write_panel_events(os.path.join(out_dir, "beta_events.bin"), brows)
+
+    a_hi, b_hi, a_edge, b_edge, p1, p2, idx_s = invented_paired_streams()
+    write_stream_events(os.path.join(out_dir, "paired_hi_events.bin"), ordered_fill(a_hi, b_hi))
+    write_stream_events(os.path.join(out_dir, "paired_edge_events.bin"), ordered_fill(a_edge, b_edge))
+    write_panel_events(os.path.join(out_dir, "paired_panel_events.bin"), ordered_many(p1, p2, idx_s))
+
+    for path, module in (
+        (MANY, "many_stocks.ml"),
+        (FILL, "pipeline_fill.ml"),
+        (BETA, "market_beta.ml"),
+        (BETA_LAG, "market_beta_lagged.ml"),
+    ):
         with open(os.path.join(out_dir, module), "w", encoding="utf-8") as f:
             f.write(hitherto.compile_file(path, backend="ocaml").python)
+    for src, name, module in (
+        (PAIRED_STREAM_SRC, "paired_stream.hto", "paired_stream.ml"),
+        (PAIRED_PANEL_SRC, "paired_panel.hto", "paired_panel.ml"),
+    ):
+        with open(os.path.join(out_dir, module), "w", encoding="utf-8") as f:
+            f.write(hitherto.compile(src, name=name, backend="ocaml").python)
+
     shutil.copy2(os.path.join(ROOT, "runtime", "hto_rt_incr.ml"), os.path.join(out_dir, "hto_rt_incr.ml"))
     for name, text in (("dune-project", DUNE_PROJECT), ("dune", DUNE), ("panel_main.ml", MAIN_ML.lstrip())):
         with open(os.path.join(out_dir, name), "w", encoding="utf-8") as f:
             f.write(text)
-    print(f"Prepared {out_dir}: many_stocks {len(rows):,} rows over {len(mid)} symbols, pipeline_fill {len(frows):,} rows")
+    print(f"Prepared {out_dir}: many_stocks {len(rows):,} rows over {len(mid)} symbols, "
+          f"pipeline_fill {len(frows):,} rows, market_beta {len(brows):,} rows")
     print(f"Next: cd {out_dir} && dune build --profile release && ./_build/default/panel_main.exe .")
 
 
@@ -316,18 +642,47 @@ def expected_outputs():
     smid, sflow = invented_stream()
     fill = hitherto.compile_file(FILL, backend="pandas").run(mid=smid, flow=sflow)["features"]
     fill = {name: {"": fill[name]} for name in FILL_FEATURES}
+    bmid, bindex = invented_beta_panel()
+    beta = hitherto.compile_file(BETA, backend="pandas").run(mid=bmid, index=bindex)["features"]
+    beta_lag = hitherto.compile_file(BETA_LAG, backend="pandas").run(mid=bmid, index=bindex)["features"]
+    a_hi, b_hi, a_edge, b_edge, p1, p2, idx_s = invented_paired_streams()
+    ps_prog = hitherto.compile(PAIRED_STREAM_SRC, name="paired_stream.hto", backend="pandas")
+    ps_hi = ps_prog.run(a=a_hi, b=b_hi)["features"]
+    ps_hi = {name: {"": ps_hi[name]} for name in PAIRED_STREAM_FEATURES}
+    ps_edge = ps_prog.run(a=a_edge, b=b_edge)["features"]
+    ps_edge = {name: {"": ps_edge[name]} for name in PAIRED_STREAM_FEATURES}
+    pp_out = hitherto.compile(PAIRED_PANEL_SRC, name="paired_panel.hto", backend="pandas").run(
+        p1=p1, p2=p2, idx=idx_s
+    )["features"]
     stream_many = hitherto.compile_file(MANY, backend="stream").stream().replay(mid=mid, flow=flow, index=index)
-    return many, fill, stream_many
+    return many, fill, beta, beta_lag, ps_hi, ps_edge, pp_out, stream_many
 
 
-def verify(out_dir, emitted_many=None, emitted_fill=None):
-    if emitted_many is None:
-        emitted_many = read_out(os.path.join(out_dir, "many_out.bin"), MANY_FEATURES)
-        emitted_fill = read_out(os.path.join(out_dir, "fill_out.bin"), FILL_FEATURES)
-    many, fill, stream_many = expected_outputs()
-    problems, n_many = check_against("pandas", emitted_many, many, MANY_FEATURES)
-    p2, n_fill = check_against("pandas", emitted_fill, fill, FILL_FEATURES)
-    problems += p2
+def verify(out_dir, emitted=None):
+    if emitted is None:
+        emitted = {
+            "many": read_out(os.path.join(out_dir, "many_out.bin"), MANY_FEATURES),
+            "fill": read_out(os.path.join(out_dir, "fill_out.bin"), FILL_FEATURES),
+            "beta": read_out(os.path.join(out_dir, "beta_out.bin"), BETA_FEATURES),
+            "beta_lag": read_out(os.path.join(out_dir, "beta_lag_out.bin"), BETA_LAG_FEATURES),
+            "paired_hi": read_out(os.path.join(out_dir, "paired_hi_out.bin"), PAIRED_STREAM_FEATURES),
+            "paired_edge": read_out(os.path.join(out_dir, "paired_edge_out.bin"), PAIRED_STREAM_FEATURES),
+            "paired_panel": read_out(os.path.join(out_dir, "paired_panel_out.bin"), PAIRED_PANEL_FEATURES),
+        }
+    many, fill, beta, beta_lag, ps_hi, ps_edge, pp_out, stream_many = expected_outputs()
+    problems = []
+    p1, n_many = check_against("pandas many_stocks", emitted["many"], many, MANY_FEATURES)
+    p2, n_fill = check_against("pandas pipeline_fill", emitted["fill"], fill, FILL_FEATURES)
+    p_b, n_beta = check_against("pandas market_beta", emitted["beta"], beta, BETA_FEATURES)
+    p_bl, n_blag = check_against("pandas market_beta_lagged", emitted["beta_lag"], beta_lag, BETA_LAG_FEATURES)
+    p_hi, n_hi = check_against("pandas paired_hi", emitted["paired_hi"], ps_hi, PAIRED_STREAM_FEATURES)
+    p_ed, n_ed = check_against("pandas paired_edge", emitted["paired_edge"], ps_edge, PAIRED_STREAM_FEATURES)
+    p_pp, n_pp = check_against("pandas paired_panel", emitted["paired_panel"], pp_out, PAIRED_PANEL_FEATURES)
+    problems = p1 + p2 + p_b + p_bl + p_hi + p_ed + p_pp
+    # Exact 2-pair correlation check (+1.0 and -1.0) on edge_cases
+    edge_corr = [v for _, v in emitted["paired_edge"]["corr10"][""]]
+    if not (edge_corr[1] == 1.0 and edge_corr[3] == -1.0):
+        problems.append(f"paired_edge corr10 2-pair values not exact +-1.0: {edge_corr[1]!r}, {edge_corr[3]!r}")
     # Where it differs from pandas, say whether the Python streaming backend
     # differs in the same place, which points at the panel layer or the step.
     stream_as_series = {
@@ -335,7 +690,7 @@ def verify(out_dir, emitted_many=None, emitted_fill=None):
                for sym, r in stream_many[name].items()}
         for name in MANY_FEATURES
     }
-    p3, _ = check_against("python-stream", emitted_many, stream_as_series, MANY_FEATURES)
+    p3, _ = check_against("python-stream", emitted["many"], stream_as_series, MANY_FEATURES)
     for p in problems[:20]:
         print("DIFF", p)
     for p in p3[:20]:
@@ -343,8 +698,11 @@ def verify(out_dir, emitted_many=None, emitted_fill=None):
     if problems:
         print(f"OCAML PANEL CHECK FAILED: {len(problems)} differences from pandas")
         return 1
+    n_paired = n_beta + n_blag + n_hi + n_ed + n_pp
     print(f"OCaml Incremental matches pandas: many_stocks {n_many:,} feature rows over "
-          f"{len(MANY_FEATURES)} features, pipeline_fill {n_fill:,} rows, within {TOL:g} relative")
+          f"{len(MANY_FEATURES)} features, pipeline_fill {n_fill:,} rows, "
+          f"paired {n_paired:,} rows (market_beta {n_beta:,}, market_beta_lagged {n_blag:,}, "
+          f"streams {n_hi + n_ed:,}, panel_pair {n_pp:,}), within {TOL:g} relative")
     if p3:
         print(f"note: {len(p3)} differences from the Python streaming backend")
     return 0
@@ -357,20 +715,63 @@ def selftest():
     st = hitherto.compile_file(MANY, backend="stream").stream().replay(mid=mid, flow=flow, index=index)
     smid, sflow = invented_stream()
     sf = hitherto.compile_file(FILL, backend="stream").stream().replay(mid=smid, flow=sflow)
-    emitted_many = {name: {sym: list(r) for sym, r in st[name].items()} for name in MANY_FEATURES}
-    emitted_fill = {name: {"": list(sf[name])} for name in FILL_FEATURES}
-    return verify(None, emitted_many, emitted_fill)
+    bmid, bindex = invented_beta_panel()
+    sb = hitherto.compile_file(BETA, backend="stream").stream().replay(mid=bmid, index=bindex)
+    sbl = hitherto.compile_file(BETA_LAG, backend="stream").stream().replay(mid=bmid, index=bindex)
+    a_hi, b_hi, a_edge, b_edge, p1, p2, idx_s = invented_paired_streams()
+    ps_s = hitherto.compile(PAIRED_STREAM_SRC, name="paired_stream.hto", backend="stream")
+    shi = ps_s.stream().replay(a=a_hi, b=b_hi)
+    sed = ps_s.stream().replay(a=a_edge, b=b_edge)
+    spp = hitherto.compile(PAIRED_PANEL_SRC, name="paired_panel.hto", backend="stream").stream().replay(
+        p1=p1, p2=p2, idx=idx_s
+    )
+    emitted = {
+        "many": {name: {sym: list(r) for sym, r in st[name].items()} for name in MANY_FEATURES},
+        "fill": {name: {"": list(sf[name])} for name in FILL_FEATURES},
+        "beta": {name: {sym: list(r) for sym, r in sb[name].items()} for name in BETA_FEATURES},
+        "beta_lag": {name: {sym: list(r) for sym, r in sbl[name].items()} for name in BETA_LAG_FEATURES},
+        "paired_hi": {name: {"": list(shi[name])} for name in PAIRED_STREAM_FEATURES},
+        "paired_edge": {name: {"": list(sed[name])} for name in PAIRED_STREAM_FEATURES},
+        "paired_panel": {name: {sym: list(r) for sym, r in spp[name].items()} for name in PAIRED_PANEL_FEATURES},
+    }
+    return verify(None, emitted)
+
+
+def run_all():
+    """Prepare in a temporary directory, build with dune, replay and verify."""
+    with tempfile.TemporaryDirectory(prefix="hto-ocaml-panels-") as tmp:
+        prepare(tmp)
+        build_cmds = [["dune", "build", "--profile", "release"]]
+        if shutil.which("opam"):
+            build_cmds.append(["opam", "exec", "--switch=default", "--", "dune", "build", "--profile", "release"])
+        built = False
+        for cmd in build_cmds:
+            try:
+                p = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True)
+            except FileNotFoundError:
+                continue
+            if p.returncode == 0:
+                built = True
+                break
+        if not built:
+            print("OCAML PANEL CHECK SKIPPED/FAILED: could not build with dune (needs core + incremental)")
+            return 2
+        subprocess.run([os.path.join(tmp, "_build", "default", "panel_main.exe"), tmp], cwd=tmp, check=True)
+        return verify(tmp)
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--prepare", action="store_true")
     ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--run", action="store_true")
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--out-dir", default=OUT_DIR)
     args = ap.parse_args()
     if args.selftest:
         return selftest()
+    if args.run:
+        return run_all()
     if args.prepare:
         prepare(args.out_dir)
     if args.verify:

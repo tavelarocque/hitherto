@@ -10,10 +10,7 @@ through generating code.
 from . import checker, lexer, parser
 
 # backend -> the functions it does not compile yet
-NOT_YET = {
-    "polars": ("paired",),
-    "ocaml": ("paired",),
-}
+NOT_YET = {}
 
 
 def _calls(node):

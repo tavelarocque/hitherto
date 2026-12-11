@@ -297,6 +297,217 @@ def rolling(s, width_ns, mode, how, least=None):
     return _from_arrays(ns, out)
 
 
+PAIR_AGGS = ("cov", "corr", "beta")
+
+
+def _paired_trailing(joined, ns, x, y, there, w):
+    block = -(-ns // w) - 1
+    starts_here = np.empty(len(ns), dtype=bool)
+    starts_here[:1] = True
+    starts_here[1:] = block[1:] != block[:-1]
+    label = np.cumsum(starts_here) - 1
+    first = np.flatnonzero(starts_here)[label]
+    window_from = np.searchsorted(ns, ns - w, side="right")
+    earlier = window_from < first
+    j = np.where(earlier, window_from, 0)
+
+    df = pl.DataFrame({
+        "ts": joined["ts"],
+        "label": pl.Series(label, dtype=pl.Int64),
+        "vx": pl.Series(np.where(there, x, np.nan), dtype=pl.Float64).fill_nan(None),
+        "vy": pl.Series(np.where(there, y, np.nan), dtype=pl.Float64).fill_nan(None),
+    })
+    shifts = df.select(
+        cx_f=pl.col("vx").drop_nulls().first().over("label").fill_null(0.0),
+        cx_b=pl.col("vx").drop_nulls().last().over("label").fill_null(0.0),
+        cy_f=pl.col("vy").drop_nulls().first().over("label").fill_null(0.0),
+        cy_b=pl.col("vy").drop_nulls().last().over("label").fill_null(0.0),
+    )
+    cx_f = shifts["cx_f"].to_numpy()
+    cx_b = shifts["cx_b"].to_numpy()
+    cy_f = shifts["cy_f"].to_numpy()
+    cy_b = shifts["cy_b"].to_numpy()
+
+    ux_f = np.where(there, x - cx_f, 0.0)
+    ux_b = np.where(there, x - cx_b, 0.0)
+    vy_f = np.where(there, y - cy_f, 0.0)
+    vy_b = np.where(there, y - cy_b, 0.0)
+
+    acc = pl.DataFrame({
+        "label": pl.Series(label, dtype=pl.Int64),
+        "cnt": pl.Series(there.astype(np.float64), dtype=pl.Float64),
+        "ux_f": pl.Series(ux_f, dtype=pl.Float64),
+        "ux_b": pl.Series(ux_b, dtype=pl.Float64),
+        "vy_f": pl.Series(vy_f, dtype=pl.Float64),
+        "vy_b": pl.Series(vy_b, dtype=pl.Float64),
+        "xy_f": pl.Series(ux_f * vy_f, dtype=pl.Float64),
+        "xy_b": pl.Series(ux_b * vy_b, dtype=pl.Float64),
+        "xx_f": pl.Series(ux_f * ux_f, dtype=pl.Float64),
+        "xx_b": pl.Series(ux_b * ux_b, dtype=pl.Float64),
+        "yy_f": pl.Series(vy_f * vy_f, dtype=pl.Float64),
+        "yy_b": pl.Series(vy_b * vy_b, dtype=pl.Float64),
+    }).select([
+        pl.col("cnt").cum_sum().over("label").alias("n2"),
+        pl.col("cnt").reverse().cum_sum().reverse().over("label").alias("nb"),
+        pl.col("ux_f").cum_sum().over("label").alias("sx2"),
+        pl.col("ux_b").reverse().cum_sum().reverse().over("label").alias("sxb"),
+        pl.col("vy_f").cum_sum().over("label").alias("sy2"),
+        pl.col("vy_b").reverse().cum_sum().reverse().over("label").alias("syb"),
+        pl.col("xy_f").cum_sum().over("label").alias("qxy2"),
+        pl.col("xy_b").reverse().cum_sum().reverse().over("label").alias("qxyb"),
+        pl.col("xx_f").cum_sum().over("label").alias("qxx2"),
+        pl.col("xx_b").reverse().cum_sum().reverse().over("label").alias("qxxb"),
+        pl.col("yy_f").cum_sum().over("label").alias("qyy2"),
+        pl.col("yy_b").reverse().cum_sum().reverse().over("label").alias("qyyb"),
+    ])
+
+    n2 = acc["n2"].to_numpy()
+    n1 = np.where(earlier, acc["nb"].to_numpy()[j], 0.0)
+    n = n1 + n2
+
+    sx2 = acc["sx2"].to_numpy()
+    sx1 = np.where(earlier, acc["sxb"].to_numpy()[j], 0.0)
+    sy2 = acc["sy2"].to_numpy()
+    sy1 = np.where(earlier, acc["syb"].to_numpy()[j], 0.0)
+    cx_1 = cx_b[j]
+    cy_1 = cy_b[j]
+
+    with np.errstate(all="ignore"):
+        du = (cx_f - cx_1) + (sx2 / n2 - sx1 / n1)
+        dv = (cy_f - cy_1) + (sy2 / n2 - sy1 / n1)
+        both_parts = (n1 > 0) & (n2 > 0)
+
+        qxy2 = acc["qxy2"].to_numpy()
+        qxy1 = np.where(earlier, acc["qxyb"].to_numpy()[j], 0.0)
+        cxy = (
+            np.where(n1 > 0, qxy1 - sx1 * sy1 / n1, 0.0)
+            + np.where(n2 > 0, qxy2 - sx2 * sy2 / n2, 0.0)
+            + np.where(both_parts, du * dv * n1 * n2 / n, 0.0)
+        )
+
+        qxx2 = acc["qxx2"].to_numpy()
+        qxx1 = np.where(earlier, acc["qxxb"].to_numpy()[j], 0.0)
+        cxx = (
+            np.where(n1 > 0, qxx1 - sx1 * sx1 / n1, 0.0)
+            + np.where(n2 > 0, qxx2 - sx2 * sx2 / n2, 0.0)
+            + np.where(both_parts, du * du * n1 * n2 / n, 0.0)
+        )
+
+        qyy2 = acc["qyy2"].to_numpy()
+        qyy1 = np.where(earlier, acc["qyyb"].to_numpy()[j], 0.0)
+        cyy = (
+            np.where(n1 > 0, qyy1 - sy1 * sy1 / n1, 0.0)
+            + np.where(n2 > 0, qyy2 - sy2 * sy2 / n2, 0.0)
+            + np.where(both_parts, dv * dv * n1 * n2 / n, 0.0)
+        )
+
+    win = "%dns" % w
+    flat = df.select(
+        fx=(
+            pl.col("vx").rolling_min_by("ts", window_size=win, closed="right", min_samples=1)
+            == pl.col("vx").rolling_max_by("ts", window_size=win, closed="right", min_samples=1)
+        ).fill_null(False),
+        fy=(
+            pl.col("vy").rolling_min_by("ts", window_size=win, closed="right", min_samples=1)
+            == pl.col("vy").rolling_max_by("ts", window_size=win, closed="right", min_samples=1)
+        ).fill_null(False),
+    )
+    return n, cxy, cxx, cyy, flat["fx"].to_numpy(), flat["fy"].to_numpy()
+
+
+def _paired_centred(ns, x, y, there, infinite, w, how, least_n):
+    n_rows = len(ns)
+    out = np.full(n_rows, np.nan, dtype=np.float64)
+    half = w // 2
+    lo_side = "right" if w % 2 == 0 else "left"
+    for i in range(n_rows):
+        t = int(ns[i])
+        lo = int(np.searchsorted(ns, t - half, side=lo_side))
+        hi = int(np.searchsorted(ns, t + half, side="right"))
+        if infinite[lo:hi].any():
+            continue
+        m = there[lo:hi]
+        cnt = int(m.sum())
+        if cnt < least_n:
+            continue
+        px = x[lo:hi][m]
+        py = y[lo:hi][m]
+        flat_x = float(px.min()) == float(px.max())
+        flat_y = float(py.min()) == float(py.max())
+        if flat_x or flat_y:
+            if how == "cov":
+                out[i] = 0.0
+            elif how == "beta":
+                out[i] = np.nan if flat_y else 0.0
+            continue
+        ux = px - px[0]
+        uy = py - py[0]
+        mx = math.fsum(ux.tolist()) / cnt
+        my = math.fsum(uy.tolist()) / cnt
+        dx = ux - mx
+        dy = uy - my
+        cxy = math.fsum((dx * dy).tolist())
+        if how == "cov":
+            out[i] = cxy / (cnt - 1)
+        elif how == "beta":
+            cyy = math.fsum((dy * dy).tolist())
+            out[i] = cxy / cyy if cyy > 0.0 else np.nan
+        else:
+            cxx = math.fsum((dx * dx).tolist())
+            cyy = math.fsum((dy * dy).tolist())
+            if cxx > 0.0 and cyy > 0.0:
+                if cnt == 2:
+                    out[i] = math.copysign(1.0, cxy)
+                else:
+                    out[i] = min(1.0, max(-1.0, cxy / math.sqrt(cxx * cyy)))
+    return out
+
+
+def paired(a, b, width_ns, mode, how, least=None):
+    """cov, corr or beta of a and b over each window of `width_ns`, closed on
+    the right. Rows are the sorted union of the rows of a and b."""
+    if how not in PAIR_AGGS:
+        raise ValueError("paired gives cov, corr or beta, not %r" % (how,))
+    joined = a.join(b, on="ts", how="full", coalesce=True).sort("ts")
+    if len(joined) == 0:
+        return _empty_stream()
+    ns = _ts_ns(joined)
+    x = joined["value"].cast(pl.Float64).fill_null(float("nan")).to_numpy()
+    y = joined["value_right"].cast(pl.Float64).fill_null(float("nan")).to_numpy()
+    paired_up = (x == x) & (y == y)
+    there = paired_up & np.isfinite(x) & np.isfinite(y)
+    infinite = paired_up & ~there
+    w = int(width_ns)
+    least_n = 2 if least is None else max(2, int(least))
+    if mode == "centred":
+        return _from_arrays(ns, _paired_centred(ns, x, y, there, infinite, w, how, least_n))
+    n, cxy, cxx, cyy, flat_x, flat_y = _paired_trailing(joined, ns, x, y, there, w)
+    cxy = np.where(flat_x | flat_y, 0.0, cxy)
+    cxx = np.where(flat_x, 0.0, cxx)
+    cyy = np.where(flat_y, 0.0, cyy)
+    with np.errstate(all="ignore"):
+        if how == "cov":
+            result = cxy / (n - 1)
+        elif how == "beta":
+            result = np.where(cyy > 0.0, cxy / cyy, np.nan)
+        else:
+            result = np.where((cxx > 0.0) & (cyy > 0.0), cxy / np.sqrt(cxx * cyy), np.nan)
+            result = np.where(n == 2, np.sign(result), np.clip(result, -1.0, 1.0))
+    result = np.where(n >= least_n, result, np.nan)
+    if infinite.any():
+        held = (
+            pl.DataFrame({
+                "ts": joined["ts"],
+                "inf": pl.Series(infinite.astype(np.float64), dtype=pl.Float64),
+            })
+            .select(pl.col("inf").rolling_sum_by("ts", window_size="%dns" % w, closed="right", min_samples=1))
+            .to_series()
+            .to_numpy()
+        )
+        result = np.where(held > 0.0, np.nan, result)
+    return _from_arrays(ns, result)
+
+
 def _still_adding(counts, k):
     return int(np.searchsorted(-counts, -k, side="left"))
 

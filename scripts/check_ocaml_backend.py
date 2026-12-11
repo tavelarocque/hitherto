@@ -61,6 +61,43 @@ def main():
     print(f"  OK compile_file(backend='ocaml'): examples/many_stocks.hto ({len(code.splitlines())} lines)")
     print("     (native build and pandas parity: scripts/check_ocaml_panels.py, needs core + incremental)")
 
+    # 2b. `paired` on panels and streams, plus refusal of centred `paired`
+    for rel, feats in (
+        ("examples/market_beta.hto", ("exposure", "residual", "fit")),
+        ("examples/market_beta_lagged.hto", ("exposure", "same")),
+    ):
+        p = hitherto.compile_file(os.path.join(ROOT, rel), backend="ocaml")
+        c = p.python
+        assert "Hto_rt_incr.panel_stream_pair ~flush ~reads:false ~stream_left:false" in c, rel
+        assert "Hto_rt_incr.paired_step" in c, rel
+        for feat in feats:
+            assert f"let {feat} t : Hto_rt_incr.panel =" in c, (rel, feat)
+        print(f"  OK compile_file(backend='ocaml'): {rel} ({len(c.splitlines())} lines)")
+
+    stream_paired = """
+    input a : Stream[event, lag 0ms]
+    input b : Stream[event, lag 0ms]
+    feature cov10 = paired(a, b, 10s, trailing, cov)
+    feature corr10 = paired(a, b, 10s, trailing, corr, 3)
+    feature beta10 = paired(a, b, 10s, trailing, beta)
+    """
+    sp = hitherto.compile(stream_paired, name="paired_stream.hto", backend="ocaml")
+    assert 'Hto_rt_incr.paired ~flush' in sp.python
+    assert '(Some 3)' in sp.python
+    print("  OK compile(backend='ocaml'): stream paired")
+
+    centred_paired = """
+    input a : Stream[event, lag 0ms]
+    input b : Stream[event, lag 0ms]
+    feature delayed = shift(paired(a, b, 10s, centred, corr), 5s)
+    """
+    try:
+        hitherto.compile(centred_paired, name="centred_paired.hto", backend="ocaml")
+        raise AssertionError("centred paired was not refused by OCaml backend")
+    except hitherto.emit.Unchecked as e:
+        assert "only supports causal trailing paired windows" in str(e), str(e)
+    print("  OK refused centred `paired` with clear message")
+
     # 3. Verify all planted look-ahead leak programs are refused before codegen
     leak_files = sorted(glob.glob(os.path.join(ROOT, "examples", "leak_*.hto")))
     assert len(leak_files) >= 6, f"expected >= 6 leak examples, got {len(leak_files)}"
@@ -85,6 +122,17 @@ def main():
     assert "Hto_rt_incr.rolling" in res.stdout
     assert res.stderr == ""
     print("  OK CLI `python -m hitherto --backend ocaml examples/pipeline_fill.hto`")
+
+    mb = os.path.join(ROOT, "examples", "market_beta.hto")
+    res_mb = subprocess.run(
+        [sys.executable, "-m", "hitherto", "--backend", "ocaml", mb],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "Hto_rt_incr.paired_step" in res_mb.stdout
+    assert res_mb.stderr == ""
+    print("  OK CLI `python -m hitherto --backend ocaml examples/market_beta.hto`")
 
     # 5. Verify runtime file exists
     rt_path = os.path.join(ROOT, "runtime", "hto_rt_incr.ml")

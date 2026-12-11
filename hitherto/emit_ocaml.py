@@ -161,6 +161,20 @@ def _emit_panel_node(node, nodes_by_id):
             raise emit.Unchecked("OCaml Incremental backend only supports causal backward asof")
         return _pair(dst, a, b, "(fun () -> %signore_flush2 (%sasof_step ()))" % (_RT, _RT), reads=True)
 
+    if op == "paired":
+        l, r = nodes_by_id[args[0]], nodes_by_id[args[1]]
+        w, mode, how, mc = attrs["width_ns"], attrs["mode"], attrs["how"], attrs["min_count"]
+        if mode != "trailing":
+            raise emit.Unchecked("OCaml Incremental backend only supports causal trailing paired windows")
+        mc_s = "(Some %d)" % mc if mc is not None else "None"
+        return _pair(
+            dst,
+            l,
+            r,
+            '(fun () -> %spaired_step %s "%s" %s)' % (_RT, _i64(w), how, mc_s),
+            reads=False,
+        )
+
     if op == "fill":
         s, x = nodes_by_id[args[0]], nodes_by_id[args[1]]
         if x.kind == "num":
@@ -278,6 +292,16 @@ def _emit_node(node, nodes_by_id):
         mc_s = "(Some %d)" % mc if mc is not None else "None"
         return '  let %s = Hto_rt_incr.rolling %s %s "%s" %s in' % (
             dst, _var(a.id), _i64(w), how, mc_s
+        )
+
+    if op == "paired":
+        l, r = nodes_by_id[args[0]], nodes_by_id[args[1]]
+        w, mode, how, mc = attrs["width_ns"], attrs["mode"], attrs["how"], attrs["min_count"]
+        if mode != "trailing":
+            raise emit.Unchecked("OCaml Incremental backend only supports causal trailing paired windows")
+        mc_s = "(Some %d)" % mc if mc is not None else "None"
+        return '  let %s = Hto_rt_incr.paired ~flush %s %s %s "%s" %s in' % (
+            dst, _var(l.id), _var(r.id), _i64(w), how, mc_s
         )
 
     if op == "asof":

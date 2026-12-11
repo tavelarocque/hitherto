@@ -480,6 +480,163 @@ let rolling
   with_cutoff (Incr.map s ~f:(rolling_step width_ns how min_count))
 ;;
 
+let paired_value
+      (win : (Int64.t * float * float) Queue.t)
+      (how : string)
+      (least : int)
+  : float
+  =
+  let n = ref 0 in
+  let has_inf = ref false in
+  let x0 = ref 0.0 in
+  let y0 = ref 0.0 in
+  let lo_x = ref Float.infinity in
+  let hi_x = ref Float.neg_infinity in
+  let lo_y = ref Float.infinity in
+  let hi_y = ref Float.neg_infinity in
+  let sx = ref 0.0 in
+  let cx = ref 0.0 in
+  let sy = ref 0.0 in
+  let cy = ref 0.0 in
+  let add_comp s c v =
+    let t = !s +. v in
+    if Float.(abs !s >= abs v)
+    then c := !c +. (!s -. t +. v)
+    else c := !c +. (v -. t +. !s);
+    s := t
+  in
+  Queue.iter win ~f:(fun (_, x, y) ->
+    if Float.is_inf x || Float.is_inf y
+    then has_inf := true
+    else (
+      if !n = 0
+      then (
+        x0 := x;
+        y0 := y);
+      incr n;
+      if Float.(x < !lo_x) then lo_x := x;
+      if Float.(x > !hi_x) then hi_x := x;
+      if Float.(y < !lo_y) then lo_y := y;
+      if Float.(y > !hi_y) then hi_y := y;
+      add_comp sx cx (x -. !x0);
+      add_comp sy cy (y -. !y0)));
+  let cnt = !n in
+  if !has_inf || cnt < least
+  then Float.nan
+  else (
+    let flat_x = Float.( = ) !lo_x !hi_x in
+    let flat_y = Float.( = ) !lo_y !hi_y in
+    if flat_x || flat_y
+    then (
+      match how with
+      | "cov" -> 0.0
+      | "beta" -> if flat_y then Float.nan else 0.0
+      | _ -> Float.nan)
+    else (
+      let fn = Float.of_int cnt in
+      let mx = (!sx +. !cx) /. fn in
+      let my = (!sy +. !cy) /. fn in
+      let sxy = ref 0.0 in
+      let cxy_c = ref 0.0 in
+      let sxx = ref 0.0 in
+      let cxx_c = ref 0.0 in
+      let syy = ref 0.0 in
+      let cyy_c = ref 0.0 in
+      Queue.iter win ~f:(fun (_, x, y) ->
+        let dx = x -. !x0 -. mx in
+        let dy = y -. !y0 -. my in
+        add_comp sxy cxy_c (dx *. dy);
+        add_comp sxx cxx_c (dx *. dx);
+        add_comp syy cyy_c (dy *. dy));
+      let cxy = !sxy +. !cxy_c in
+      let cxx = !sxx +. !cxx_c in
+      let cyy = !syy +. !cyy_c in
+      match how with
+      | "cov" -> cxy /. Float.of_int (cnt - 1)
+      | "beta" -> if Float.(cyy > 0.0) then cxy /. cyy else Float.nan
+      | "corr" ->
+        if Float.(cxx > 0.0 && cyy > 0.0)
+        then
+          if cnt = 2
+          then if Float.(cxy > 0.0) then 1.0 else if Float.(cxy < 0.0) then -1.0 else 0.0
+          else Float.min 1.0 (Float.max (-1.0) (cxy /. Float.sqrt (cxx *. cyy)))
+        else Float.nan
+      | _ -> Float.nan))
+;;
+
+let paired_step (width_ns : Int64.t) (how : string) (min_count : int option)
+  : event list -> event list -> bool -> event list
+  =
+  let least =
+    match min_count with
+    | Some mc -> Int.max 2 mc
+    | None -> 2
+  in
+  let qa : event Queue.t = Queue.create () in
+  let qb : event Queue.t = Queue.create () in
+  let max_a = ref Int64.min_value in
+  let max_b = ref Int64.min_value in
+  let win : (Int64.t * float * float) Queue.t = Queue.create () in
+  let push_aligned out ts x y =
+    if not (is_nan x || is_nan y) then Queue.enqueue win (ts, x, y);
+    let cutoff = Int64.(ts - width_ns) in
+    while
+      match Queue.peek win with
+      | Some (front_ts, _, _) -> Int64.(front_ts <= cutoff)
+      | None -> false
+    do
+      ignore (Queue.dequeue_exn win)
+    done;
+    out := { ts; value = paired_value win how least } :: !out
+  in
+  fun ea eb fl ->
+       List.iter ea ~f:(fun e ->
+         if Int64.(e.ts > !max_a) then max_a := e.ts;
+         Queue.enqueue qa e);
+       List.iter eb ~f:(fun e ->
+         if Int64.(e.ts > !max_b) then max_b := e.ts;
+         Queue.enqueue qb e);
+       let out = ref [] in
+       let stop = ref false in
+       while not !stop do
+         match Queue.peek qa, Queue.peek qb with
+         | Some x, Some y ->
+           let c = Int64.compare x.ts y.ts in
+           if c = 0
+           then (
+             ignore (Queue.dequeue_exn qa);
+             ignore (Queue.dequeue_exn qb);
+             push_aligned out x.ts x.value y.value)
+           else if c < 0
+           then (
+             ignore (Queue.dequeue_exn qa);
+             push_aligned out x.ts x.value Float.nan)
+           else (
+             ignore (Queue.dequeue_exn qb);
+             push_aligned out y.ts Float.nan y.value)
+         | Some x, None when fl || Int64.(x.ts < !max_b) ->
+           ignore (Queue.dequeue_exn qa);
+           push_aligned out x.ts x.value Float.nan
+         | None, Some y when fl || Int64.(y.ts < !max_a) ->
+           ignore (Queue.dequeue_exn qb);
+           push_aligned out y.ts Float.nan y.value
+         | _ -> stop := true
+       done;
+       List.rev !out
+;;
+
+let paired
+      ~(flush : bool Incr.t)
+      (a : event list Incr.t)
+      (b : event list Incr.t)
+      (width_ns : Int64.t)
+      (how : string)
+      (min_count : int option)
+  : event list Incr.t
+  =
+  with_cutoff (Incr.map3 a b flush ~f:(paired_step width_ns how min_count))
+;;
+
 let ewm_step (halflife_ns : Int64.t) (how : string) : event list -> event list =
   let ln2_over_h = Float.log 2.0 /. Float.of_int64 halflife_ns in
   let count = ref 0 in

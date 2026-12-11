@@ -2363,6 +2363,104 @@ BUGS = [
         "    there = np.isfinite(values)\n    label, first, window_from = _blocks(series.index, width)",
         "    there = values == values\n    label, first, window_from = _blocks(series.index, width)",
     ),
+    # paired in Polars and OCaml Incremental.
+    (
+        "Polars paired beta divides by the spread of the first series",
+        "runtime/hto_rt_polars.py",
+        "        elif how == \"beta\":\n            result = np.where(cyy > 0.0, cxy / cyy, np.nan)",
+        "        elif how == \"beta\":\n            result = np.where(cyy > 0.0, cxy / cxx, np.nan)",
+    ),
+    (
+        "Polars paired joins the two parts of a window without the gap between their means",
+        "runtime/hto_rt_polars.py",
+        "        cxy = (\n"
+        "            np.where(n1 > 0, qxy1 - sx1 * sy1 / n1, 0.0)\n"
+        "            + np.where(n2 > 0, qxy2 - sx2 * sy2 / n2, 0.0)\n"
+        "            + np.where(both_parts, du * dv * n1 * n2 / n, 0.0)\n"
+        "        )",
+        "        cxy = (\n"
+        "            np.where(n1 > 0, qxy1 - sx1 * sy1 / n1, 0.0)\n"
+        "            + np.where(n2 > 0, qxy2 - sx2 * sy2 / n2, 0.0)\n"
+        "        )",
+    ),
+    (
+        "Polars paired keeps only the rows of its first series",
+        "runtime/hto_rt_polars.py",
+        '    joined = a.join(b, on="ts", how="full", coalesce=True).sort("ts")\n    if len(joined) == 0:',
+        '    joined = a.join(b, on="ts", how="left").sort("ts")\n    if len(joined) == 0:',
+    ),
+    (
+        "Polars paired ignores its minimum count",
+        "runtime/hto_rt_polars.py",
+        "    least_n = 2 if least is None else max(2, int(least))",
+        "    least_n = 2",
+    ),
+    (
+        "OCaml Incremental paired beta divides by the spread of the first series",
+        "runtime/hto_rt_incr.ml",
+        '      | "beta" -> if Float.(cyy > 0.0) then cxy /. cyy else Float.nan',
+        '      | "beta" -> if Float.(cyy > 0.0) then cxy /. cxx else Float.nan',
+    ),
+    (
+        "OCaml Incremental paired ignores its minimum count",
+        "runtime/hto_rt_incr.ml",
+        "  let least =\n    match min_count with\n    | Some mc -> Int.max 2 mc\n    | None -> 2\n  in",
+        "  let least = ignore min_count; 2 in",
+    ),
+    (
+        "OCaml Incremental paired keeps only the rows of its first series",
+        "runtime/hto_rt_incr.ml",
+        "           else (\n             ignore (Queue.dequeue_exn qb);\n             push_aligned out y.ts Float.nan y.value)",
+        "           else ignore (Queue.dequeue_exn qb)",
+    ),
+    (
+        "OCaml Incremental paired drops the two-pair exact correlation sign rule",
+        "runtime/hto_rt_incr.ml",
+        "          if cnt = 2\n          then if Float.(cxy > 0.0) then 1.0 else if Float.(cxy < 0.0) then -1.0 else 0.0",
+        "          if false && cnt = 2\n          then if Float.(cxy > 0.0) then 1.0 else if Float.(cxy < 0.0) then -1.0 else 0.0",
+    ),
+    (
+        "Polars centred paired opens its window on the wrong side for an even width",
+        "runtime/hto_rt_polars.py",
+        '    lo_side = "right" if w % 2 == 0 else "left"',
+        '    lo_side = "left" if w % 2 == 0 else "right"',
+    ),
+    (
+        "Polars centred paired misses an infinity in the first row of its window",
+        "runtime/hto_rt_polars.py",
+        "        if infinite[lo:hi].any():",
+        "        if infinite[lo + 1:hi].any():",
+    ),
+    (
+        "Polars paired takes a minimum count of one as one pair",
+        "runtime/hto_rt_polars.py",
+        "    least_n = 2 if least is None else max(2, int(least))",
+        "    least_n = 2 if least is None else int(least)",
+    ),
+    (
+        "OCaml Incremental paired keeps a row exactly one width old",
+        "runtime/hto_rt_incr.ml",
+        "      | Some (front_ts, _, _) -> Int64.(front_ts <= cutoff)",
+        "      | Some (front_ts, _, _) -> Int64.(front_ts < cutoff)",
+    ),
+    (
+        "OCaml Incremental paired only looks for an infinity in the first series",
+        "runtime/hto_rt_incr.ml",
+        "    if Float.is_inf x || Float.is_inf y",
+        "    if Float.is_inf x",
+    ),
+    (
+        "OCaml Incremental paired takes a minimum count of one as one pair",
+        "runtime/hto_rt_incr.ml",
+        "    | Some mc -> Int.max 2 mc",
+        "    | Some mc -> mc",
+    ),
+    (
+        "OCaml Incremental paired does not clip a correlation to [-1, 1]",
+        "runtime/hto_rt_incr.ml",
+        "          else Float.min 1.0 (Float.max (-1.0) (cxy /. Float.sqrt (cxx *. cyy)))",
+        "          else cxy /. Float.sqrt (cxx *. cyy) *. 1.0000001",
+    ),
 ]
 
 # Bugs in the scripts that only the real day can show. They are run when
@@ -3527,6 +3625,10 @@ BASELINE_CHECK = ("a fairer baseline", [sys.executable, "scripts/fair_baseline.p
 GEN_CHECK = ("generator differential", [sys.executable, "scripts/diff_gen.py", "1000", "0"])
 PACKAGE_CHECK = ("the package", [sys.executable, "scripts/check_package.py"])
 LEAK_CHECK = ("a leak that shipped", [sys.executable, "scripts/shipped_leak.py"])
+POLARS_CHECK = ("polars backend", [sys.executable, "scripts/check_polars_backend.py"])
+OCAML_INCR_CHECK = ("ocaml incremental", [sys.executable, "scripts/check_ocaml_panels.py", "--run"])
+POLARS_FILES = {"runtime/hto_rt_polars.py", "hitherto/emit_polars.py"}
+OCAML_INCR_FILES = {"runtime/hto_rt_incr.ml", "hitherto/emit_ocaml.py"}
 
 # Whether this pandas leaves anything behind in the spread of a window of
 # identical values. Version 3.0.5 does and 2.3.3 does not. Where it does
@@ -3613,6 +3715,10 @@ def try_bug(work, bug):
             checks = [LEAK_CHECK]
         elif rel in PACKAGE_FILES:
             checks = [PACKAGE_CHECK]
+        elif rel in POLARS_FILES:
+            checks = [POLARS_CHECK]
+        elif rel in OCAML_INCR_FILES:
+            checks = [OCAML_INCR_CHECK]
         elif rel == "scripts/demo.py":
             checks = [DEMO_CHECK]
         else:
@@ -3700,6 +3806,18 @@ def main():
         if run([sys.executable, "-c", GROUPED_SUM_PROBE], works[0])[0] != 0:
             bugs = [bug for bug in bugs if bug[0] != GROUPED_SUM_BUG]
             skipped.append("%s (this pandas adds a group up as the runtime does)" % GROUPED_SUM_BUG)
+        if run([sys.executable, "-c", "import polars"], works[0])[0] != 0:
+            kept, dropped = [], []
+            for bug in bugs:
+                (dropped if bug[1] in POLARS_FILES else kept).append(bug)
+            bugs = kept
+            skipped += ["%s (polars is not installed in this Python)" % bug[0] for bug in dropped]
+        if run(OCAML_INCR_CHECK[1], works[0])[0] != 0:
+            kept, dropped = [], []
+            for bug in bugs:
+                (dropped if bug[1] in OCAML_INCR_FILES else kept).append(bug)
+            bugs = kept
+            skipped += ["%s (OCaml Incremental check does not pass here: needs core + incremental)" % bug[0] for bug in dropped]
         if run(REAL_DATA_CHECK[1], works[0])[0] == 0:
             bugs += REAL_DATA_BUGS
         else:

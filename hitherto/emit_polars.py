@@ -113,6 +113,17 @@ def call(env, node):
             args[0],
             lambda s: 'hto_rt_polars.rolling(%s, %d, "%s", "%s", %s)' % (s, w_ns, mode, how, least),
         )
+    if f == "paired" and len(args) >= 5:
+        w_ns = emit.duration_value(known, args[2])
+        mode = emit.word(args[3])
+        how = emit.word(args[4])
+        least = emit.number(args[5].text) if len(args) == 6 and args[5].kind == "number" else "None"
+        return over2(
+            env,
+            args[0],
+            args[1],
+            lambda a, b: 'hto_rt_polars.paired(%s, %s, %d, "%s", "%s", %s)' % (a, b, w_ns, mode, how, least),
+        )
     if f == "bar" and len(args) >= 3:
         stamp = ', stamp="at_start"' if len(args) == 4 and emit.word(args[3]) == "at_start" else ""
         w_ns = emit.duration_value(known, args[1])

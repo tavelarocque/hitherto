@@ -97,6 +97,12 @@ jobs:
         run: python scripts/check_lint_extras.py
       - name: purged cross-validation (changed-test test)
         run: python scripts/check_purged_cv.py
+      - name: live top and across in the Python streaming backend
+        run: python scripts/check_stream_live.py
+      - name: C++20 backend, batch and stream
+        run: python scripts/check_cpp_backend.py
+      - name: C++20 live panels, push for push against the Python streaming backend
+        run: python scripts/check_cpp_live.py
 
   # What someone without OCaml gets: pip install, then compile and run.
   python-only:

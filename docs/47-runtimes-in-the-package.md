@@ -21,6 +21,14 @@ hitherto --backend ocaml features.hto -o features.ml
 cp "$(hitherto --runtime-dir)/hto_rt_incr.ml" .
 ```
 
+The OCaml code also needs Jane Street's `core` and `incremental` (`opam install core incremental`) and a dune file beside it that names them, as the repository's own OCaml checks write:
+
+```
+(executable
+ (name main)
+ (libraries core incremental))
+```
+
 The runtime and the generated code come from the same install, so they are always the same version.
 
 ## How it is checked
@@ -51,3 +59,7 @@ Six bugs were added to `scripts/planted_bugs.py` and routed to `scripts/check_pa
 
 - `hitherto --runtime-dir` is a flag of the Python command only. `htoc` has no backends other than pandas and does not have it.
 - The C++ and Rust builds in the check use one small program. The runtimes themselves are tested by `scripts/check_cpp_backend.py`, `scripts/check_cpp_live.py` and `scripts/check_ir_and_rust.py` against the repository copy, which step 2 shows is the same file.
+
+## Version 0.10.0
+
+Version 0.10.0 covers this, live `top` and `across` in the OCaml Incremental backend (docs/45) and in the C++20 backend (docs/46), CI runs for the Python live check, the C++20 checks and a build of the installed C++ runtime with g++, and every operator checked in Rust and C++20 with the nine fixes that came out of it (docs/48).

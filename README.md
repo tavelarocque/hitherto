@@ -542,7 +542,7 @@ LICENSE               MIT
 | `44-betas-that-come-late.md` | Why high-frequency betas of the 200 stocks are low (they follow the index late, which a Hayashi-Yoshida covariance does not fix), and a Dimson beta written with `paired` and `shift` |
 | `45-live-panels-in-ocaml.md` | Watermarks and live mode in the OCaml `Incremental` backend, releasing `top` and `across` bars on the same push as the Python streaming backend |
 | `46-live-panels-in-cpp.md` | Watermarks and live mode in the C++20 backend for panels and universes, releasing `top` and `across` bars on the same push as the Python streaming backend |
-| `47-runtimes-in-the-package.md` | `pip install hitherto` carries the C++, Rust and OCaml runtimes, `hitherto --runtime-dir` says where, and the install check builds C++ and Rust output against them |
+| `47-runtimes-in-the-package.md` | `pip install hitherto` carries the C++, Rust and OCaml runtimes, `hitherto --runtime-dir` says where, and the install check builds C++ and Rust output against them, and version 0.10.0 |
 | `48-every-operator-in-every-backend.md` | Every operator in Rust and C++20 and every `where`/`clip` mix in every backend checked against pandas, the nine bugs that turned up (centred windows, a repeated input in the streaming backend, `clip` with crossed bounds, names), and 40 planted bugs |
 
 ## Licence

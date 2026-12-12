@@ -1196,6 +1196,18 @@ def unary_math(x, op):
     raise ValueError("unknown math op %r" % (op,))
 
 
+def _symbol(arg, sym, panels):
+    """One argument of `where` or `clip` for one symbol: a panel's stream
+    for it, an empty stream if that panel does not have it, or the argument
+    itself if it is a stream or a number."""
+    if not isinstance(arg, dict):
+        return arg
+    if sym in arg:
+        return arg[sym]
+    some = next(s for p in panels for s in p.values())
+    return some.iloc[0:0]
+
+
 def clip(x, lo, hi):
     """Elementwise clip(x, lo, hi) supporting Num, Series, and Panel combinations."""
     if isinstance(x, dict) or isinstance(lo, dict) or isinstance(hi, dict):
@@ -1203,9 +1215,7 @@ def clip(x, lo, hi):
         keys = sorted(set().union(*(p.keys() for p in panels)))
         out = {}
         for k in keys:
-            xk = x[k] if isinstance(x, dict) and k in x else (x.iloc[0:0] if isinstance(x, dict) else x)
-            lok = lo[k] if isinstance(lo, dict) and k in lo else (lo.iloc[0:0] if isinstance(lo, dict) else lo)
-            hik = hi[k] if isinstance(hi, dict) and k in hi else (hi.iloc[0:0] if isinstance(hi, dict) else hi)
+            xk, lok, hik = (_symbol(a, k, panels) for a in (x, lo, hi))
             out[k] = clip(xk, lok, hik)
         return out
     if isinstance(x, pd.Series) or isinstance(lo, pd.Series) or isinstance(hi, pd.Series):
@@ -1217,10 +1227,16 @@ def clip(x, lo, hi):
         s_x, s_hi = s_x.align(s_hi, join="outer")
         s_lo, s_hi = s_lo.align(s_hi, join="outer")
         return s_x.clip(lower=s_lo, upper=s_hi)
+    # As Series.clip above: both bounds are compared with the value itself,
+    # the upper first, and a missing bound does not clip.
     xv, lov, hiv = float(x), float(lo), float(hi)
-    if xv != xv or lov != lov or hiv != hiv:
+    if xv != xv:
         return np.nan
-    return min(max(xv, lov), hiv)
+    if hiv == hiv and xv > hiv:
+        return hiv
+    if lov == lov and xv < lov:
+        return lov
+    return xv
 
 
 def cmp_op(a, b, op):
@@ -1266,9 +1282,7 @@ def where(cond, a, b):
         keys = sorted(set().union(*(p.keys() for p in panels)))
         out = {}
         for k in keys:
-            ck = cond[k] if isinstance(cond, dict) and k in cond else (cond.iloc[0:0] if isinstance(cond, dict) else cond)
-            ak = a[k] if isinstance(a, dict) and k in a else (a.iloc[0:0] if isinstance(a, dict) else a)
-            bk = b[k] if isinstance(b, dict) and k in b else (b.iloc[0:0] if isinstance(b, dict) else b)
+            ck, ak, bk = (_symbol(v, k, panels) for v in (cond, a, b))
             out[k] = where(ck, ak, bk)
         return out
     if isinstance(cond, pd.Series) or isinstance(a, pd.Series) or isinstance(b, pd.Series):

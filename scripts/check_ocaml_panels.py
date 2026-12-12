@@ -49,8 +49,8 @@ MANY_FEATURES = ("momentum", "imbalance", "excess", "relative", "vs_market", "st
 FILL_FEATURES = ("momentum", "imbalance")
 BETA_FEATURES = ("exposure", "residual", "fit")
 BETA_LAG_FEATURES = ("exposure", "same")
-PAIRED_STREAM_FEATURES = ("cov10", "corr10", "beta10", "cov5_4", "corr5_4", "beta5_4", "cov5_1")
-PAIRED_PANEL_FEATURES = ("pp_cov", "pp_corr", "pp_beta", "sp_beta", "sp_corr")
+PAIRED_STREAM_FEATURES = ("cov10", "corr10", "beta10", "cov5_4", "corr5_4", "beta5_4", "cov5_1", "self_ab", "clip_x")
+PAIRED_PANEL_FEATURES = ("pp_cov", "pp_corr", "pp_beta", "sp_beta", "sp_corr", "self_pp", "self_mul", "clip_p")
 TOL = 1e-9
 
 PAIRED_STREAM_SRC = """\
@@ -63,6 +63,8 @@ feature cov5_4  = paired(a, b, 5s, trailing, cov, 4)
 feature corr5_4 = paired(a, b, 5s, trailing, corr, 4)
 feature beta5_4 = paired(a, b, 5s, trailing, beta, 4)
 feature cov5_1  = paired(a, b, 5s, trailing, cov, 1)
+feature self_ab = a * a + fill(b, b) + paired(a, a, 5s, trailing, cov, 2)
+feature clip_x  = clip(a, 5.0, 3.0)
 """
 
 PAIRED_PANEL_SRC = """\
@@ -74,6 +76,9 @@ feature pp_corr = paired(p1, p2, 10s, trailing, corr, 3)
 feature pp_beta = paired(p1, p2, 10s, trailing, beta)
 feature sp_beta = paired(idx, p1, 10s, trailing, beta)
 feature sp_corr = paired(idx, p1, 10s, trailing, corr)
+feature self_pp = paired(p1, p1, 10s, trailing, cov)
+feature self_mul = p1 * p1 - fill(p2, p2)
+feature clip_p = clip(p1, 10000.0, 9999.9995)
 """
 
 DUNE_PROJECT = "(lang dune 3.0)\n(name hto_ocaml_panels)\n"
@@ -264,6 +269,8 @@ let replay_paired_stream dir in_name out_name =
     ; Paired_stream.corr5_4, Queue.create ()
     ; Paired_stream.beta5_4, Queue.create ()
     ; Paired_stream.cov5_1, Queue.create ()
+    ; Paired_stream.self_ab, Queue.create ()
+    ; Paired_stream.clip_x, Queue.create ()
     ]
   in
   let drain () =
@@ -308,6 +315,9 @@ let replay_paired_panel dir =
     ; "pp_beta", Paired_panel.pp_beta, Queue.create ()
     ; "sp_beta", Paired_panel.sp_beta, Queue.create ()
     ; "sp_corr", Paired_panel.sp_corr, Queue.create ()
+    ; "self_pp", Paired_panel.self_pp, Queue.create ()
+    ; "self_mul", Paired_panel.self_mul, Queue.create ()
+    ; "clip_p", Paired_panel.clip_p, Queue.create ()
     ]
   in
   let drain () =

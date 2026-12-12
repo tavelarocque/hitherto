@@ -125,6 +125,10 @@ feature sp_diff  = s_idx - p_mid
 feature pp_cov   = paired(p_mid, p_flow, 10s, trailing, cov, 2)
 feature sp_beta  = paired(s_idx, p_mid, 10s, trailing, beta, 2)
 feature u_across = across(p_mid, univ, demean)
+feature self_pp   = p_mid * p_mid - p_mid
+feature self_fill = fill(p_flow, p_flow) + ge(p_mid, p_mid)
+feature self_pair = paired(p_mid, p_mid, 10s, trailing, cov, 2)
+feature self_ss   = s_idx * s_idx + fill(s_idx, s_idx)
 """
 EXTRA_OPS_FEATURES = (
     "ewm_m",
@@ -139,7 +143,13 @@ EXTRA_OPS_FEATURES = (
     "pp_cov",
     "sp_beta",
     "u_across",
+    "self_pp",
+    "self_fill",
+    "self_pair",
+    "self_ss",
 )
+# Outputs of extra_ops that are streams; the rest are panels.
+EXTRA_OPS_STREAM_FEATURES = {"self_ss"}
 
 LIVE_MAIN_CPP = r'''
 #include <chrono>
@@ -374,20 +384,9 @@ static void replay_extra_ops(const std::string& dir, const std::string& in_name,
                              const std::string& out_name) {
   const auto events = read_events(dir + "/" + in_name);
   gen_extra_ops::StreamEngine eng(true);
-  std::vector<std::vector<TimedRow>> cols(12);
+  std::vector<std::vector<TimedRow>> cols(@EXTRA_COUNT@);
   auto drain = [&](std::int64_t idx) {
-    append_panel(cols[0], eng.ewm_m(), eng.symbols(), idx);
-    append_panel(cols[1], eng.ewm_s(), eng.symbols(), idx);
-    append_panel(cols[2], eng.z_exp(), eng.symbols(), idx);
-    append_panel(cols[3], eng.mm_exp(), eng.symbols(), idx);
-    append_panel(cols[4], eng.math_ops(), eng.symbols(), idx);
-    append_panel(cols[5], eng.cond_ops(), eng.symbols(), idx);
-    append_panel(cols[6], eng.fill_pp(), eng.symbols(), idx);
-    append_panel(cols[7], eng.fill_ps(), eng.symbols(), idx);
-    append_panel(cols[8], eng.sp_diff(), eng.symbols(), idx);
-    append_panel(cols[9], eng.pp_cov(), eng.symbols(), idx);
-    append_panel(cols[10], eng.sp_beta(), eng.symbols(), idx);
-    append_panel(cols[11], eng.u_across(), eng.symbols(), idx);
+@EXTRA_DRAIN@
   };
   for (std::size_t i = 0; i < events.size(); ++i) {
     const auto& e = events[i];
@@ -645,11 +644,15 @@ def python_live_extra(rows):
         else:
             eng.push_universe("univ", sym, t)
         for name, drained in eng.drain().items():
+            if name in EXTRA_OPS_STREAM_FEATURES:
+                drained = {"": drained}
             for s, rr in drained.items():
                 if rr:
                     out[name].setdefault(s, []).extend((rt, rv, idx) for rt, rv in rr)
     eng.flush()
     for name, drained in eng.drain().items():
+        if name in EXTRA_OPS_STREAM_FEATURES:
+            drained = {"": drained}
         for s, rr in drained.items():
             if rr:
                 out[name].setdefault(s, []).extend((rt, rv, -1) for rt, rv in rr)
@@ -722,7 +725,12 @@ def build_cpp_binary(cxx, tmp):
 
     main_cpp = os.path.join(tmp, "live_main.cpp")
     with open(main_cpp, "w", encoding="utf-8") as f:
-        f.write(LIVE_MAIN_CPP.lstrip())
+        drain = "\n".join(
+            ("    append_stream(cols[%d], eng.%s(), idx);" if name in EXTRA_OPS_STREAM_FEATURES
+             else "    append_panel(cols[%d], eng.%s(), eng.symbols(), idx);") % (i, name)
+            for i, name in enumerate(EXTRA_OPS_FEATURES))
+        f.write(LIVE_MAIN_CPP.lstrip().replace("@EXTRA_COUNT@", str(len(EXTRA_OPS_FEATURES)))
+                .replace("@EXTRA_DRAIN@", drain))
 
     exe = os.path.join(tmp, "live_main")
     subprocess.run(
@@ -880,6 +888,7 @@ def run_invented(cxx):
         eo_exp = hitherto.compile(EXTRA_OPS_SRC, name="extra_ops.hto", backend="pandas").run(
             mid=emid, flow=eflow, index=eindex, univ=euniv
         )["features"]
+        eo_exp = {f: ({"": eo_exp[f]} if f in EXTRA_OPS_STREAM_FEATURES else eo_exp[f]) for f in EXTRA_OPS_FEATURES}
         p_ep, n_eo = check_against("pandas extra_ops", strip_idx(eo_cc), eo_exp, EXTRA_OPS_FEATURES)
         assert not p_ep, f"extra_ops pandas diff: {p_ep[:5]}"
         eo_py = python_live_extra(erows)

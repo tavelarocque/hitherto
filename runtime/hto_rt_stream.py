@@ -89,7 +89,11 @@ class Node:
         self.wm = None  # latest finalized timestamp (int ns) or None
 
     def connect(self, child):
-        self.downstream.append(child)
+        # A node with the same source on both sides, as in `x * x`, connects
+        # to it twice. It is told of each event once, and handles it for
+        # every side that source is on.
+        if not any(c is child for c in self.downstream):
+            self.downstream.append(child)
         return child
 
     def _emit(self, ts_ns, val):
@@ -238,6 +242,18 @@ class UnaryMathNode(Node):
         self._emit(ts_ns, unary_math_scalar(val, self.op))
 
 
+def clip_value(v, lo, hi):
+    """clip as pandas' Series.clip does it: both bounds are compared with
+    the value itself, the upper first, and a missing bound does not clip."""
+    if _is_nan(v):
+        return NAN
+    if not _is_nan(hi) and v > hi:
+        return hi
+    if not _is_nan(lo) and v < lo:
+        return lo
+    return v
+
+
 class ClipScalarNode(Node):
     def __init__(self, lo, hi):
         super().__init__()
@@ -245,10 +261,7 @@ class ClipScalarNode(Node):
         self.hi = float(hi)
 
     def on_event(self, src, ts_ns, val):
-        if _is_nan(val) or _is_nan(self.lo) or _is_nan(self.hi):
-            self._emit(ts_ns, NAN)
-        else:
-            self._emit(ts_ns, min(max(val, self.lo), self.hi))
+        self._emit(ts_ns, clip_value(val, self.lo, self.hi))
 
 
 class WhereScalarNode(Node):
@@ -296,9 +309,11 @@ class WhereAlignNode(Node):
             limit = min(active_wms)
             ready = sorted(t for t in all_ts if t <= limit)
         for t in ready:
-            vc = self._bufs[self.c_src].pop(t, NAN)
-            va = self._bufs[self.a_src].pop(t, NAN) if self.a_src is not None else self.a_scalar
-            vb = self._bufs[self.b_src].pop(t, NAN) if self.b_src is not None else self.b_scalar
+            # Two or three of the arguments may be one source with one buffer.
+            vals = {s: buf.pop(t, NAN) for s, buf in self._bufs.items()}
+            vc = vals[self.c_src]
+            va = vals[self.a_src] if self.a_src is not None else self.a_scalar
+            vb = vals[self.b_src] if self.b_src is not None else self.b_scalar
             if _is_nan(vc):
                 self._emit(t, NAN)
             else:
@@ -998,7 +1013,11 @@ class PanelNode:
         self.wm = None
 
     def connect(self, child):
-        self.downstream.append(child)
+        # A node with the same source on both sides, as in `x * x`, connects
+        # to it twice. It is told of each event once, and handles it for
+        # every side that source is on.
+        if not any(c is child for c in self.downstream):
+            self.downstream.append(child)
         return child
 
     def _emit_sym(self, sym, ts_ns, val):
@@ -1259,7 +1278,11 @@ class UniverseNode:
         self.wm = None
 
     def connect(self, child):
-        self.downstream.append(child)
+        # A node with the same source on both sides, as in `x * x`, connects
+        # to it twice. It is told of each event once, and handles it for
+        # every side that source is on.
+        if not any(c is child for c in self.downstream):
+            self.downstream.append(child)
         return child
 
     def _emit_member(self, sym, ts_ns):
@@ -1574,7 +1597,7 @@ class BaseStreamEngine:
         """Return and clear all newly emitted rows for every feature."""
         return {name: sink.drain() for name, sink in self._feature_sinks.items()}
 
-    def replay(self, **inputs):
+    def replay(self, /, **inputs):
         """Feed batch inputs (pandas Series, dicts of Series, or lists of (ts_ns, val))
         in global chronological order tick-by-tick, flush, and return all emitted feature rows."""
         events = []  # (ts_ns, order_idx, kind, name, sym, val)

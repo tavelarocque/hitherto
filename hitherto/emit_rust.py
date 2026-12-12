@@ -20,8 +20,14 @@ def _rs_ident(name):
         "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct",
         "super", "trait", "true", "type", "unsafe", "use", "where", "while",
         "async", "await", "dyn",
+        # Reserved for the future, and refused as names all the same.
+        "abstract", "become", "box", "do", "final", "macro", "override", "priv",
+        "typeof", "unsized", "virtual", "yield", "try", "gen",
+        # Names of the prelude that `let` would read as a pattern, and the
+        # names the generated code itself uses.
+        "Some", "None", "Ok", "Err", "end_ts",
     }
-    if name in rust_kw or name.endswith("_"):
+    if name in rust_kw or name.endswith("_") or (name.startswith("v_") and name[2:].isdigit()):
         return "r_" + name
     return name
 
@@ -48,6 +54,18 @@ def _owned_type(kind):
 
 def _var(nid):
     return "v_%d" % nid
+
+
+def _emit_ternary_any(dst, fn, nodes):
+    """`where` or `clip` with a mix of numbers, streams and panels the fast
+    paths do not cover, through hto_rt::where_any / clip_any."""
+    if any(n.kind == "panel" for n in nodes):
+        tag = {"num": "PArg::Num(%s)", "stream": "PArg::Ser(&%s)", "panel": "PArg::Pan(&%s)"}
+        args = ", ".join("hto_rt::" + tag[n.kind] % _var(n.id) for n in nodes)
+        return "    let %s = hto_rt::ternary_panel([%s], hto_rt::%s);" % (dst, args, fn)
+    tag = {"num": "Arg::Num(%s)", "stream": "Arg::Ser(&%s)"}
+    args = ", ".join("hto_rt::" + tag[n.kind] % _var(n.id) for n in nodes)
+    return "    let %s = hto_rt::%s([%s]);" % (dst, fn, args)
 
 
 def _emit_pair(dst, l, r, body_expr, reads=False):
@@ -219,14 +237,16 @@ def _emit_node(node, nodes_by_id):
     if op == "clip":
         x, lo, hi = nodes_by_id[args[0]], nodes_by_id[args[1]], nodes_by_id[args[2]]
         if x.kind == "num" and lo.kind == "num" and hi.kind == "num":
-            return "    let %s: f64 = %s.max(%s).min(%s);" % (dst, _var(x.id), _var(lo.id), _var(hi.id))
+            return "    let %s: f64 = hto_rt::clip_value(%s, %s, %s);" % (dst, _var(x.id), _var(lo.id), _var(hi.id))
         if x.kind == "panel" and lo.kind == "num" and hi.kind == "num":
             return "    let %s = hto_rt::each(&%s, |s| hto_rt::clip_scalar(s, %s, %s));" % (
                 dst, _var(x.id), _var(lo.id), _var(hi.id)
             )
-        return "    let %s = hto_rt::clip_scalar(&%s, %s, %s);" % (
-            dst, _var(x.id), _var(lo.id), _var(hi.id)
-        )
+        if x.kind == "stream" and lo.kind == "num" and hi.kind == "num":
+            return "    let %s = hto_rt::clip_scalar(&%s, %s, %s);" % (
+                dst, _var(x.id), _var(lo.id), _var(hi.id)
+            )
+        return _emit_ternary_any(dst, "clip_any", (x, lo, hi))
 
     if op == "where":
         c, a, b = nodes_by_id[args[0]], nodes_by_id[args[1]], nodes_by_id[args[2]]
@@ -242,9 +262,11 @@ def _emit_node(node, nodes_by_id):
             return "    let %s = hto_rt::where_stream(&%s, &%s, &%s);" % (
                 dst, _var(c.id), _var(a.id), _var(b.id)
             )
-        return "    let %s = hto_rt::where_scalar(&%s, %s, %s);" % (
-            dst, _var(c.id), _var(a.id), _var(b.id)
-        )
+        if c.kind == "panel" and a.kind == "num" and b.kind == "num":
+            return "    let %s = hto_rt::each(&%s, |s| hto_rt::where_scalar(s, %s, %s));" % (
+                dst, _var(c.id), _var(a.id), _var(b.id)
+            )
+        return _emit_ternary_any(dst, "where_any", (c, a, b))
 
     if op == "fill":
         s, x = nodes_by_id[args[0]], nodes_by_id[args[1]]

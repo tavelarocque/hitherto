@@ -187,8 +187,8 @@ def _emit_panel_node(node, nodes_by_id):
 
     if op == "clip":
         x, lo, hi = nodes_by_id[args[0]], nodes_by_id[args[1]], nodes_by_id[args[2]]
-        if lo.kind != "num" or hi.kind != "num":
-            raise emit.Unchecked("OCaml Incremental backend only supports `clip` with number bounds")
+        if x.kind != "panel" or lo.kind != "num" or hi.kind != "num":
+            raise emit.Unchecked("OCaml Incremental backend only supports `clip` of a panel with number bounds")
         return "  let %s = %spanel_each ~flush %s (fun () -> %spass_wm (%sclip_scalar_step %s %s)) in" % (
             dst, _RT, _var(x.id), _RT, _RT, _var(lo.id), _var(hi.id)
         )
@@ -208,8 +208,8 @@ def _emit_panel_node(node, nodes_by_id):
 
     if op == "where":
         c, a, b = nodes_by_id[args[0]], nodes_by_id[args[1]], nodes_by_id[args[2]]
-        if a.kind != "num" or b.kind != "num":
-            raise emit.Unchecked("OCaml Incremental backend only supports `where` with number branches")
+        if c.kind != "panel" or a.kind != "num" or b.kind != "num":
+            raise emit.Unchecked("OCaml Incremental backend only supports `where` of a panel with number branches")
         return "  let %s = %spanel_each ~flush %s (fun () -> %spass_wm (%swhere_scalar_step %s %s)) in" % (
             dst, _RT, _var(c.id), _RT, _RT, _var(a.id), _var(b.id)
         )
@@ -345,6 +345,12 @@ def _emit_node(node, nodes_by_id):
 
     if op == "clip":
         x, lo, hi = nodes_by_id[args[0]], nodes_by_id[args[1]], nodes_by_id[args[2]]
+        if x.kind == "num" and lo.kind == "num" and hi.kind == "num":
+            return "  let %s = Hto_rt_incr.clip_value %s %s %s in" % (
+                dst, _var(x.id), _var(lo.id), _var(hi.id)
+            )
+        if x.kind != "stream" or lo.kind != "num" or hi.kind != "num":
+            raise emit.Unchecked("OCaml Incremental backend only supports `clip` of a stream with number bounds")
         return "  let %s = Hto_rt_incr.clip_scalar %s %s %s in" % (
             dst, _var(x.id), _var(lo.id), _var(hi.id)
         )
@@ -354,6 +360,8 @@ def _emit_node(node, nodes_by_id):
         l, r = nodes_by_id[args[0]], nodes_by_id[args[1]]
         if l.kind == "num" and r.kind == "num":
             return '  let %s = Hto_rt_incr.cmp_scalar %s %s "%s" in' % (dst, _var(l.id), _var(r.id), cop)
+        if l.kind != "num" and r.kind != "num":
+            raise emit.Unchecked("OCaml Incremental backend only compares a stream with a number")
         if r.kind == "num":
             return '  let %s = Hto_rt_incr.cmp_stream_scalar %s %s "%s" false in' % (
                 dst, _var(l.id), _var(r.id), cop
@@ -364,6 +372,12 @@ def _emit_node(node, nodes_by_id):
 
     if op == "where":
         c, a, b = nodes_by_id[args[0]], nodes_by_id[args[1]], nodes_by_id[args[2]]
+        if c.kind == "num" and a.kind == "num" and b.kind == "num":
+            return "  let %s = if Float.is_nan %s then Float.nan else if Float.( <> ) %s 0.0 then %s else %s in" % (
+                dst, _var(c.id), _var(c.id), _var(a.id), _var(b.id)
+            )
+        if c.kind != "stream" or a.kind != "num" or b.kind != "num":
+            raise emit.Unchecked("OCaml Incremental backend only supports `where` of a stream with number branches")
         return "  let %s = Hto_rt_incr.where_scalar %s %s %s in" % (
             dst, _var(c.id), _var(a.id), _var(b.id)
         )

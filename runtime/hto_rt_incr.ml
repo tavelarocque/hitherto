@@ -1096,16 +1096,23 @@ let unary_math (s : stream_sig Incr.t) (op : string) : stream_sig Incr.t =
   unary_node (pass_wm (unary_math_step op)) s
 ;;
 
+(* As pandas' Series.clip: both bounds are compared with the value itself,
+   the upper first, and a missing bound does not clip. *)
+let clip_value (v : float) (lo : float) (hi : float) : float =
+  if is_nan v
+  then Float.nan
+  else if (not (is_nan hi)) && Float.( > ) v hi
+  then hi
+  else if (not (is_nan lo)) && Float.( < ) v lo
+  then lo
+  else v
+;;
+
 let clip_scalar_step (lo : float) (hi : float) : event list -> event list =
   fun evs ->
        List.map evs ~f:(fun e ->
          let v = e.value in
-         let r =
-           if is_nan v || is_nan lo || is_nan hi
-           then Float.nan
-           else Float.min hi (Float.max lo v)
-         in
-         { e with value = r })
+         { e with value = clip_value v lo hi })
 ;;
 
 let clip_scalar (s : stream_sig Incr.t) (lo : float) (hi : float) : stream_sig Incr.t =

@@ -2661,6 +2661,247 @@ BUGS = [
         'history_[ent.b_pos].ts <= ta',
         'history_[ent.b_pos].ts < ta',
     ),
+    # --- every operator in Rust and C++20, where/clip mixes, names, same-source nodes ---
+    (
+        'Rust centred window closed on the left',
+        'runtime/hto_rt.rs',
+        '        while left < n_rows && s.ts[left] <= lo_t {',
+        '        while left < n_rows && s.ts[left] < lo_t {',
+    ),
+    (
+        'Rust clip applies the lower bound before the upper',
+        'runtime/hto_rt.rs',
+        '    } else if !hi.is_nan() && v > hi {\n        hi\n    } else if !lo.is_nan() && v < lo {\n        lo\n',
+        '    } else if !lo.is_nan() && v < lo {\n        lo\n    } else if !hi.is_nan() && v > hi {\n        hi\n',
+    ),
+    (
+        'Rust clip gives a missing value for a missing bound',
+        'runtime/hto_rt.rs',
+        '    } else if !hi.is_nan() && v > hi {',
+        '    } else if hi.is_nan() || v > hi {',
+    ),
+    (
+        "Rust where/clip spread a number over every time, not the first stream's",
+        'runtime/hto_rt.rs',
+        '                if reference.ts.binary_search(&t).is_ok() { *v } else { f64::NAN }',
+        '                *v',
+    ),
+    (
+        'Rust where with mixed arguments swaps its branches',
+        'runtime/hto_rt.rs',
+        '    ternary_any(args, |c, a, b| if c.is_nan() { f64::NAN } else if c != 0.0 { a } else { b })',
+        '    ternary_any(args, |c, a, b| if c.is_nan() { f64::NAN } else if c != 0.0 { b } else { a })',
+    ),
+    (
+        'Rust where/clip take a symbol a panel lacks as a missing number',
+        'runtime/hto_rt.rs',
+        '                PArg::Pan(p) => Arg::Ser(p.get(k).unwrap_or(&empty)),',
+        '                PArg::Pan(p) => p.get(k).map(Arg::Ser).unwrap_or(Arg::Num(f64::NAN)),',
+    ),
+    (
+        'Rust forward asof takes the row before an exact match',
+        'runtime/hto_rt.rs',
+        '            while j < b.len() && b.ts[j] < t {\n                j += 1;\n            }\n            val.push(if j < b.len() { b.val[j] } else { f64::NAN });',
+        '            while j < b.len() && b.ts[j] <= t {\n                j += 1;\n            }\n            val.push(if j < b.len() { b.val[j] } else { f64::NAN });',
+    ),
+    (
+        "Rust fill from a stream takes the other stream's next row",
+        'runtime/hto_rt.rs',
+        '        if j < b.len() && b.ts[j] == t {\n            val.push(b.val[j]);',
+        '        if j < b.len() && b.ts[j] >= t {\n            val.push(b.val[j]);',
+    ),
+    (
+        'Rust bar first gives the last value',
+        'runtime/hto_rt.rs',
+        '            "first" => first,\n            "last" => last,\n            _ => f64::NAN,\n        };',
+        '            "first" => last,\n            "last" => last,\n            _ => f64::NAN,\n        };',
+    ),
+    (
+        'Rust rolling first counts missing values towards its minimum',
+        'runtime/hto_rt.rs',
+        '            if !v.is_nan() {\n                if n == 0 { first = v; }\n                n += 1;\n            }',
+        '            if !v.is_nan() && n == 0 { first = v; }\n            n += 1;',
+    ),
+    (
+        "Rust full-sample minmax scales by the whole sample's mean",
+        'runtime/hto_rt.rs',
+        '        if lo < hi {\n            for (i, &v) in s.val.iter().enumerate() {\n                if !v.is_nan() { out[i] = (v - lo) / (hi - lo); }',
+        '        if lo < hi {\n            for (i, &v) in s.val.iter().enumerate() {\n                if !v.is_nan() { out[i] = (v - (lo + hi) / 2.0) / (hi - lo); }',
+    ),
+    (
+        'Rust full-sample zscore divides by n, not n - 1',
+        'runtime/hto_rt.rs',
+        '                let sd = (ss / ((valid.len() - 1) as f64)).sqrt();',
+        '                let sd = (ss / (valid.len() as f64)).sqrt();',
+    ),
+    (
+        "Rust ewm std decays the weights' squares once, not twice",
+        'runtime/hto_rt.rs',
+        '            w2 *= d * d;',
+        '            w2 *= d;',
+    ),
+    (
+        'Rust ever keeps a symbol that never had a value',
+        'runtime/hto_rt.rs',
+        '            let has = s.val.iter().any(|v| !v.is_nan());',
+        '            let has = !s.val.is_empty();',
+    ),
+    (
+        'Rust top breaks ties towards the later symbol',
+        'runtime/hto_rt.rs',
+        '            row.select_nth_unstable_by(n, |a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));',
+        '            row.select_nth_unstable_by(n, |a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));',
+    ),
+    (
+        'Rust across mean of identical values is not exactly that value',
+        'runtime/hto_rt.rs',
+        '            "mean" => if n == 0 { f64::NAN } else if lo == hi { lo } else { sum / (n as f64) },\n            _ => f64::NAN,\n        });',
+        '            "mean" => if n == 0 { f64::NAN } else { sum / (n as f64) },\n            _ => f64::NAN,\n        });',
+    ),
+    (
+        'Rust latest_revision keeps the first of two revisions known at the same moment',
+        'runtime/hto_rt.rs',
+        '        let replace = match by_event.get(&et) {\n            None => true,\n            Some(&(prev_k, _)) => kt >= prev_k,',
+        '        let replace = match by_event.get(&et) {\n            None => true,\n            Some(&(prev_k, _)) => kt > prev_k,',
+    ),
+    (
+        'Rust as_of keeps the first of two revisions known at the same moment',
+        'runtime/hto_rt.rs',
+        '            let replace = match known_by_event.get(&et) {\n                None => true,\n                Some(&(prev_k, _)) => kt >= prev_k,',
+        '            let replace = match known_by_event.get(&et) {\n                None => true,\n                Some(&(prev_k, _)) => kt > prev_k,',
+    ),
+    (
+        'Rust sign of zero is one',
+        'runtime/hto_rt.rs',
+        '        "sign" => if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 },',
+        '        "sign" => if v >= 0.0 { 1.0 } else { -1.0 },',
+    ),
+    (
+        'Rust ge is gt',
+        'runtime/hto_rt.rs',
+        '        "ge" => a >= b,',
+        '        "ge" => a > b,',
+    ),
+    (
+        'Rust generator writes a feature called `final` as is',
+        'hitherto/emit_rust.py',
+        '"abstract", "become", "box", "do", "final", "macro", "override", "priv",',
+        '"abstract", "become", "box", "do", "macro", "override", "priv",',
+    ),
+    (
+        'Rust generator writes an input called `None` as is',
+        'hitherto/emit_rust.py',
+        '        "Some", "None", "Ok", "Err", "end_ts",',
+        '        "Ok", "Err", "end_ts",',
+    ),
+    (
+        'Rust generator lowers clip of mixed arguments to where',
+        'hitherto/emit_rust.py',
+        '        return _emit_ternary_any(dst, "clip_any", (x, lo, hi))',
+        '        return _emit_ternary_any(dst, "where_any", (x, lo, hi))',
+    ),
+    (
+        'Rust generator swaps the branches of where on a panel with number branches',
+        'hitherto/emit_rust.py',
+        '            return "    let %s = hto_rt::each(&%s, |s| hto_rt::where_scalar(s, %s, %s));" % (\n                dst, _var(c.id), _var(a.id), _var(b.id)',
+        '            return "    let %s = hto_rt::each(&%s, |s| hto_rt::where_scalar(s, %s, %s));" % (\n                dst, _var(c.id), _var(b.id), _var(a.id)',
+    ),
+    (
+        'C++20 centred window closed on the left',
+        'runtime/hto_rt.hpp',
+        '    while (left < n_rows && s.ts[left] <= lo_t) ++left;',
+        '    while (left < n_rows && s.ts[left] < lo_t) ++left;',
+    ),
+    (
+        'C++20 clip applies the lower bound before the upper',
+        'runtime/hto_rt.hpp',
+        '  if (!is_nan(hi) && v > hi) return hi;\n  if (!is_nan(lo) && v < lo) return lo;',
+        '  if (!is_nan(lo) && v < lo) return lo;\n  if (!is_nan(hi) && v > hi) return hi;',
+    ),
+    (
+        "C++20 where/clip spread a number over every time, not the first stream's",
+        'runtime/hto_rt.hpp',
+        '    if (!a.s) return has(*reference, t) >= 0 ? a.num : kNaN;',
+        '    if (!a.s) return a.num;',
+    ),
+    (
+        "C++20 where/clip take the first panel's symbols only",
+        'runtime/hto_rt.hpp',
+        '  for (const Arg& a : args) if (a.p) for (const auto& kv : *a.p) keys.insert(kv.first);',
+        '  for (const Arg& a : args) if (a.p) { for (const auto& kv : *a.p) keys.insert(kv.first); break; }',
+    ),
+    (
+        'C++20 generator writes an input called `Output` as is',
+        'hitherto/emit_cpp.py',
+        '_CPP_GENERATED = frozenset({"Output", "StreamEngine"})',
+        '_CPP_GENERATED = frozenset({"StreamEngine"})',
+    ),
+    (
+        'C++20 generator lowers where on a stream with stream branches to number branches',
+        'hitherto/emit_cpp.py',
+        '        return _emit_ternary_any(dst, "where_any", (c, a, b))',
+        '        return "  auto %s = hto_rt::where_scalar(%s, %s, %s);" % (dst, _var(c.id), _var(a.id), _var(b.id))',
+    ),
+    (
+        'Python streaming node connected twice to one source hears each event twice',
+        'runtime/hto_rt_stream.py',
+        '        self.wm = None  # latest finalized timestamp (int ns) or None\n\n    def connect(self, child):\n        # A node with the same source on both sides, as in `x * x`, connects\n        # to it twice. It is told of each event once, and handles it for\n        # every side that source is on.\n        if not any(c is child for c in self.downstream):\n            self.downstream.append(child)',
+        '        self.wm = None  # latest finalized timestamp (int ns) or None\n\n    def connect(self, child):\n        self.downstream.append(child)',
+    ),
+    (
+        "Python streaming where pops a shared source's buffer once per argument",
+        'runtime/hto_rt_stream.py',
+        '            vals = {s: buf.pop(t, NAN) for s, buf in self._bufs.items()}\n            vc = vals[self.c_src]\n            va = vals[self.a_src] if self.a_src is not None else self.a_scalar\n            vb = vals[self.b_src] if self.b_src is not None else self.b_scalar',
+        '            vc = self._bufs[self.c_src].pop(t, NAN)\n            va = self._bufs[self.a_src].pop(t, NAN) if self.a_src is not None else self.a_scalar\n            vb = self._bufs[self.b_src].pop(t, NAN) if self.b_src is not None else self.b_scalar',
+    ),
+    (
+        'Python streaming clip applies the lower bound before the upper',
+        'runtime/hto_rt_stream.py',
+        '    if not _is_nan(hi) and v > hi:\n        return hi\n    if not _is_nan(lo) and v < lo:\n        return lo',
+        '    if not _is_nan(lo) and v < lo:\n        return lo\n    if not _is_nan(hi) and v > hi:\n        return hi',
+    ),
+    (
+        'Python streaming generator leaves an input called `engine` as is',
+        'hitherto/emit_stream.py',
+        'GENERATED_WORDS = ("hto_rt_stream", "StreamEngine", "run", "self", "engine", "features")',
+        'GENERATED_WORDS = ("hto_rt_stream", "StreamEngine", "run", "self", "features")',
+    ),
+    (
+        'Python streaming engine calls super(), which a feature called `super` hides',
+        'hitherto/emit_stream.py',
+        '    lines.append("        hto_rt_stream.BaseStreamEngine.__init__(self)")',
+        '    lines.append("        super().__init__()")',
+    ),
+    (
+        "Polars where/clip spread a number over every time, not the first stream's",
+        'runtime/hto_rt_polars.py',
+        '            return np.where(there, float(a), np.nan)',
+        '            return np.full(len(ts), float(a), dtype=np.float64)',
+    ),
+    (
+        'Polars clip with a missing lower bound clips to it',
+        'runtime/hto_rt_polars.py',
+        '    out = np.where(~np.isnan(lo) & (x < lo), lo, x)',
+        '    out = np.where(np.isnan(lo) | (x < lo), lo, x)',
+    ),
+    (
+        'Polars clip compares the upper bound with the value already clipped below',
+        'runtime/hto_rt_polars.py',
+        '    out = np.where(~np.isnan(hi) & (x > hi), hi, out)',
+        '    out = np.where(~np.isnan(hi) & (out > hi), hi, out)',
+    ),
+    (
+        'OCaml clip applies the lower bound before the upper',
+        'runtime/hto_rt_incr.ml',
+        '  else if (not (is_nan hi)) && Float.( > ) v hi\n  then hi\n  else if (not (is_nan lo)) && Float.( < ) v lo\n  then lo',
+        '  else if (not (is_nan lo)) && Float.( < ) v lo\n  then lo\n  else if (not (is_nan hi)) && Float.( > ) v hi\n  then hi',
+    ),
+    (
+        'Program.run takes `self` by name, so an input called `self` clashes',
+        'hitherto/api.py',
+        '    def run(self, /, *positional, **named):',
+        '    def run(self, *positional, **named):',
+    ),
 ]
 
 # Bugs in the scripts that only the real day can show. They are run when
@@ -3868,7 +4109,13 @@ CPP_LIVE_CHECK = ("cpp live", [sys.executable, "scripts/check_cpp_live.py"])
 CPP_BACKEND_CHECK = ("cpp backend", [sys.executable, "scripts/check_cpp_backend.py"])
 STREAM_LIVE_CHECK = ("stream live", [sys.executable, "scripts/check_stream_live.py"])
 STREAM_BACKEND_CHECK = ("stream backend", [sys.executable, "scripts/check_stream_backend.py"])
-STREAM_FILES = {"runtime/hto_rt_stream.py"}
+NATIVE_RUST_CHECK = ("native operators, Rust", [sys.executable, "scripts/check_native_operators.py", "--only", "rust"])
+NATIVE_CPP_CHECK = ("native operators, C++", [sys.executable, "scripts/check_native_operators.py", "--only", "cpp"])
+MIXES_CHECK = ("where and clip mixes", [sys.executable, "scripts/check_native_operators.py", "--only", "python"])
+RUST_CHECK = ("rust backend", [sys.executable, "scripts/check_ir_and_rust.py"])
+NAMES_CHECK = ("names", [sys.executable, "scripts/check_names.py"])
+RUST_FILES = {"runtime/hto_rt.rs", "hitherto/emit_rust.py"}
+STREAM_FILES = {"runtime/hto_rt_stream.py", "hitherto/emit_stream.py"}
 POLARS_FILES = {"runtime/hto_rt_polars.py", "hitherto/emit_polars.py"}
 OCAML_INCR_FILES = {"runtime/hto_rt_incr.ml", "hitherto/emit_ocaml.py"}
 CPP_LIVE_FILES = {"runtime/hto_rt.hpp", "hitherto/emit_cpp.py"}
@@ -3957,15 +4204,17 @@ def try_bug(work, bug):
         elif rel in LEAK_FILES:
             checks = [LEAK_CHECK]
         elif rel in PACKAGE_FILES:
-            checks = [PACKAGE_CHECK]
+            checks = [PACKAGE_CHECK, NAMES_CHECK]
         elif rel in POLARS_FILES:
-            checks = [POLARS_CHECK]
+            checks = [POLARS_CHECK, MIXES_CHECK]
         elif rel in STREAM_FILES:
-            checks = [STREAM_LIVE_CHECK, STREAM_BACKEND_CHECK]
+            checks = [STREAM_LIVE_CHECK, STREAM_BACKEND_CHECK, MIXES_CHECK, NAMES_CHECK]
+        elif rel in RUST_FILES:
+            checks = [NATIVE_RUST_CHECK, RUST_CHECK, NAMES_CHECK]
         elif rel in OCAML_INCR_FILES:
             checks = [OCAML_INCR_CHECK, OCAML_INCR_LIVE_CHECK]
         elif rel in CPP_LIVE_FILES:
-            checks = [CPP_LIVE_CHECK, CPP_BACKEND_CHECK]
+            checks = [CPP_LIVE_CHECK, CPP_BACKEND_CHECK, NATIVE_CPP_CHECK, NAMES_CHECK]
         elif rel == "scripts/demo.py":
             checks = [DEMO_CHECK]
         else:
@@ -4041,7 +4290,7 @@ def main():
         if code != 0:
             print("the unmodified copy does not build:\n" + out)
             return 2
-        for name, cmd in CHECKS + [DEMO_CHECK, PACKAGE_CHECK, LEAK_CHECK]:
+        for name, cmd in CHECKS + [DEMO_CHECK, PACKAGE_CHECK, LEAK_CHECK, NAMES_CHECK, MIXES_CHECK]:
             if run(cmd, works[0])[0] != 0:
                 print("the unmodified copy fails its own %s" % name)
                 return 2
@@ -4071,6 +4320,18 @@ def main():
                 (dropped if bug[1] in CPP_LIVE_FILES else kept).append(bug)
             bugs = kept
             skipped += ["%s (C++20 live check does not pass here: needs a C++20 compiler)" % bug[0] for bug in dropped]
+        if run(NATIVE_RUST_CHECK[1], works[0])[0] != 0 or run(RUST_CHECK[1], works[0])[0] != 0:
+            kept, dropped = [], []
+            for bug in bugs:
+                (dropped if bug[1] in RUST_FILES else kept).append(bug)
+            bugs = kept
+            skipped += ["%s (the Rust checks do not pass here: they need rustc)" % bug[0] for bug in dropped]
+        if run(NATIVE_CPP_CHECK[1], works[0])[0] != 0:
+            kept, dropped = [], []
+            for bug in bugs:
+                (dropped if bug[1] in CPP_LIVE_FILES else kept).append(bug)
+            bugs = kept
+            skipped += ["%s (the C++20 operator check does not pass here)" % bug[0] for bug in dropped]
         if run(REAL_DATA_CHECK[1], works[0])[0] == 0:
             bugs += REAL_DATA_BUGS
         else:

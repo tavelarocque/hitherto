@@ -37,8 +37,14 @@ _CPP_KW = frozenset({
 })
 
 
+# Names the generated header itself uses.
+_CPP_GENERATED = frozenset({"Output", "StreamEngine"})
+
+
 def _cpp_ident(name):
-    if name in _CPP_KW or name.endswith("_"):
+    if name in _CPP_KW or name in _CPP_GENERATED or name.endswith("_") or (
+        name.startswith("v_") and name[2:].isdigit()
+    ):
         return "v_" + name
     return name
 
@@ -76,6 +82,16 @@ def _f64(val):
 
 def _i64(val):
     return "INT64_C(%d)" % val
+
+
+def _emit_ternary_any(dst, fn, nodes):
+    """`where` or `clip` with a mix of numbers, streams and panels the fast
+    paths do not cover, through hto_rt::where_any / clip_any."""
+    tag = {"num": "hto_rt::num_arg(%s)", "stream": "hto_rt::ser_arg(%s)", "panel": "hto_rt::pan_arg(%s)"}
+    args = ", ".join(tag[n.kind] % _var(n.id) for n in nodes)
+    if any(n.kind == "panel" for n in nodes):
+        return "  auto %s = hto_rt::ternary_panel({%s}, hto_rt::%s);" % (dst, args, fn)
+    return "  auto %s = hto_rt::%s({%s});" % (dst, fn, args)
 
 
 def _emit_pair(dst, l, r, body_expr, reads=False):
@@ -272,15 +288,17 @@ def _emit_batch_node(node, nodes_by_id):
     if op == "clip":
         x, lo, hi = nodes_by_id[args[0]], nodes_by_id[args[1]], nodes_by_id[args[2]]
         if x.kind == "num" and lo.kind == "num" and hi.kind == "num":
-            return "  const double %s = std::min(%s, std::max(%s, %s));" % (
-                dst, _var(hi.id), _var(lo.id), _var(x.id)
+            return "  const double %s = hto_rt::clip_value(%s, %s, %s);" % (
+                dst, _var(x.id), _var(lo.id), _var(hi.id)
             )
         if x.kind == "panel" and lo.kind == "num" and hi.kind == "num":
             return (
                 "  auto %s = hto_rt::each(%s, [&](const hto_rt::Stream& s) { return hto_rt::clip_scalar(s, %s, %s); });"
                 % (dst, _var(x.id), _var(lo.id), _var(hi.id))
             )
-        return "  auto %s = hto_rt::clip_scalar(%s, %s, %s);" % (dst, _var(x.id), _var(lo.id), _var(hi.id))
+        if x.kind == "stream" and lo.kind == "num" and hi.kind == "num":
+            return "  auto %s = hto_rt::clip_scalar(%s, %s, %s);" % (dst, _var(x.id), _var(lo.id), _var(hi.id))
+        return _emit_ternary_any(dst, "clip_any", (x, lo, hi))
 
     if op == "where":
         c, a, b = nodes_by_id[args[0]], nodes_by_id[args[1]], nodes_by_id[args[2]]
@@ -295,7 +313,9 @@ def _emit_batch_node(node, nodes_by_id):
                 "  auto %s = hto_rt::each(%s, [&](const hto_rt::Stream& s) { return hto_rt::where_scalar(s, %s, %s); });"
                 % (dst, _var(c.id), _var(a.id), _var(b.id))
             )
-        return "  auto %s = hto_rt::where_scalar(%s, %s, %s);" % (dst, _var(c.id), _var(a.id), _var(b.id))
+        if c.kind == "stream" and a.kind == "num" and b.kind == "num":
+            return "  auto %s = hto_rt::where_scalar(%s, %s, %s);" % (dst, _var(c.id), _var(a.id), _var(b.id))
+        return _emit_ternary_any(dst, "where_any", (c, a, b))
 
     if op == "fill":
         s, x = nodes_by_id[args[0]], nodes_by_id[args[1]]
@@ -395,8 +415,8 @@ def _emit_stream_engine(ir_causal):
                     nid, args[0], args[1], attrs["op"]
                 ))
             elif op == "clip":
-                step_lines.append("    s_%d_ = std::min(s_%d_, std::max(s_%d_, s_%d_));" % (
-                    nid, args[2], args[1], args[0]
+                step_lines.append("    s_%d_ = hto_rt::clip_value(s_%d_, s_%d_, s_%d_);" % (
+                    nid, args[0], args[1], args[2]
                 ))
             elif op == "where":
                 step_lines.append("    s_%d_ = hto_rt::is_nan(s_%d_) ? hto_rt::kNaN : (s_%d_ != 0.0 ? s_%d_ : s_%d_);" % (
@@ -670,8 +690,8 @@ def _emit_panel_stream_engine(ir_causal):
                 )
             elif op == "clip":
                 ctor_body.append(
-                    "    s_%d_ = std::min(s_%d_, std::max(s_%d_, s_%d_));"
-                    % (nid, args[2], args[1], args[0])
+                    "    s_%d_ = hto_rt::clip_value(s_%d_, s_%d_, s_%d_);"
+                    % (nid, args[0], args[1], args[2])
                 )
             elif op == "where":
                 ctor_body.append(

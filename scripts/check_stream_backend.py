@@ -290,6 +290,48 @@ def check_paired():
     _compare_outputs("paired_panel.hto", q_pd.run(mid=panel, index=index), q_st.run(mid=panel, index=index))
 
 
+SAME_SOURCE = """\
+input mid   : Panel[event, lag 0ms]
+input index : Stream[event, lag 0ms]
+let s = bar(index, 1s, last)
+let p = bar(mid, 1s, last)
+feature ss_add   = s + s
+feature ss_fill  = fill(s, s) - asof(s, s)
+feature ss_cmp   = ge(s, s) + paired(s, s, 5s, trailing, corr, 2)
+feature ss_where = where(gt(s, 4000.0), s, s) + where(s, s, 1.0)
+feature pp_add   = p * p - p
+feature pp_fill  = fill(p, p) + asof(p, p)
+feature pp_pair  = paired(p, p, 5s, trailing, cov, 2) + gt(p, p)
+feature pp_mean  = across(p + p, present(p), mean)
+feature s_clip   = clip(s, 4001.0, 3999.0)
+feature p_clip   = clip(p, 100.2, 99.8)
+"""
+
+
+def check_same_source():
+    """Operations whose two sides are one series, as in `x * x`. A node
+    connected twice to one source was told of each event twice, which
+    gave every row of `s + s` twice and a missing value for `where(c, s, s)`.
+    With them, `clip` with bounds that cross, which pandas' Series.clip
+    settles by testing the upper bound first."""
+    base = pd.Timestamp("2026-01-05 14:30:00", tz="UTC")
+    rng = __import__("random").Random(5)
+    panel = {}
+    for k, (start, stop) in {"A": (0, 300), "B": (50, 300), "C": (0, 150)}.items():
+        seconds = sorted(rng.sample(range(start * 4, stop * 4), (stop - start)))
+        level, values = 100.0, []
+        for _ in seconds:
+            level += rng.gauss(0, 0.3)
+            values.append(level)
+        panel[k] = pd.Series(values, index=pd.DatetimeIndex([base + pd.Timedelta(x * 250, unit="ms") for x in seconds]))
+    seconds = sorted(rng.sample(range(0, 1200), 400))
+    index = pd.Series([4000 + rng.gauss(0, 5) for _ in seconds],
+                      index=pd.DatetimeIndex([base + pd.Timedelta(x * 250, unit="ms") for x in seconds]))
+    q_pd = hitherto.compile(SAME_SOURCE, name="same_source.hto", backend="pandas")
+    q_st = hitherto.compile(SAME_SOURCE, name="same_source.hto", backend="stream")
+    _compare_outputs("same_source.hto", q_pd.run(mid=panel, index=index), q_st.run(mid=panel, index=index))
+
+
 def check_live_causality():
     mid, flow = _make_single_stock_data()
     prog = hitherto.compile_file(os.path.join(ROOT, "examples", "pipeline_fill.hto"), backend="stream")
@@ -358,11 +400,12 @@ def main():
     check_panel_and_universe_parity()
     check_extra_operators()
     check_paired()
+    check_same_source()
     check_live_causality()
     check_zero_dependency()
     print(
         "hitherto --backend stream verified: %d examples compiled + CLI passed, %d leak programs refused identically, "
-        "exact row-for-row pandas parity on single-stock, panel/universe, ewm/zscore/minmax/shifted-lead and paired pipelines, "
+        "exact row-for-row pandas parity on single-stock, panel/universe, ewm/zscore/minmax/shifted-lead, paired and same-source pipelines, "
         "live causality and zero-dependency execution passed"
         % (n_examples, n_leaks)
     )

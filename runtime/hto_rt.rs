@@ -736,14 +736,17 @@ pub fn rolling(s: &Stream, width_ns: i64, mode: &str, how: &str, min_count: Opti
         }
         return Stream { ts: s.ts.clone(), val: out };
     }
-    let half = width_ns / 2;
+    // As pandas: the window of a row at t is (t - w/2, t + w/2], open on the
+    // left, the odd nanosecond of an odd width on the left (as in paired).
+    let left_half = (width_ns / 2) + (width_ns & 1);
+    let right_half = width_ns / 2;
     let mut left = 0usize;
     let mut right = 0usize;
     for i in 0..n_rows {
         let t = s.ts[i];
-        let lo_t = t - half;
-        let hi_t = t + half;
-        while left < n_rows && s.ts[left] < lo_t {
+        let lo_t = t - left_half;
+        let hi_t = t + right_half;
+        while left < n_rows && s.ts[left] <= lo_t {
             left += 1;
         }
         while right < n_rows && s.ts[right] <= hi_t {
@@ -1678,11 +1681,24 @@ pub fn unary_math(s: &Stream, op: &str) -> Stream {
     }
 }
 
-pub fn clip_scalar(s: &Stream, lo: f64, hi: f64) -> Stream {
-    Stream {
-        ts: s.ts.clone(),
-        val: s.val.iter().map(|&v| if v.is_nan() || lo.is_nan() || hi.is_nan() { f64::NAN } else { v.max(lo).min(hi) }).collect(),
+// clip as pandas' Series.clip does it: both bounds are compared with the
+// value itself, the upper first, and a missing bound does not clip. When
+// the bounds cross, a value above the upper bound gets the upper bound and
+// any other value below the lower bound gets the lower bound.
+pub fn clip_value(v: f64, lo: f64, hi: f64) -> f64 {
+    if v.is_nan() {
+        f64::NAN
+    } else if !hi.is_nan() && v > hi {
+        hi
+    } else if !lo.is_nan() && v < lo {
+        lo
+    } else {
+        v
     }
+}
+
+pub fn clip_scalar(s: &Stream, lo: f64, hi: f64) -> Stream {
+    Stream { ts: s.ts.clone(), val: s.val.iter().map(|&v| clip_value(v, lo, hi)).collect() }
 }
 
 pub fn cmp_scalar(a: f64, b: f64, op: &str) -> f64 {
@@ -1758,4 +1774,78 @@ pub fn where_stream(cond: &Stream, a: &Stream, b: &Stream) -> Stream {
         }
     }
     Stream { ts, val }
+}
+
+// `where` and `clip` with any mix of numbers, streams and panels, as the
+// pandas runtime does them: a number is spread over the times of the first
+// stream among the three arguments, then the three are lined up on every
+// time any of them has, a missing value where one has no row. A panel is
+// taken symbol by symbol over the symbols of all its panels, an empty
+// stream standing in for a symbol a panel does not have.
+#[derive(Clone, Copy)]
+pub enum Arg<'a> {
+    Num(f64),
+    Ser(&'a Stream),
+}
+
+#[derive(Clone, Copy)]
+pub enum PArg<'a> {
+    Num(f64),
+    Ser(&'a Stream),
+    Pan(&'a Panel),
+}
+
+fn ternary_any(args: [Arg; 3], f: impl Fn(f64, f64, f64) -> f64) -> Stream {
+    let reference = args
+        .iter()
+        .find_map(|a| if let Arg::Ser(s) = a { Some(*s) } else { None })
+        .expect("where/clip needs at least one stream");
+    let mut all_ts: BTreeSet<i64> = BTreeSet::new();
+    for a in &args {
+        if let Arg::Ser(s) = a {
+            all_ts.extend(s.ts.iter().copied());
+        }
+    }
+    let ts: Vec<i64> = all_ts.into_iter().collect();
+    let at = |a: &Arg, t: i64| -> f64 {
+        match a {
+            Arg::Num(v) => {
+                if reference.ts.binary_search(&t).is_ok() { *v } else { f64::NAN }
+            }
+            Arg::Ser(s) => s.ts.binary_search(&t).map(|i| s.val[i]).unwrap_or(f64::NAN),
+        }
+    };
+    let val = ts.iter().map(|&t| f(at(&args[0], t), at(&args[1], t), at(&args[2], t))).collect();
+    Stream { ts, val }
+}
+
+pub fn where_any(args: [Arg; 3]) -> Stream {
+    ternary_any(args, |c, a, b| if c.is_nan() { f64::NAN } else if c != 0.0 { a } else { b })
+}
+
+pub fn clip_any(args: [Arg; 3]) -> Stream {
+    ternary_any(args, clip_value)
+}
+
+pub fn ternary_panel(args: [PArg; 3], f: fn([Arg; 3]) -> Stream) -> Panel {
+    let mut keys: BTreeSet<&String> = BTreeSet::new();
+    for a in &args {
+        if let PArg::Pan(p) = a {
+            keys.extend(p.keys());
+        }
+    }
+    let empty = Stream::empty();
+    let mut out = Panel::new();
+    for k in keys {
+        let mut sym = [Arg::Num(f64::NAN); 3];
+        for i in 0..3 {
+            sym[i] = match args[i] {
+                PArg::Num(v) => Arg::Num(v),
+                PArg::Ser(s) => Arg::Ser(s),
+                PArg::Pan(p) => Arg::Ser(p.get(k).unwrap_or(&empty)),
+            };
+        }
+        out.insert(k.clone(), f(sym));
+    }
+    out
 }

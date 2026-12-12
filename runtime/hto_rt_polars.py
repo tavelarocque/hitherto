@@ -977,6 +977,31 @@ def unary_math(x, op):
     raise ValueError("unknown math op %r" % (op,))
 
 
+def _aligner(ts, reference):
+    """Lines a stream or a number up on the times `ts`, as the pandas
+    runtime does in `where` and `clip`: a number is spread over the times
+    of `reference`, the first stream among the arguments, and is missing
+    at the others."""
+    there = np.zeros(len(ts), dtype=bool)
+    there[np.searchsorted(ts, _ts_ns(reference))] = True
+
+    def align(a):
+        if not isinstance(a, pl.DataFrame):
+            return np.where(there, float(a), np.nan)
+        out = np.full(len(ts), np.nan, dtype=np.float64)
+        out[np.searchsorted(ts, _ts_ns(a))] = _vals(a)
+        return out
+    return align
+
+
+def _clip_arrays(x, lo, hi):
+    """clip as pandas' Series.clip does it: both bounds are compared with
+    the value itself, the upper first, and a missing bound does not clip."""
+    out = np.where(~np.isnan(lo) & (x < lo), lo, x)
+    out = np.where(~np.isnan(hi) & (x > hi), hi, out)
+    return np.where(np.isnan(x), np.nan, out)
+
+
 def clip(x, lo, hi):
     if isinstance(x, dict) or isinstance(lo, dict) or isinstance(hi, dict):
         panels = [a for a in (x, lo, hi) if isinstance(a, dict)]
@@ -989,27 +1014,15 @@ def clip(x, lo, hi):
             out[k] = clip(xk, lok, hik)
         return out
     if isinstance(x, pl.DataFrame) and not isinstance(lo, pl.DataFrame) and not isinstance(hi, pl.DataFrame):
-        arr = _vals(x)
-        lv, hv = float(lo), float(hi)
-        if lv != lv or hv != hv:
-            return _from_arrays(_ts_ns(x), np.full(len(arr), np.nan, dtype=np.float64))
-        return _from_arrays(_ts_ns(x), np.clip(arr, lv, hv))
+        n = len(_vals(x))
+        return _from_arrays(_ts_ns(x), _clip_arrays(_vals(x), np.full(n, float(lo)), np.full(n, float(hi))))
     if not isinstance(x, pl.DataFrame) and not isinstance(lo, pl.DataFrame) and not isinstance(hi, pl.DataFrame):
-        xv, lv, hv = float(x), float(lo), float(hi)
-        if xv != xv or lv != lv or hv != hv:
-            return float("nan")
-        return min(max(xv, lv), hv)
+        return float(_clip_arrays(np.array([float(x)]), np.array([float(lo)]), np.array([float(hi)]))[0])
     # General multi-stream clip: align timestamps
     dfs = [a for a in (x, lo, hi) if isinstance(a, pl.DataFrame)]
     ts = np.unique(np.concatenate([_ts_ns(d) for d in dfs]))
-    def _align(a):
-        if not isinstance(a, pl.DataFrame):
-            return np.full(len(ts), float(a), dtype=np.float64)
-        out = np.full(len(ts), np.nan, dtype=np.float64)
-        pos = np.searchsorted(ts, _ts_ns(a))
-        out[pos] = _vals(a)
-        return out
-    return _from_arrays(ts, np.clip(_align(x), _align(lo), _align(hi)))
+    _align = _aligner(ts, dfs[0])
+    return _from_arrays(ts, _clip_arrays(_align(x), _align(lo), _align(hi)))
 
 
 def cmp_op(a, b, op):
@@ -1051,11 +1064,6 @@ def where(cond, a, b):
         vc = float(cond)
         return float("nan") if vc != vc else (float(a) if vc != 0.0 else float(b))
     ts = np.unique(np.concatenate([_ts_ns(d) for d in dfs]))
-    def _align(x):
-        if not isinstance(x, pl.DataFrame):
-            return np.full(len(ts), float(x), dtype=np.float64)
-        out = np.full(len(ts), np.nan, dtype=np.float64)
-        out[np.searchsorted(ts, _ts_ns(x))] = _vals(x)
-        return out
+    _align = _aligner(ts, dfs[0])
     vc, va, vb = _align(cond), _align(a), _align(b)
     return _from_arrays(ts, np.where(np.isnan(vc), np.nan, np.where(vc != 0.0, va, vb)))

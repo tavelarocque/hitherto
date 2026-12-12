@@ -103,6 +103,10 @@ jobs:
         run: python scripts/check_cpp_backend.py
       - name: C++20 live panels, push for push against the Python streaming backend
         run: python scripts/check_cpp_live.py
+      - name: every operator in Rust and C++20, and where and clip with every mix of arguments
+        run: python scripts/check_native_operators.py
+      - name: keywords and generated names as inputs and features, in every backend
+        run: python scripts/check_names.py
 
   # What someone without OCaml gets: pip install, then compile and run.
   python-only:

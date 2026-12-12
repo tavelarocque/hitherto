@@ -751,13 +751,16 @@ inline Stream rolling(const Stream& s, std::int64_t width_ns, std::string_view m
     return out;
   }
 
-  const std::int64_t half = width_ns / 2;
+  // As pandas: the window of a row at t is (t - w/2, t + w/2], open on the
+  // left, the odd nanosecond of an odd width on the left (as in paired).
+  const std::int64_t left_half = (width_ns / 2) + (width_ns & 1);
+  const std::int64_t right_half = width_ns / 2;
   std::size_t left = 0, right = 0;
   for (std::size_t i = 0; i < n_rows; ++i) {
     const std::int64_t t = s.ts[i];
-    const std::int64_t lo_t = t - half;
-    const std::int64_t hi_t = t + half;
-    while (left < n_rows && s.ts[left] < lo_t) ++left;
+    const std::int64_t lo_t = t - left_half;
+    const std::int64_t hi_t = t + right_half;
+    while (left < n_rows && s.ts[left] <= lo_t) ++left;
     while (right < n_rows && s.ts[right] <= hi_t) ++right;
     out.val.push_back(slice_agg(s.val.data() + left, right - left, how, min_count));
   }
@@ -1665,13 +1668,24 @@ inline Stream unary_math(const Stream& s, std::string_view op) {
   return out;
 }
 
+// clip as pandas' Series.clip does it: both bounds are compared with the
+// value itself, the upper first, and a missing bound does not clip. When
+// the bounds cross, a value above the upper bound gets the upper bound and
+// any other value below the lower bound gets the lower bound.
+inline double clip_value(double v, double lo, double hi) noexcept {
+  if (is_nan(v)) return kNaN;
+  if (!is_nan(hi) && v > hi) return hi;
+  if (!is_nan(lo) && v < lo) return lo;
+  return v;
+}
+
 inline Stream clip_scalar(const Stream& s, double lo, double hi) {
   Stream out;
   out.ts = s.ts;
   out.val.resize(s.val.size());
   for (std::size_t i = 0; i < s.val.size(); ++i) {
     const double v = s.val[i];
-    out.val[i] = (is_nan(v) || is_nan(lo) || is_nan(hi)) ? kNaN : std::min(hi, std::max(lo, v));
+    out.val[i] = clip_value(v, lo, hi);
   }
   return out;
 }
@@ -1755,6 +1769,72 @@ inline Stream where_stream(const Stream& cond, const Stream& a, const Stream& b)
     if (is_nan(vc)) out.val.push_back(kNaN);
     else if (vc != 0.0) out.val.push_back(lookup(a, t));
     else out.val.push_back(lookup(b, t));
+  }
+  return out;
+}
+
+// `where` and `clip` with any mix of numbers, streams and panels, as the
+// pandas runtime does them: a number is spread over the times of the first
+// stream among the three arguments, then the three are lined up on every
+// time any of them has, a missing value where one has no row. A panel is
+// taken symbol by symbol over the symbols of all its panels, an empty
+// stream standing in for a symbol a panel does not have.
+struct Arg {
+  const Stream* s = nullptr;  // null for a number
+  double num = kNaN;
+  const Panel* p = nullptr;   // only in ternary_panel
+};
+inline Arg num_arg(double v) { Arg a; a.num = v; return a; }
+inline Arg ser_arg(const Stream& s) { Arg a; a.s = &s; return a; }
+inline Arg pan_arg(const Panel& p) { Arg a; a.p = &p; return a; }
+
+template <class F>
+inline Stream ternary_any(const Arg (&args)[3], F&& f) {
+  const Stream* reference = nullptr;
+  for (const Arg& a : args) if (a.s && !reference) reference = a.s;
+  if (!reference) throw std::invalid_argument("where/clip needs at least one stream");
+  std::set<std::int64_t> all_ts;
+  for (const Arg& a : args) if (a.s) all_ts.insert(a.s->ts.begin(), a.s->ts.end());
+  auto has = [](const Stream& s, std::int64_t t) -> std::ptrdiff_t {
+    auto it = std::lower_bound(s.ts.begin(), s.ts.end(), t);
+    return (it != s.ts.end() && *it == t) ? (it - s.ts.begin()) : -1;
+  };
+  auto at = [&](const Arg& a, std::int64_t t) -> double {
+    if (!a.s) return has(*reference, t) >= 0 ? a.num : kNaN;
+    const auto i = has(*a.s, t);
+    return i >= 0 ? a.s->val[static_cast<std::size_t>(i)] : kNaN;
+  };
+  Stream out;
+  out.ts.assign(all_ts.begin(), all_ts.end());
+  out.val.reserve(out.ts.size());
+  for (std::int64_t t : out.ts) out.val.push_back(f(at(args[0], t), at(args[1], t), at(args[2], t)));
+  return out;
+}
+
+inline Stream where_any(const Arg (&args)[3]) {
+  return ternary_any(args, [](double c, double a, double b) { return is_nan(c) ? kNaN : (c != 0.0 ? a : b); });
+}
+
+inline Stream clip_any(const Arg (&args)[3]) {
+  return ternary_any(args, [](double x, double lo, double hi) { return clip_value(x, lo, hi); });
+}
+
+inline Panel ternary_panel(const Arg (&args)[3], Stream (*f)(const Arg (&)[3])) {
+  std::set<std::string> keys;
+  for (const Arg& a : args) if (a.p) for (const auto& kv : *a.p) keys.insert(kv.first);
+  const Stream empty;
+  Panel out;
+  for (const std::string& k : keys) {
+    Arg sym[3];
+    for (int i = 0; i < 3; ++i) {
+      sym[i] = args[i];
+      if (args[i].p) {
+        auto it = args[i].p->find(k);
+        sym[i].p = nullptr;
+        sym[i].s = it != args[i].p->end() ? &it->second : &empty;
+      }
+    }
+    out.emplace(k, f(sym));
   }
   return out;
 }
@@ -2786,7 +2866,7 @@ inline void map_clip_scalar(const Batch& in, double lo, double hi, Batch& out) {
   out.reserve(in.size());
   for (const Event& e : in) {
     const double v = e.value;
-    out.push_back({e.ts, (is_nan(v) || is_nan(lo) || is_nan(hi)) ? kNaN : std::min(hi, std::max(lo, v))});
+    out.push_back({e.ts, clip_value(v, lo, hi)});
   }
 }
 
@@ -3021,7 +3101,7 @@ inline void map_stream_clip_scalar(const StreamSignal& in, double lo, double hi,
   for (const Event& e : in.rows) {
     const double v = e.value;
     out.rows.push_back(
-        {e.ts, (is_nan(v) || is_nan(lo) || is_nan(hi)) ? kNaN : std::min(hi, std::max(lo, v))});
+        {e.ts, clip_value(v, lo, hi)});
   }
   note_stream_events(cur_wm, out.rows);
   out.wm = advance_wm(cur_wm, in.wm);
@@ -3103,7 +3183,7 @@ inline void map_panel_clip_scalar(const PanelSignal& in, double lo, double hi, P
   for (const PanelEvent& e : in.rows) {
     const double v = e.value;
     out.rows.push_back({e.sym, e.ts,
-                        (is_nan(v) || is_nan(lo) || is_nan(hi)) ? kNaN : std::min(hi, std::max(lo, v))});
+                        clip_value(v, lo, hi)});
   }
   out.wm = advance_wm(cur_wm, in.wm);
 }

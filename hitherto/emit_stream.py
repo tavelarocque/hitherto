@@ -13,7 +13,7 @@ import os
 from . import checker, emit, lexer, parser
 from .version import VERSION
 
-GENERATED_WORDS = ("hto_rt_stream", "StreamEngine", "run", "self")
+GENERATED_WORDS = ("hto_rt_stream", "StreamEngine", "run", "self", "engine", "features")
 
 
 def py_name(name):
@@ -350,7 +350,7 @@ def program(source, checked):
     init_sig = ", ".join(["self"] + scalar_params)
     lines.append("class StreamEngine(hto_rt_stream.BaseStreamEngine):")
     lines.append("    def __init__(%s):" % init_sig)
-    lines.append("        super().__init__()")
+    lines.append("        hto_rt_stream.BaseStreamEngine.__init__(self)")
     lines += builder.lines
     lines.append("")
     lines.append("")

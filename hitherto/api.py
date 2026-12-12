@@ -177,7 +177,7 @@ class Program:
             self._function = namespace["run"]
         return self._namespace
 
-    def stream(self, **scalars):
+    def stream(self, /, **scalars):
         """Instantiate a live `StreamEngine` for programs compiled with `backend='stream'`."""
         if self.backend != "stream":
             raise TypeError("Program.stream() requires backend='stream', got %r" % (self.backend,))
@@ -187,7 +187,7 @@ class Program:
         return "<hitherto.Program %s: %d inputs, %d features, %d labels>" % (
             self.name, len(self.inputs), len(self.features), len(self.labels))
 
-    def run(self, *positional, **named):
+    def run(self, /, *positional, **named):
         """Run the program. Inputs are given by position, in the order
         they were declared, or by the names they have in the program. A
         stream is a pandas Series indexed by timestamps, a panel a dict

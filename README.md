@@ -294,7 +294,7 @@ The compiler was built in twenty steps, and each step had to pass the same four 
 
 **The promise itself.** The generated Python is compared with a reference interpreter that uses no pandas. Then every program is run twice, on two data sets that agree on everything available by a cut time and differ after it, and every output row the type checker says was known by then must be identical. To show that test can fail, outputs that are late by design are also treated as features, and their leak must show. For programs with many stocks, the second data set also changes which stocks there are after the cut: a stock may stop, carry on, come back or appear for the first time, and a whole panel may stop.
 
-**Planted bugs.** 619 deliberate bugs, each applied to a copy of the repository: in both compilers, the runtimes, the package, the real-data scripts, the demo and the two measurements. Every one must be caught by at least one check, one of them only on pandas 3.1 or later, where it changes anything. On the last full run all 595 that could run were caught; the other 24 need a single-stock day exported from an ITCH tape, which that machine did not have.
+**Planted bugs.** 659 deliberate bugs, each applied to a copy of the repository: in both compilers, the runtimes, the package, the real-data scripts, the demo and the two measurements. Every one must be caught by at least one check, one of them only on pandas 3.1 or later, where it changes anything. On the last full run all 635 that could run were caught; the other 24 need a single-stock day exported from an ITCH tape, which that machine did not have.
 
 It has also been run on real data: three symbol-days from NASDAQ TotalView-ITCH, from Apple down to the median stock by trading activity. On each, the compiled output was compared with a hand-written pandas version and with the reference interpreter on every row. Real data found things invented data had not, and `docs/12-one-real-day.md` and `docs/13-thin-stocks.md` describe them.
 
@@ -363,6 +363,8 @@ python3 scripts/check_package.py    # the Python command line and functions, and
 python3 scripts/check_without_ocaml.py   # what works with no htoc at all; the only check that needs none
 python3 scripts/check_ocaml_live.py # live watermarks, top and across in OCaml Incremental (needs core + incremental)
 python3 scripts/check_cpp_live.py   # live watermarks, top and across in C++20 (needs clang++ or g++)
+python3 scripts/check_native_operators.py  # every operator in Rust and C++20, where/clip mixes everywhere (needs rustc)
+python3 scripts/check_names.py      # keywords and generated names as inputs and features, in every backend
 python3 scripts/planted_bugs.py --first   # deliberate bugs the tests must catch; about half an hour
 python3 scripts/demo_synthetic.py   # the original target program on invented data
 ```
@@ -477,6 +479,9 @@ scripts/bench_market_beta_real_day.py  market_beta.hto in Rust and C++ on real s
 scripts/check_beta_real_day_backends.py  the two beta programs in Polars and OCaml on real stocks
 scripts/check_ocaml_live.py  live watermarks, top and across in OCaml Incremental, push-for-push against Python stream
 scripts/check_cpp_live.py  live watermarks, top and across in C++20, push-for-push against Python stream
+scripts/check_native_operators.py  every operator in Rust and C++20 against pandas, and where/clip with every
+                      mix of numbers, streams and panels in Rust, C++20, Polars and the Python streaming backend
+scripts/check_names.py  every keyword and generated name, as an input and as a feature, in every backend
 scripts/demo_universe.py  what a list of stocks made with hindsight knows
 scripts/fair_baseline.py  the same at looser tests, with a second route and an interval
 scripts/shipped_leak.py  the leak of four published strategies, measured on invented days
@@ -538,6 +543,7 @@ LICENSE               MIT
 | `45-live-panels-in-ocaml.md` | Watermarks and live mode in the OCaml `Incremental` backend, releasing `top` and `across` bars on the same push as the Python streaming backend |
 | `46-live-panels-in-cpp.md` | Watermarks and live mode in the C++20 backend for panels and universes, releasing `top` and `across` bars on the same push as the Python streaming backend |
 | `47-runtimes-in-the-package.md` | `pip install hitherto` carries the C++, Rust and OCaml runtimes, `hitherto --runtime-dir` says where, and the install check builds C++ and Rust output against them |
+| `48-every-operator-in-every-backend.md` | Every operator in Rust and C++20 and every `where`/`clip` mix in every backend checked against pandas, the nine bugs that turned up (centred windows, a repeated input in the streaming backend, `clip` with crossed bounds, names), and 40 planted bugs |
 
 ## Licence
 

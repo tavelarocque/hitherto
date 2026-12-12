@@ -294,7 +294,7 @@ The compiler was built in twenty steps, and each step had to pass the same four 
 
 **The promise itself.** The generated Python is compared with a reference interpreter that uses no pandas. Then every program is run twice, on two data sets that agree on everything available by a cut time and differ after it, and every output row the type checker says was known by then must be identical. To show that test can fail, outputs that are late by design are also treated as features, and their leak must show. For programs with many stocks, the second data set also changes which stocks there are after the cut: a stock may stop, carry on, come back or appear for the first time, and a whole panel may stop.
 
-**Planted bugs.** 659 deliberate bugs, each applied to a copy of the repository: in both compilers, the runtimes, the package, the real-data scripts, the demo and the two measurements. Every one must be caught by at least one check, one of them only on pandas 3.1 or later, where it changes anything. On the last full run all 635 that could run were caught; the other 24 need a single-stock day exported from an ITCH tape, which that machine did not have.
+**Planted bugs.** 677 deliberate bugs, each applied to a copy of the repository: in both compilers, the runtimes, the package, the real-data scripts, the demo and the two measurements. Every one must be caught by at least one check, one of them only on pandas 3.1 or later, where it changes anything. On the last full run all 653 that could run were caught; the other 24 need a single-stock day exported from an ITCH tape, which that machine did not have.
 
 It has also been run on real data: three symbol-days from NASDAQ TotalView-ITCH, from Apple down to the median stock by trading activity. On each, the compiled output was compared with a hand-written pandas version and with the reference interpreter on every row. Real data found things invented data had not, and `docs/12-one-real-day.md` and `docs/13-thin-stocks.md` describe them.
 
@@ -311,6 +311,8 @@ The OCaml backend also compiles programs over many stocks (`scripts/check_ocaml_
 Compiled to C++20 (`--backend cpp`, `g++ -O3`) and linked with `itchbook`'s `FastBook` order book (`scripts/bench_cpp_itchbook.py`), `examples/pipeline_fill.hto` runs as a `StreamEngine` fed from the book's executions: on an invented one-symbol workload of 1,000,010 book messages, book and features together took 27.1 ns per message and the engine alone 22.8 ns per event, on one Linux machine. Against pandas on the same 500,000 events, `imbalance` is identical to the bit on 1,502 rows and `momentum` is within 1.41e-15 relative on 1,503 rows, with no missing-value differences. The workload is not a replay of a real ITCH day; `docs/37-cpp-backend-and-itchbook-bridge.md` says what it is.
 
 The C++20 backend also emits a live watermark-driven `StreamEngine` for panel and universe programs (`scripts/check_cpp_live.py`, `docs/46-live-panels-in-cpp.md`). Across the four invented panels, 98.9% to 99.3% of `relative`, `strength` and `vs_market` rows are released before flush (median lag 0.20 s), matching pandas within 1e-9 relative and releasing every row on the exact same push as `runtime/hto_rt_stream.py`. On the real 200-stock day (529,667 input rows, Apple Clang 21.0.0 `-O2`), all 26,856,582 feature rows match pandas within 1e-9 relative, 100.0% of cross-sectional rows are released before flush, the first 20,000 real inputs match Python streaming push-for-push across 221,446 feature rows, and compute-only replay takes 1.39 s best of three (2,617.8 ns/event with interned symbol IDs; 2,672.3 ns/event with `string_view` lookups).
+
+The Rust backend emits the same live `StreamEngine`, ported operator by operator from the C++ one, for causal programs of streams, panels and universes (`scripts/check_rust_live.py`, `docs/49-live-panels-in-rust.md`). It replays the same four programs with the same checks: every row matches pandas within 1e-9 relative and comes out on the same push as `runtime/hto_rt_stream.py`. On the real 200-stock day all 26,856,582 feature rows match pandas, every cross-sectional row comes out before the end of the day, and compute-only replay takes 1.13 s best of three (2,134.9 ns/event with interned symbol IDs, rustc 1.100.1 `-O` on an Apple M-series Mac, where the C++20 engine took 2,680.6 ns/event in the same run).
 
 All of this was measured on one Linux machine with OCaml 4.14.1 and pandas 3.0.5. The tests of the generated code, on invented and real data, were repeated on pandas 2.3.3 and 3.1.1.
 
@@ -332,7 +334,7 @@ Programs with many stocks have run on one real day: the 200-stock check runs in 
 
 A universe built from the whole sample is refused in a feature. That is the only kind of survivorship caught. Which symbols a panel holds comes from the data and is outside the checker: a file of survivors gives a panel of survivors, and a universe input with a false declared lag is believed.
 
-Adding a bar up in the runtime costs time. On two million rows that step takes 0.2 to 0.4 seconds where pandas alone takes 0.03, and the day of 200 stocks runs in 8.3 seconds where it ran in 6.9. Trailing rolling sums, means and spreads are worked out from each window's own rows (docs/41), so their last bits do not depend on data before the window; that costs about 45% on the 200-stock day. Centred windows are still pandas' own, `paired` ones included. The OCaml Incremental backend only compiles causal trailing windows (for both `rolling` and `paired`) and refuses centred ones in features. Live mode in the Python streaming, OCaml Incremental and C++20 backends requires rows to arrive in non-decreasing time order across all inputs and refuses out-of-order rows.
+Adding a bar up in the runtime costs time. On two million rows that step takes 0.2 to 0.4 seconds where pandas alone takes 0.03, and the day of 200 stocks runs in 8.3 seconds where it ran in 6.9. Trailing rolling sums, means and spreads are worked out from each window's own rows (docs/41), so their last bits do not depend on data before the window; that costs about 45% on the 200-stock day. Centred windows are still pandas' own, `paired` ones included. The OCaml Incremental backend only compiles causal trailing windows (for both `rolling` and `paired`) and refuses centred ones in features. Live mode in the Python streaming, OCaml Incremental, C++20 and Rust backends requires rows to arrive in non-decreasing time order across all inputs and refuses out-of-order rows.
 
 How far a series reaches is worked out in 64-bit arithmetic that wraps round, in both generators. Two shifts of 292 years each would give a wrong moment. No run can reach it, since pandas refuses the first of those shifts with an overflow error.
 
@@ -363,8 +365,9 @@ python3 scripts/check_package.py    # the Python command line and functions, and
 python3 scripts/check_without_ocaml.py   # what works with no htoc at all; the only check that needs none
 python3 scripts/check_ocaml_live.py # live watermarks, top and across in OCaml Incremental (needs core + incremental)
 python3 scripts/check_cpp_live.py   # live watermarks, top and across in C++20 (needs clang++ or g++)
+python3 scripts/check_rust_live.py  # live watermarks, top and across in Rust (needs rustc)
 python3 scripts/check_native_operators.py  # every operator in Rust and C++20, where/clip mixes everywhere (needs rustc)
-python3 scripts/check_names.py      # keywords and generated names as inputs and features, in every backend
+python3 scripts/check_names.py      # keywords and generated names as inputs, numbers and features, in every backend
 python3 scripts/planted_bugs.py --first   # deliberate bugs the tests must catch; about half an hour
 python3 scripts/demo_synthetic.py   # the original target program on invented data
 ```
@@ -479,9 +482,10 @@ scripts/bench_market_beta_real_day.py  market_beta.hto in Rust and C++ on real s
 scripts/check_beta_real_day_backends.py  the two beta programs in Polars and OCaml on real stocks
 scripts/check_ocaml_live.py  live watermarks, top and across in OCaml Incremental, push-for-push against Python stream
 scripts/check_cpp_live.py  live watermarks, top and across in C++20, push-for-push against Python stream
+scripts/check_rust_live.py  live watermarks, top and across in Rust, push-for-push against Python stream
 scripts/check_native_operators.py  every operator in Rust and C++20 against pandas, and where/clip with every
                       mix of numbers, streams and panels in Rust, C++20, Polars and the Python streaming backend
-scripts/check_names.py  every keyword and generated name, as an input and as a feature, in every backend
+scripts/check_names.py  every keyword and generated name, as an input, a number and a feature, in every backend
 scripts/demo_universe.py  what a list of stocks made with hindsight knows
 scripts/fair_baseline.py  the same at looser tests, with a second route and an interval
 scripts/shipped_leak.py  the leak of four published strategies, measured on invented days
@@ -544,6 +548,7 @@ LICENSE               MIT
 | `46-live-panels-in-cpp.md` | Watermarks and live mode in the C++20 backend for panels and universes, releasing `top` and `across` bars on the same push as the Python streaming backend |
 | `47-runtimes-in-the-package.md` | `pip install hitherto` carries the C++, Rust and OCaml runtimes, `hitherto --runtime-dir` says where, and the install check builds C++ and Rust output against them, and version 0.10.0 |
 | `48-every-operator-in-every-backend.md` | Every operator in Rust and C++20 and every `where`/`clip` mix in every backend checked against pandas, the nine bugs that turned up (centred windows, a repeated input in the streaming backend, `clip` with crossed bounds, names), and 40 planted bugs |
+| `49-live-panels-in-rust.md` | A live `StreamEngine` in the Rust backend, ported from the C++20 one, releasing `top` and `across` bars on the same push as the Python streaming backend, and a gap in the C++ check it found |
 
 ## Licence
 

@@ -18,7 +18,7 @@ Now:
 
 For panel and universe programs, `hitherto_gen::StreamEngine` provides:
 
-- `explicit StreamEngine(bool live = false)` (or `StreamEngine(double p1, ..., bool live = false)` when the program has `Num` inputs).
+- `explicit StreamEngine(bool is_live_ = false)` (or `StreamEngine(double p1, ..., bool is_live_ = false)` when the program has `Num` inputs; the flag was called `live` until a number input of that name clashed with it, docs/49).
 - `set_live(bool)` and `live()` to control live mode.
 - `intern(std::string_view)` returning an integer `hto_rt::live::SymId`, plus `symbol_name(SymId)` and `symbols()`.
 - `push_<stream>(std::int64_t ts, double value)` for stream inputs.

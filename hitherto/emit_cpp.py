@@ -618,7 +618,7 @@ def _emit_panel_stream_engine(ir_causal):
         "  std::int64_t max_ts_ = std::numeric_limits<std::int64_t>::min();",
         "  bool flushed_ = false;",
     ]
-    ctor_inits = ["live_(live)"]
+    ctor_inits = ["live_(is_live_)"]
     ctor_body = []
     step_lines = []
 
@@ -917,9 +917,9 @@ def _emit_panel_stream_engine(ir_causal):
         " public:",
     ]
     if num_inputs:
-        ctor_params = ", ".join(["double %s" % n for n, _ in num_inputs] + ["bool live = false"])
+        ctor_params = ", ".join(["double %s" % n for n, _ in num_inputs] + ["bool is_live_ = false"])
     else:
-        ctor_params = "bool live = false"
+        ctor_params = "bool is_live_ = false"
     if ctor_body:
         lines.append("  explicit StreamEngine(%s) : %s {" % (ctor_params, ", ".join(ctor_inits)))
         lines.extend(ctor_body)

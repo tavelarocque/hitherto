@@ -92,6 +92,10 @@ feature cnt_now        = across(p_end, u_now, count)
 feature moved_both     = across(shift(p_end, 1s), u_prev, demean)
 feature asof_shifted   = asof(p_end, shift(index, 2s))
 feature hold_none_wm   = across(p_end + p_idx_shift, u_now, demean)
+# A bar of a plain stream stamped at its start passes on the start of the
+# last bar it closed. The right side's row comes a bar early and must wait
+# for that watermark before it can go out alone.
+feature idx_start      = shift(bar(index, 1s, last, at_start), 1s) - shift(bar(index, 1s, first), 1s)
 """
 LIVE_OPS_FEATURES = (
     "top_at_start",
@@ -102,8 +106,9 @@ LIVE_OPS_FEATURES = (
     "moved_both",
     "asof_shifted",
     "hold_none_wm",
+    "idx_start",
 )
-LIVE_OPS_STREAM_FEATURES = {"stream_at_start", "sum_prev_p", "cnt_now"}
+LIVE_OPS_STREAM_FEATURES = {"stream_at_start", "sum_prev_p", "cnt_now", "idx_start"}
 
 EXTRA_OPS_SRC = """\
 input mid   : Panel[event, lag 0ms]
@@ -356,7 +361,7 @@ static void replay_live_ops(const std::string& dir, const std::string& in_name,
                             const std::string& out_name) {
   const auto events = read_events(dir + "/" + in_name);
   gen_live_ops::StreamEngine eng(true);
-  std::vector<std::vector<TimedRow>> cols(8);
+  std::vector<std::vector<TimedRow>> cols(9);
   auto drain = [&](std::int64_t idx) {
     append_panel(cols[0], eng.top_at_start(), eng.symbols(), idx);
     append_stream(cols[1], eng.stream_at_start(), idx);
@@ -366,6 +371,7 @@ static void replay_live_ops(const std::string& dir, const std::string& in_name,
     append_panel(cols[5], eng.moved_both(), eng.symbols(), idx);
     append_panel(cols[6], eng.asof_shifted(), eng.symbols(), idx);
     append_panel(cols[7], eng.hold_none_wm(), eng.symbols(), idx);
+    append_stream(cols[8], eng.idx_start(), idx);
   };
   for (std::size_t i = 0; i < events.size(); ++i) {
     const auto& e = events[i];
@@ -765,7 +771,10 @@ def compute_clock_and_wm(rows):
     return clocks, wms
 
 
-def run_invented(cxx):
+def run_invented(cxx, build=build_cpp_binary, backend="C++20", banner=None):
+    """Replays the invented panels through the binary `build(tool, tmp)`
+    makes. scripts/check_rust_live.py passes its own."""
+    banner = banner or compiler_banner(cxx)
     with tempfile.TemporaryDirectory(prefix="hto-cpp-live-") as tmp:
         seed_data = {}
         for seed in ALL_SEEDS:
@@ -795,7 +804,7 @@ def run_invented(cxx):
         erows = ordered_extra(emid, eflow, eindex, euniv)
         write_panel_events(os.path.join(tmp, "extra_ops_events.bin"), erows)
 
-        exe = build_cpp_binary(cxx, tmp)
+        exe = build(cxx, tmp)
         subprocess.run([exe, tmp, "invented"], cwd=tmp, check=True)
 
         totals = {name: [0, 0] for name in CROSS}
@@ -901,9 +910,9 @@ def run_invented(cxx):
         )
 
     print(
-        "C++20 live verified (%s): pandas parity + exact push-index parity with Python stream "
+        "%s live verified (%s): pandas parity + exact push-index parity with Python stream "
         "on %d many_stocks seeds (one with shared timestamps), market_beta, live_ops, and extra_ops"
-        % (compiler_banner(cxx), len(ALL_SEEDS))
+        % (backend, banner, len(ALL_SEEDS))
     )
     return 0
 
@@ -931,18 +940,19 @@ def load_real_day():
     return mid, flow, index
 
 
-def run_real_day(cxx, py_limit=20000):
+def run_real_day(cxx, py_limit=20000, build=build_cpp_binary, backend="C++20", banner=None):
+    banner = banner or compiler_banner(cxx)
     if not os.path.exists(os.path.join(REAL_DATA_DIR, "mid.parquet")):
         print("real-day skipped: demo/data/panels/2020-01-30/ not present")
         return 2
 
     mid, flow, index = load_real_day()
     rows = ordered_many(mid, flow, index)
-    print(f"real day 2020-01-30: {len(mid)} symbols, {len(rows):,} input rows ({compiler_banner(cxx)})")
+    print(f"real day 2020-01-30: {len(mid)} symbols, {len(rows):,} input rows ({banner})")
 
     with tempfile.TemporaryDirectory(prefix="hto-cpp-live-real-") as tmp:
         write_panel_events(os.path.join(tmp, "real_events.bin"), rows)
-        exe = build_cpp_binary(cxx, tmp)
+        exe = build(cxx, tmp)
 
         subprocess.run([exe, tmp, "real", "bench"], cwd=tmp, check=True)
         cc_timed = read_timed_out(os.path.join(tmp, "real_out.bin"), MANY_FEATURES)
@@ -958,7 +968,7 @@ def run_real_day(cxx, py_limit=20000):
                 print("DIFF", p)
             print(f"REAL-DAY PANDAS CHECK FAILED: {len(problems)} differences")
             return 1
-        print(f"  full day: {n_rows:,} C++20 live feature rows match pandas within {TOL:g} relative (pandas {pd_secs:.2f}s)")
+        print(f"  full day: {n_rows:,} {backend} live feature rows match pandas within {TOL:g} relative (pandas {pd_secs:.2f}s)")
 
         clocks, wms = compute_clock_and_wm(rows)
         for name in CROSS:
@@ -1004,7 +1014,7 @@ def run_real_day(cxx, py_limit=20000):
         )
 
     print(
-        f"C++20 real-day live verified ({compiler_banner(cxx)}): {n_rows:,} feature rows across {len(mid)} stocks "
+        f"{backend} real-day live verified ({banner}): {n_rows:,} feature rows across {len(mid)} stocks "
         f"match pandas, and {n_slice:,} rows on {len(slice_rows):,} real inputs match Python stream push-for-push"
     )
     return 0

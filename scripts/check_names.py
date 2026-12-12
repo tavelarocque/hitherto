@@ -67,7 +67,12 @@ def programs(names):
                       for i, n in enumerate(names))
     features = "input px : Stream[event, lag 0ms]\nlet b = bar(px, 2s, last)\n"
     features += "".join(f"feature {n} = rolling(b, 4s, trailing, mean) + {i}.0\n" for i, n in enumerate(names))
-    return {"as_inputs": inputs, "as_features": features}
+    # Every name a number input too, which the engines take in their
+    # constructors beside a flag of their own.
+    numbers = "input px : Stream[event, lag 0ms]\nlet r = rolling(px, 2s, trailing, sum)\n"
+    numbers += "".join(f"input {n} : Num\n" for n in names)
+    numbers += "".join(f"feature f_{i} = r * {n}\n" for i, n in enumerate(names))
+    return {"as_inputs": inputs, "as_features": features, "as_numbers": numbers}
 
 
 def frame(series):
@@ -111,12 +116,13 @@ def main():
         shutil.copy2(os.path.join(ROOT, "runtime", "hto_rt.rs"), os.path.join(tmp, "hto_rt.rs"))
         for label, src in programs(names).items():
             prog_inputs = hitherto.compile(src, name=f"{label}.hto").inputs
-            values = {n: px for n in prog_inputs}
+            values = {n: (px if label != "as_numbers" or n == "px" else 1.5) for n in prog_inputs}
             ref = hitherto.compile(src, name=f"{label}.hto").run(**values)["features"]
             for backend in backends:
                 try:
                     prog = hitherto.compile(src, name=f"{label}.hto", backend=backend)
-                    given = {k: frame(v) for k, v in values.items()} if backend == "polars" else values
+                    given = ({k: frame(v) if isinstance(v, pd.Series) else v for k, v in values.items()}
+                             if backend == "polars" else values)
                     out = prog.run(**given)["features"]
                 except Exception as e:  # noqa: BLE001
                     problems.append(f"{backend} {label}: {type(e).__name__}: {str(e)[:200]}")

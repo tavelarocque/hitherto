@@ -2902,6 +2902,115 @@ BUGS = [
         '    def run(self, /, *positional, **named):',
         '    def run(self, *positional, **named):',
     ),
+    # --- the Rust live engine ---
+    (
+        'Rust live: a bar stamped at its start passes on the end-of-bar watermark',
+        'runtime/hto_rt.rs',
+        '                } else if self.acc.has_last {\n                    wm_candidate = Some(self.acc.last_end + off);',
+        '                } else if self.acc.has_last {\n                    wm_candidate = Some(self.acc.last_end);',
+    ),
+    (
+        'Rust live: a bar passes on the end of the next bar as its watermark',
+        'runtime/hto_rt.rs',
+        '                    wm_candidate = Some(self.acc.last_end + off);',
+        '                    wm_candidate = Some(self.acc.last_end + w + off);',
+    ),
+    (
+        'Rust live: a stream bar closes only once the watermark is past its end',
+        'runtime/hto_rt.rs',
+        '                if self.acc.has_cur && wm_ns >= self.acc.cur_end {',
+        '                if self.acc.has_cur && wm_ns > self.acc.cur_end {',
+    ),
+    (
+        'Rust live: a panel bar fills empty bars one bar past the watermark',
+        'runtime/hto_rt.rs',
+        '                            let mut b = ent.acc.last_end + w;\n                            while b <= wm_ns {\n                                panel_bar_emit(ent, off, &mut out.rows, b, empty);',
+        '                            let mut b = ent.acc.last_end + w;\n                            while b <= wm_ns + w {\n                                panel_bar_emit(ent, off, &mut out.rows, b, empty);',
+    ),
+    (
+        'Rust live: top releases a bar only once the watermark is past it',
+        'runtime/hto_rt.rs',
+        '                        Some(&t) if t <= wm_ns => t,',
+        '                        Some(&t) if t < wm_ns => t,',
+    ),
+    (
+        'Rust live: across releases a bar only once the watermark is past it',
+        'runtime/hto_rt.rs',
+        '                    let t = match self.pbuf.keys().next() {\n                        Some(&t) if t <= limit => t,',
+        '                    let t = match self.pbuf.keys().next() {\n                        Some(&t) if t < limit => t,',
+    ),
+    (
+        'Rust live: across waits for the larger of its two watermarks',
+        'runtime/hto_rt.rs',
+        '                let limit = min_of(self.pwm, self.uwm).unwrap();',
+        '                let limit = ::std::cmp::max(self.pwm, self.uwm).unwrap();',
+    ),
+    (
+        'Rust live: a shifted panel moves its watermark the wrong way',
+        'runtime/hto_rt.rs',
+        '            out.rows.push(PanelEvent { sym: e.sym, ts: e.ts + by_ns, value: e.value });\n        }\n        out.wm = match input.wm {\n            Some(w) => advance_wm(cur_wm, Some(w + by_ns)),',
+        '            out.rows.push(PanelEvent { sym: e.sym, ts: e.ts + by_ns, value: e.value });\n        }\n        out.wm = match input.wm {\n            Some(w) => advance_wm(cur_wm, Some(w - by_ns)),',
+    ),
+    (
+        'Rust live: a moved universe keeps its old watermark',
+        'runtime/hto_rt.rs',
+        '            out.rows.push(UniverseEvent { sym: e.sym, ts: e.ts + by_ns });\n        }\n        out.wm = match input.wm {\n            Some(w) => advance_wm(cur_wm, Some(w + by_ns)),',
+        '            out.rows.push(UniverseEvent { sym: e.sym, ts: e.ts + by_ns });\n        }\n        out.wm = match input.wm {\n            Some(w) => advance_wm(cur_wm, Some(w)),',
+    ),
+    (
+        'Rust live: a panel pair lets a symbol with no watermark yet go by',
+        'runtime/hto_rt.rs',
+        '            if ow.is_none() || ol.is_none() || or.is_none() {\n                return true;',
+        '            if ow.is_none() || ol.is_none() || or.is_none() {\n                return false;',
+    ),
+    (
+        'Rust live: interning a known symbol again gives id 0',
+        'runtime/hto_rt.rs',
+        '            if let Some(&id) = self.to_id.get(sv) {\n                return id;',
+        '            if let Some(&_id) = self.to_id.get(sv) {\n                return 0;',
+    ),
+    (
+        "Rust live: every symbol of a panel shares the first symbol's rolling state",
+        'runtime/hto_rt.rs',
+        '                    self.ops[slot].step_rows(&self.in1, &mut self.out1);',
+        '                    self.ops[0].step_rows(&self.in1, &mut self.out1);',
+    ),
+    (
+        "Rust live: a lone left row is held against its own side's watermark",
+        'runtime/hto_rt.rs',
+        '                    if flush || self.rwm.map_or(false, |r| x.ts <= r) {\n                        f(x.ts, x.value, NAN, false, out);',
+        '                    if flush || self.lwm.map_or(false, |r| x.ts <= r) {\n                        f(x.ts, x.value, NAN, false, out);',
+    ),
+    (
+        'Rust live: a panel row reads only stream rows strictly before it',
+        'runtime/hto_rt.rs',
+        '            while ent.b_pos < history.len() && history[ent.b_pos].ts <= ta {',
+        '            while ent.b_pos < history.len() && history[ent.b_pos].ts < ta {',
+    ),
+    (
+        "Rust live engine: a push at the clock's own time moves the watermark",
+        'hitherto/emit_rust.py',
+        '"            if ts > clock { self.step_dag(Some(clock), false); }",',
+        '"            if ts >= clock { self.step_dag(Some(clock), false); }",',
+    ),
+    (
+        'Rust live engine: a push moves the watermark to its own time',
+        'hitherto/emit_rust.py',
+        '"            if ts > clock { self.step_dag(Some(clock), false); }",',
+        '"            if ts > clock { self.step_dag(Some(ts), false); }",',
+    ),
+    (
+        'Rust live engine: flush does not extend panel bars to the end of the sample',
+        'hitherto/emit_rust.py',
+        '"        let end_ns: Option<i64> = if flush_flag { self.max_seen } else { None };"',
+        '"        let end_ns: Option<i64> = None;"',
+    ),
+    (
+        'C++20 live: a stream bar stamped at its start passes on the end-of-bar watermark',
+        'runtime/hto_rt.hpp',
+        '      } else if (acc_.has_last) {\n        wm_candidate = acc_.last_end + offset_;',
+        '      } else if (acc_.has_last) {\n        wm_candidate = acc_.last_end;',
+    ),
 ]
 
 # Bugs in the scripts that only the real day can show. They are run when
@@ -4114,6 +4223,7 @@ NATIVE_CPP_CHECK = ("native operators, C++", [sys.executable, "scripts/check_nat
 MIXES_CHECK = ("where and clip mixes", [sys.executable, "scripts/check_native_operators.py", "--only", "python"])
 RUST_CHECK = ("rust backend", [sys.executable, "scripts/check_ir_and_rust.py"])
 NAMES_CHECK = ("names", [sys.executable, "scripts/check_names.py"])
+RUST_LIVE_CHECK = ("rust live", [sys.executable, "scripts/check_rust_live.py"])
 RUST_FILES = {"runtime/hto_rt.rs", "hitherto/emit_rust.py"}
 STREAM_FILES = {"runtime/hto_rt_stream.py", "hitherto/emit_stream.py"}
 POLARS_FILES = {"runtime/hto_rt_polars.py", "hitherto/emit_polars.py"}
@@ -4210,7 +4320,7 @@ def try_bug(work, bug):
         elif rel in STREAM_FILES:
             checks = [STREAM_LIVE_CHECK, STREAM_BACKEND_CHECK, MIXES_CHECK, NAMES_CHECK]
         elif rel in RUST_FILES:
-            checks = [NATIVE_RUST_CHECK, RUST_CHECK, NAMES_CHECK]
+            checks = [NATIVE_RUST_CHECK, RUST_CHECK, RUST_LIVE_CHECK, NAMES_CHECK]
         elif rel in OCAML_INCR_FILES:
             checks = [OCAML_INCR_CHECK, OCAML_INCR_LIVE_CHECK]
         elif rel in CPP_LIVE_FILES:
@@ -4320,7 +4430,8 @@ def main():
                 (dropped if bug[1] in CPP_LIVE_FILES else kept).append(bug)
             bugs = kept
             skipped += ["%s (C++20 live check does not pass here: needs a C++20 compiler)" % bug[0] for bug in dropped]
-        if run(NATIVE_RUST_CHECK[1], works[0])[0] != 0 or run(RUST_CHECK[1], works[0])[0] != 0:
+        if (run(NATIVE_RUST_CHECK[1], works[0])[0] != 0 or run(RUST_CHECK[1], works[0])[0] != 0
+                or run(RUST_LIVE_CHECK[1], works[0])[0] != 0):
             kept, dropped = [], []
             for bug in bugs:
                 (dropped if bug[1] in RUST_FILES else kept).append(bug)

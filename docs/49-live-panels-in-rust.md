@@ -74,3 +74,7 @@ There are 18 new bugs: 14 in the Rust live runtime, 3 in the engine the Rust gen
 - As in C++, live mode needs rows in time order across all inputs, and refuses a late row rather than holding it.
 - Centred `rolling` and `paired`, `ever`, `as_of`, `latest_revision`, and `clip` or `where` with a stream or panel bound or branch run in `run(...)` only.
 - The Rust and C++ engines were checked against each other byte for byte while this was built, but the check in the repository compares each with pandas and the Python streaming backend, not with each other.
+
+## Version 0.11.0
+
+Version 0.11.0 covers this: the live Rust engine, the `idx_start` feature added to the C++ check, the constructor flag renamed to `is_live_` in both C++ and Rust, number inputs in `scripts/check_names.py`, and 18 planted bugs.

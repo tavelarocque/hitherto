@@ -548,7 +548,7 @@ LICENSE               MIT
 | `46-live-panels-in-cpp.md` | Watermarks and live mode in the C++20 backend for panels and universes, releasing `top` and `across` bars on the same push as the Python streaming backend |
 | `47-runtimes-in-the-package.md` | `pip install hitherto` carries the C++, Rust and OCaml runtimes, `hitherto --runtime-dir` says where, and the install check builds C++ and Rust output against them, and version 0.10.0 |
 | `48-every-operator-in-every-backend.md` | Every operator in Rust and C++20 and every `where`/`clip` mix in every backend checked against pandas, the nine bugs that turned up (centred windows, a repeated input in the streaming backend, `clip` with crossed bounds, names), and 40 planted bugs |
-| `49-live-panels-in-rust.md` | A live `StreamEngine` in the Rust backend, ported from the C++20 one, releasing `top` and `across` bars on the same push as the Python streaming backend, and a gap in the C++ check it found |
+| `49-live-panels-in-rust.md` | A live `StreamEngine` in the Rust backend, ported from the C++20 one, releasing `top` and `across` bars on the same push as the Python streaming backend, and a gap in the C++ check it found, and version 0.11.0 |
 
 ## Licence
 

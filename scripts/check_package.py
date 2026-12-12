@@ -388,7 +388,14 @@ def check_native(tmp, target, env, pipeline):
     built = []
     work = os.path.join(tmp, "native")
     os.makedirs(work)
-    cxx = next((shutil.which(c) for c in ("clang++", "g++", "c++") if shutil.which(c)), None)
+    # CXX picks the compiler, as it does for make. Set and not found is an
+    # error, so a CI step that asks for g++ cannot quietly get clang++.
+    if os.environ.get("CXX"):
+        cxx = shutil.which(os.environ["CXX"])
+        if not cxx:
+            return ["CXX is %r, and no such compiler is on the path" % os.environ["CXX"]], None
+    else:
+        cxx = next((shutil.which(c) for c in ("clang++", "g++", "c++") if shutil.which(c)), None)
     if cxx:
         p = subprocess.run([hitherto_cmd, "--backend", "cpp", pipeline, "-o", os.path.join(work, "pipeline.hpp")],
                            capture_output=True, text=True, env=env)

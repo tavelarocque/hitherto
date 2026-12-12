@@ -66,6 +66,15 @@ jobs:
         run: python scripts/check_demo.py
       - name: the command line, the functions and a pip install
         run: python scripts/check_package.py
+      # The step above takes clang++, which the runner has. This one makes
+      # the installed hto_rt.hpp build with GCC's g++ as well, on one job.
+      - name: the pip install's C++ built with g++
+        if: matrix.pandas == '3.1.1'
+        env:
+          CXX: g++
+        run: |
+          g++ --version | head -1
+          python scripts/check_package.py
       - name: the static Python/pandas linter
         run: python scripts/check_lint.py
       - name: the LSP server

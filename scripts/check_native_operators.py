@@ -471,7 +471,14 @@ def bit_identical(ref, ts, val):
     if ref is None:
         return len(ts) == 0
     rv = ref.to_numpy(dtype="float64")
-    return np.array_equal(ns(ref.index), ts) and np.array_equal(rv.view(np.uint64), val.view(np.uint64))
+    if not np.array_equal(ns(ref.index), ts) or len(rv) != len(val):
+        return False
+    # A missing value is missing whatever its bits: on x86 pandas' 0 / 0
+    # gives a NaN with the sign bit set, where the runtimes write a plain
+    # one. Every other value, signed zeros included, must match bit for bit.
+    missing = np.isnan(rv)
+    return (np.array_equal(missing, np.isnan(val))
+            and np.array_equal(rv[~missing].view(np.uint64), val[~missing].view(np.uint64)))
 
 
 def compare_output(where, kind, got, exp, problems):

@@ -138,14 +138,19 @@ HOW_TO_EXPORT_PANEL = (
 
 
 def panel_days(panels_dir=PANELS):
-    """The days for which scripts/export_panel.py has written a panel, in order."""
+    """The days for which scripts/export_panel.py has written a panel, in order.
+    HITHERTO_PANEL_DAYS, a comma-separated list of dates, keeps only those."""
     if not os.path.isdir(panels_dir):
         return []
-    return sorted(
+    days = sorted(
         day for day in os.listdir(panels_dir)
         if all(os.path.exists(os.path.join(panels_dir, day, file))
                for file in ("mid.parquet", "flow.parquet", "index.parquet", "panel.json"))
     )
+    only = os.environ.get("HITHERTO_PANEL_DAYS")
+    if only:
+        days = [day for day in days if day in only.split(",")]
+    return days
 
 
 def read_panel(path):

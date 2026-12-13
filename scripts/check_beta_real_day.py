@@ -205,6 +205,21 @@ def medians_at_the_end(out, mid):
 
 
 def main():
+    """Check 2020-01-30, or the days named (YYYY-MM-DD), or `all` exported days."""
+    global DATE, DATA
+    days = sys.argv[1:] or [DATE]
+    if days == ["all"]:
+        panels = os.path.dirname(DATA)
+        days = sorted(d for d in os.listdir(panels) if os.path.exists(os.path.join(panels, d, "mid.parquet")))
+    for day in days:
+        DATE, DATA = day, os.path.join(os.path.dirname(DATA), day)
+        rc = check_day()
+        if rc != 0:
+            return rc
+    return 0
+
+
+def check_day():
     if not os.path.exists(os.path.join(DATA, "mid.parquet")):
         print("the panel for %s is not in demo/data/panels: run scripts/export_panel.py first" % DATE)
         return 2

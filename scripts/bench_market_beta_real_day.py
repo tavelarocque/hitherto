@@ -30,16 +30,18 @@ RUSTC = shutil.which("rustc") or os.path.expanduser("~/.cargo/bin/rustc")
 CXX = shutil.which("clang++") or shutil.which("g++") or "c++"
 
 
-def load():
+def load(data=None):
+    data = data or DATA
+
     def series(df):
         df = df.sort_values("ts", kind="stable")
         return pd.Series(df["value"].to_numpy(dtype="float64"), index=pd.DatetimeIndex(df["ts"]))
 
     mid = {
         str(k): series(g)
-        for k, g in pd.read_parquet(os.path.join(DATA, "mid.parquet")).groupby("symbol", sort=True)
+        for k, g in pd.read_parquet(os.path.join(data, "mid.parquet")).groupby("symbol", sort=True)
     }
-    idx = series(pd.read_parquet(os.path.join(DATA, "index.parquet")))
+    idx = series(pd.read_parquet(os.path.join(data, "index.parquet")))
     return mid, idx
 
 

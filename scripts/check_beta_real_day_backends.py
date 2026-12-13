@@ -146,11 +146,24 @@ def run_ocaml(mid, index, expected):
 
 
 def main():
-    if not os.path.exists(os.path.join(DATA, "mid.parquet")):
-        print("the panel for 2020-01-30 is not in demo/data/panels: run scripts/export_panel.py first")
+    """Check 2020-01-30, or the days named (YYYY-MM-DD), or `all` exported days."""
+    panels = os.path.dirname(DATA)
+    days = sys.argv[1:] or [os.path.basename(DATA)]
+    if days == ["all"]:
+        days = sorted(d for d in os.listdir(panels) if os.path.exists(os.path.join(panels, d, "mid.parquet")))
+    for day in days:
+        rc = check_day(day, os.path.join(panels, day))
+        if rc != 0:
+            return rc
+    return 0
+
+
+def check_day(day, data):
+    if not os.path.exists(os.path.join(data, "mid.parquet")):
+        print(f"the panel for {day} is not in demo/data/panels: run scripts/export_panel.py first")
         return 2
-    mid, index = load()
-    print(f"2020-01-30: {len(mid)} symbols, {sum(len(s) for s in mid.values()) + len(index):,} input rows")
+    mid, index = load(data)
+    print(f"{day}: {len(mid)} symbols, {sum(len(s) for s in mid.values()) + len(index):,} input rows")
     expected = {}
     for prog, _, _ in PROGRAMS:
         compiled = hitherto.compile_file(os.path.join(ROOT, "examples", prog), backend="pandas")

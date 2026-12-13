@@ -103,7 +103,7 @@ That is worth less than it looks. Being on the whole-day list has a correlation 
 
 So the comparison that was fixed in advance shows no advantage for hindsight. Held to the same test the whole-day list is ahead by 0.02 to 0.03 at each of the four tests, which is about what loosening the test gives an honest list for free.
 
-This is one day and 200 stocks, about the size of a move and not its direction, and not a profit. The reason to refuse a whole-day list is that it cannot be computed live, and that holds whatever it scores. And the checker only sees a list that is built in the program. The 200 stocks themselves were chosen by a script from those that traded that day, which is the same kind of list, made where the checker cannot see it.
+The table is one day. On seven more days of 200 stocks (`docs/51-eight-real-days.md`) the fixed comparison is negative every time, from -0.008 to -0.071, with the range clear of zero on three days; held to the same test, the whole-day list is ahead on all eight but clear of zero on one. It is about the size of a move and not its direction, and not a profit. The reason to refuse a whole-day list is that it cannot be computed live, and that holds whatever it scores. And the checker only sees a list that is built in the program. The 200 stocks themselves were chosen by a script from those that traded that day, which is the same kind of list, made where the checker cannot see it.
 
 ## A leak that shipped
 
@@ -298,6 +298,8 @@ The compiler was built in twenty steps, and each step had to pass the same four 
 
 It has also been run on real data: three symbol-days from NASDAQ TotalView-ITCH, from Apple down to the median stock by trading activity. On each, the compiled output was compared with a hand-written pandas version and with the reference interpreter on every row. Real data found things invented data had not, and `docs/12-one-real-day.md` and `docs/13-thin-stocks.md` describe them.
 
+The programs with many stocks have been run on eight real days of 200 NASDAQ stocks each, from 30 January 2019 to 30 January 2020, chosen by one fixed rule from the least traded stock of the day to the most (`docs/51-eight-real-days.md`). On every day `many_stocks` agrees with a hand-written version on every row (248,987,682 in all), no row known by a cut changes when the day after it is changed (1,187,939,982 rows over 80 cuts), the two beta programs agree with pandas in pandas, Polars and OCaml, and the live C++, Rust and OCaml engines match pandas on all 213,127,174 feature rows, in time order and with rows up to 2 s late. The measurement of what a list made with hindsight knows (`scripts/fair_baseline.py`) gives the answer of 30 January 2020 on all eight: the whole-day list never beats the best honest list, and on three days the honest list is ahead with the resampled range clear of zero.
+
 The program for many stocks has been run on one real day of 200 NASDAQ stocks, chosen by a fixed rule to run from the least traded to the most. A hand-written version on one table agrees on all 31,363,813 output rows, the reference interpreter agrees on short stretches, and with the day changed after each of ten cut times, stocks stopping and vanishing among the changes, every row known by the cut stayed identical. `docs/20-real-stocks.md` has it, with a measurement of what a list of stocks made with hindsight knows.
 
 Compiled to standalone zero-crate Rust (`--backend rust`, `rustc -O`, single-threaded) and run on the same 200-stock NASDAQ TotalView-ITCH day (`scripts/bench_rust_panel.py`), `examples/many_stocks.hto` produces all 31,363,813 rows in 1.89 s best / 1.94 s median (16.62M rows/s) versus 3.64 s in pandas 3.1.1 and 7.76 s in Polars, with 0 NaN differences, bit-for-bit `0.00e+00` agreement on 6 of 7 outputs (`imbalance`, `excess`, `relative`, `vs_market`, `strength`, `fwd_ret`), and `6.76e-12` max relative difference on `momentum`.
@@ -381,12 +383,13 @@ These need real days in `demo/data/`, which git ignores because exchange data do
 python3 scripts/export_itch.py      # write demo/data/ from an itchbook tape (needs the tape)
 python3 scripts/diff_itch.py        # the compiled pipelines on every exported day, checked four ways
 python3 scripts/demo_itch.py        # compile a pipeline and run it on a real day
-python3 scripts/export_panel.py     # write demo/data/panels/: 200 stocks of one day (needs the tape)
-python3 scripts/diff_panel.py       # the many-stocks program on those 200, checked five ways
-python3 scripts/check_beta_real_day.py          # the two beta programs on those 200, by hand and with the day changed
+python3 scripts/export_panel.py     # write demo/data/panels/: 200 stocks of one day (needs the tape; --tape for another day)
+python3 scripts/diff_panel.py       # the many-stocks program on every exported day, checked five ways
+python3 scripts/check_beta_real_day.py          # the two beta programs on those 200, by hand and with the day changed (dates or `all`)
 python3 scripts/measure_lagged_beta.py          # why their betas are low at high frequency (docs/44)
 python3 scripts/bench_market_beta_real_day.py   # the same in Rust and C++, to the bit against pandas
-python3 scripts/check_beta_real_day_backends.py # the two beta programs in Polars and OCaml, against pandas
+python3 scripts/check_beta_real_day_backends.py # the two beta programs in Polars and OCaml, against pandas (dates or `all`)
+python3 scripts/check_cpp_live.py --only-real-day --day all  # the live engine on every exported day; likewise check_rust_live.py, check_ocaml_live.py
 python3 scripts/demo_universe.py    # what a list of stocks made with hindsight knows
 python3 scripts/fair_baseline.py    # the same against looser honest lists, with a second route
 python3 scripts/shipped_leak.py     # the leak of four published strategies, on invented days (no tape needed)
@@ -554,6 +557,7 @@ LICENSE               MIT
 | `48-every-operator-in-every-backend.md` | Every operator in Rust and C++20 and every `where`/`clip` mix in every backend checked against pandas, the nine bugs that turned up (centred windows, a repeated input in the streaming backend, `clip` with crossed bounds, names), and 40 planted bugs |
 | `49-live-panels-in-rust.md` | A live `StreamEngine` in the Rust backend, ported from the C++20 one, releasing `top` and `across` bars on the same push as the Python streaming backend, and a gap in the C++ check it found, and version 0.11.0 |
 | `50-late-rows.md` | A lateness in all four live engines: rows up to that late are held and put back in time order, later ones refused, checked against pandas, the in-order run and a model of the buffer, on invented panels and the real 200-stock day, and version 0.12.0 |
+| `51-eight-real-days.md` | Seven more real days of 200 stocks, exported from the tapes already on disk, every real-day check (`diff_panel`, the beta checks, the C++, Rust and OCaml live engines with and without late rows) run on all eight, and the hindsight-list measurement of docs/22 on all eight |
 
 ## Licence
 

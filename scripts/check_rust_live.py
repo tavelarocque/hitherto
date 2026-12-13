@@ -332,8 +332,10 @@ def build_rust_binary(rustc, tmp):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--real-day", action="store_true", help="also replay the 200-stock 2020-01-30 day")
-    ap.add_argument("--only-real-day", action="store_true", help="only replay the 200-stock 2020-01-30 day")
+    ap.add_argument("--real-day", action="store_true", help="also replay a 200-stock day (2020-01-30 unless --day)")
+    ap.add_argument("--day", action="append", default=[],
+                    help="exported day to replay (YYYY-MM-DD, may be repeated, or `all`); default 2020-01-30")
+    ap.add_argument("--only-real-day", action="store_true", help="only replay the 200-stock day(s)")
     ap.add_argument("--real-py-limit", type=int, default=20000,
                     help="real-day input rows to compare push for push against Python stream (0 = full day)")
     args = ap.parse_args()
@@ -344,7 +346,11 @@ def main():
         if rc != 0:
             return rc
     if args.real_day or args.only_real_day:
-        return ccl.run_real_day(rustc, py_limit=args.real_py_limit, **kw)
+        for day in ccl.real_days(args.day):
+            ccl.use_day(day)
+            rc = ccl.run_real_day(rustc, py_limit=args.real_py_limit, **kw)
+            if rc != 0:
+                return rc
     return 0
 
 

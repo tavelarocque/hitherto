@@ -4351,6 +4351,10 @@ DEMO_BUGS = [
 ]
 DEMO_CHECK = ("demo check", [sys.executable, "scripts/check_demo.py"])
 REAL_DATA_CHECK = ("real data", [sys.executable, "scripts/diff_itch.py", "--quick", "--require-tape"])
+# The checks on many real stocks run on every exported day. The panel
+# bugs take turns, so eight days would make the run hours longer; they
+# use the one day they always used (docs/51).
+os.environ.setdefault("HITHERTO_PANEL_DAYS", "2020-01-30")
 PANEL_CHECK = ("many real stocks", [sys.executable, "scripts/diff_panel.py", "--quick", "--require-tape"])
 BASELINE_CHECK = ("a fairer baseline", [sys.executable, "scripts/fair_baseline.py"])
 GEN_CHECK = ("generator differential", [sys.executable, "scripts/diff_gen.py", "1000", "0"])

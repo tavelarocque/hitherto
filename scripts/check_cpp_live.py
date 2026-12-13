@@ -74,7 +74,26 @@ SEEDS = (7, 8, 9, 10)
 SNAPPED_SEED = 11
 ALL_SEEDS = SEEDS + (SNAPPED_SEED,)
 SEC = 1_000_000_000
-REAL_DATA_DIR = os.path.join(ROOT, "demo", "data", "panels", "2020-01-30")
+REAL_DAY = "2020-01-30"
+PANELS_DIR = os.path.join(ROOT, "demo", "data", "panels")
+REAL_DATA_DIR = os.path.join(PANELS_DIR, REAL_DAY)
+
+
+def use_day(day):
+    """Point the real-day replay at demo/data/panels/DAY/."""
+    global REAL_DAY, REAL_DATA_DIR
+    REAL_DAY = day
+    REAL_DATA_DIR = os.path.join(PANELS_DIR, day)
+
+
+def real_days(asked):
+    """The days --day names: dates, or `all` for every exported day."""
+    if not asked:
+        return ["2020-01-30"]
+    if asked == ["all"]:
+        return sorted(d for d in os.listdir(PANELS_DIR)
+                      if os.path.exists(os.path.join(PANELS_DIR, d, "mid.parquet")))
+    return asked
 REAL_LATENESS = 2 * SEC
 
 LIVE_OPS_SRC = """\
@@ -1059,12 +1078,12 @@ def load_real_day():
 def run_real_day(cxx, py_limit=20000, build=build_cpp_binary, backend="C++20", banner=None):
     banner = banner or compiler_banner(cxx)
     if not os.path.exists(os.path.join(REAL_DATA_DIR, "mid.parquet")):
-        print("real-day skipped: demo/data/panels/2020-01-30/ not present")
+        print(f"real-day skipped: demo/data/panels/{REAL_DAY}/ not present")
         return 2
 
     mid, flow, index = load_real_day()
     rows = ordered_many(mid, flow, index)
-    print(f"real day 2020-01-30: {len(mid)} symbols, {len(rows):,} input rows ({banner})")
+    print(f"real day {REAL_DAY}: {len(mid)} symbols, {len(rows):,} input rows ({banner})")
 
     with tempfile.TemporaryDirectory(prefix="hto-cpp-live-real-") as tmp:
         write_panel_events(os.path.join(tmp, "real_events.bin"), rows)
@@ -1162,7 +1181,7 @@ def run_real_day(cxx, py_limit=20000, build=build_cpp_binary, backend="C++20", b
               f"Python stream push-for-push")
 
     print(
-        f"{backend} real-day live verified ({banner}): {n_rows:,} feature rows across {len(mid)} stocks "
+        f"{backend} real-day live verified on {REAL_DAY} ({banner}): {n_rows:,} feature rows across {len(mid)} stocks "
         f"match pandas, and {n_slice:,} rows on {len(slice_rows):,} real inputs match Python stream push-for-push"
     )
     return 0
@@ -1170,8 +1189,10 @@ def run_real_day(cxx, py_limit=20000, build=build_cpp_binary, backend="C++20", b
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--real-day", action="store_true", help="also replay the 200-stock 2020-01-30 day")
-    ap.add_argument("--only-real-day", action="store_true", help="only replay the 200-stock 2020-01-30 day")
+    ap.add_argument("--real-day", action="store_true", help="also replay a 200-stock day (2020-01-30 unless --day)")
+    ap.add_argument("--day", action="append", default=[],
+                    help="exported day to replay (YYYY-MM-DD, may be repeated, or `all`); default 2020-01-30")
+    ap.add_argument("--only-real-day", action="store_true", help="only replay the 200-stock day(s)")
     ap.add_argument(
         "--real-py-limit",
         type=int,
@@ -1185,7 +1206,11 @@ def main():
         if rc != 0:
             return rc
     if args.real_day or args.only_real_day:
-        return run_real_day(cxx, py_limit=args.real_py_limit)
+        for day in real_days(args.day):
+            use_day(day)
+            rc = run_real_day(cxx, py_limit=args.real_py_limit)
+            if rc != 0:
+                return rc
     return 0
 
 

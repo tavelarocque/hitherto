@@ -1977,6 +1977,101 @@ pub mod live {
         }
     }
 
+    /// Rows held for lateness. In live mode with a lateness of L nanoseconds a
+    /// row may come up to L earlier than the latest row seen. It waits here and
+    /// goes in, in time order, once the latest row is L past it, so the
+    /// operators still see rows in time order. Rows with equal times go in in
+    /// the order they came. A row before the floor (the latest row less L, or
+    /// the latest row let in if that is later) is refused and nothing changes.
+    #[derive(Clone, Copy, Debug)]
+    pub struct HeldRow {
+        pub ts: i64,
+        pub seq: u64,
+        pub input: u32,
+        pub sym: SymId,
+        pub value: f64,
+    }
+
+    impl PartialEq for HeldRow {
+        fn eq(&self, o: &Self) -> bool {
+            self.ts == o.ts && self.seq == o.seq
+        }
+    }
+    impl Eq for HeldRow {}
+    impl PartialOrd for HeldRow {
+        fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(o))
+        }
+    }
+    impl Ord for HeldRow {
+        // Reversed, so the std max-heap pops the earliest row first.
+        fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+            (o.ts, o.seq).cmp(&(self.ts, self.seq))
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub struct LateRows {
+        heap: std::collections::BinaryHeap<HeldRow>,
+        seq: u64,
+        lateness: i64,
+        max: Option<i64>,
+    }
+
+    impl LateRows {
+        pub fn new() -> Self {
+            Self::default()
+        }
+        pub fn lateness(&self) -> i64 {
+            self.lateness
+        }
+        pub fn set_lateness(&mut self, ns: i64) -> Result<(), String> {
+            if ns < 0 {
+                return Err(format!("lateness must not be negative, got {}", ns));
+            }
+            self.lateness = ns;
+            Ok(())
+        }
+        pub fn is_empty(&self) -> bool {
+            self.heap.is_empty()
+        }
+        /// The latest row less the lateness, or the least time if no row came yet.
+        pub fn frontier(&self) -> i64 {
+            match self.max {
+                Some(m) => m.saturating_sub(self.lateness),
+                None => i64::MIN,
+            }
+        }
+        pub fn hold(&mut self, ts: i64, input: u32, sym: SymId, value: f64, clock: Option<i64>) -> Result<(), String> {
+            let mut floor = self.frontier();
+            if let Some(c) = clock {
+                if c > floor {
+                    floor = c;
+                }
+            }
+            if (self.max.is_some() || clock.is_some()) && ts < floor {
+                return Err(format!(
+                    "live mode takes rows at most {} ns late: got {}, but rows before {} are closed",
+                    self.lateness, ts, floor
+                ));
+            }
+            self.heap.push(HeldRow { ts, seq: self.seq, input, sym, value });
+            self.seq += 1;
+            if self.max.map_or(true, |m| ts > m) {
+                self.max = Some(ts);
+            }
+            Ok(())
+        }
+        /// The earliest held row if it is at or before `upto`.
+        pub fn pop_upto(&mut self, upto: i64) -> Option<HeldRow> {
+            if self.heap.peek().map_or(false, |r| r.ts <= upto) {
+                self.heap.pop()
+            } else {
+                None
+            }
+        }
+    }
+
     #[inline]
     pub fn update_wm(cur: &mut Option<i64>, w: i64) {
         match *cur {

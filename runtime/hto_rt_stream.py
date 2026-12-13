@@ -21,6 +21,7 @@ are float('nan'). Every causal operator matches the batch semantics of
 """
 
 from collections import deque
+import heapq
 import math
 
 NAN = float("nan")
@@ -1519,6 +1520,29 @@ class BaseStreamEngine:
         # end of the stream.
         self.live = False
         self._clock = None
+        # With a lateness of L nanoseconds, live mode also takes a row up to
+        # L earlier than the latest row seen. Such rows wait in `_held` and go
+        # in, in time order, once the latest row is L past them, so the
+        # operators still see rows in time order. A row later than that is
+        # refused. Rows with equal times go in in the order they came.
+        self.lateness = 0
+        self._held = []
+        self._held_seq = 0
+        self._late_max = None
+        self._pushed = False
+
+    def set_lateness(self, lateness):
+        """Take rows in live mode up to `lateness` (nanoseconds or a
+        Timedelta) earlier than the latest row seen. Call before the first push."""
+        lateness = to_ns(lateness)
+        if lateness < 0:
+            raise ValueError("lateness must not be negative, got %d" % lateness)
+        if self._pushed:
+            raise RuntimeError("set the lateness before the first push")
+        self.lateness = lateness
+
+    def _holding(self):
+        return self.live and self.lateness > 0
 
     def _tick(self, ts_ns):
         if not self.live:
@@ -1529,24 +1553,58 @@ class BaseStreamEngine:
                     "live mode needs rows in time order: got %d after %d" % (ts_ns, self._clock)
                 )
             if ts_ns > self._clock:
-                self.advance(self._clock)
+                self._advance_nodes(self._clock)
         self._clock = ts_ns
+
+    def _hold(self, ts_ns, kind, name, symbol, value):
+        # Rows before the floor are closed: the latest row is more than the
+        # lateness past them, or `advance` has let rows after them in.
+        floor = None if self._late_max is None else self._late_max - self.lateness
+        if self._clock is not None and (floor is None or self._clock > floor):
+            floor = self._clock
+        if floor is not None and ts_ns < floor:
+            raise ValueError(
+                "live mode takes rows at most %d ns late: got %d, but rows before %d are closed"
+                % (self.lateness, ts_ns, floor)
+            )
+        heapq.heappush(self._held, (ts_ns, self._held_seq, kind, name, symbol, value))
+        self._held_seq += 1
+        if self._late_max is None or ts_ns > self._late_max:
+            self._late_max = ts_ns
+        self._release(self._late_max - self.lateness)
+
+    def _release(self, upto):
+        held = self._held
+        while held and (upto is None or held[0][0] <= upto):
+            ts_ns, _, kind, name, symbol, value = heapq.heappop(held)
+            if kind == "u":
+                self._feed_universe(name, symbol, ts_ns)
+            else:
+                self._feed(name, ts_ns, value, symbol)
 
     def push(self, name, ts_ns, value, symbol=None):
         """Push one tick into a stream or panel input."""
         if self._flushed:
             raise RuntimeError("cannot push into a flushed StreamEngine")
         ts_ns = to_ns(ts_ns)
+        if symbol is not None:
+            if name not in self._panel_inputs:
+                raise KeyError("no panel input named `%s`" % name)
+        elif name not in self._stream_inputs:
+            raise KeyError("no stream input named `%s`" % name)
+        self._pushed = True
+        if self._holding():
+            self._hold(ts_ns, "p" if symbol is not None else "s", name, symbol, value)
+        else:
+            self._feed(name, ts_ns, value, symbol)
+
+    def _feed(self, name, ts_ns, value, symbol):
         self._tick(ts_ns)
         if self._max_ts is None or ts_ns > self._max_ts:
             self._max_ts = ts_ns
         if symbol is not None:
-            if name not in self._panel_inputs:
-                raise KeyError("no panel input named `%s`" % name)
             self._panel_inputs[name].push(symbol, ts_ns, value)
         else:
-            if name not in self._stream_inputs:
-                raise KeyError("no stream input named `%s`" % name)
             self._stream_inputs[name].push(ts_ns, value)
 
     def push_panel(self, name, symbol, ts_ns, value):
@@ -1557,12 +1615,26 @@ class BaseStreamEngine:
             raise RuntimeError("cannot push into a flushed StreamEngine")
         if name not in self._universe_inputs:
             raise KeyError("no universe input named `%s`" % name)
-        self._tick(to_ns(ts_ns))
+        ts_ns = to_ns(ts_ns)
+        self._pushed = True
+        if self._holding():
+            self._hold(ts_ns, "u", name, symbol, None)
+        else:
+            self._feed_universe(name, symbol, ts_ns)
+
+    def _feed_universe(self, name, symbol, ts_ns):
+        self._tick(ts_ns)
         self._universe_inputs[name].push(symbol, ts_ns)
 
     def advance(self, wm_ns):
-        """Advance the global clock watermark to `wm_ns`, closing completed bars."""
+        """Advance the global clock watermark to `wm_ns`, closing completed
+        bars. Rows held for lateness up to `wm_ns` go in first."""
         wm_ns = to_ns(wm_ns)
+        if self._held:
+            self._release(wm_ns)
+        self._advance_nodes(wm_ns)
+
+    def _advance_nodes(self, wm_ns):
         for node in self._stream_inputs.values():
             node.advance(wm_ns)
         for node in self._panel_inputs.values():
@@ -1574,6 +1646,8 @@ class BaseStreamEngine:
         """Close all open bars and drain buffered operators at end-of-stream."""
         if self._flushed:
             return
+        if self._held:
+            self._release(None)
         self._flushed = True
         end_ns = self._max_ts
         for node in self._stream_inputs.values():

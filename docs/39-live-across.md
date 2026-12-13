@@ -48,5 +48,5 @@ Two planted bugs show the check can fail: letting `across` run 2 s past its wate
 
 - It covers the Python streaming backend only. The OCaml `Incremental` and C++ engines still release `top` and `across` at `flush`.
 - Live mode costs time: 82 microseconds a row against 23 with six symbols, and the cost grows with the number of symbols, since each new timestamp visits every symbol's operators.
-- Rows must arrive in time order. Real feeds with late rows need a tolerance and a rule for what arrives after its watermark; neither is built.
+- Rows must arrive in time order. Real feeds with late rows need a tolerance and a rule for what arrives after its watermark; neither is built. (Since docs/50, `set_lateness` gives both.)
 - The data is invented and small; the real 200-stock day has not been streamed.

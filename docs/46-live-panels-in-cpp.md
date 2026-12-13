@@ -135,6 +135,6 @@ Bugs in `runtime/hto_rt.hpp` and `hitherto/emit_cpp.py` are checked by both `scr
 
 ## Limits
 
-- Live mode requires rows in non-decreasing timestamp order across all inputs and throws `std::invalid_argument` on out-of-order rows rather than buffering late arrivals.
+- Live mode requires rows in non-decreasing timestamp order across all inputs and throws `std::invalid_argument` on out-of-order rows rather than buffering late arrivals. (Since docs/50, `set_lateness` holds rows up to a lateness.)
 - Centred `rolling` and `paired` windows, `ever`, `as_of`, `latest_revision`, and `clip`/`where` with non-scalar bounds or branches are not emitted in `StreamEngine` and run in batch `run(...)` only.
 - The C++20 live runtime is verified by differential, push-parity and planted-bug tests rather than formal extraction.

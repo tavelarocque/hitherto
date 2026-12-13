@@ -302,12 +302,13 @@ def _emit_node(node, nodes_by_id):
 _ENGINE_METHODS = frozenset({
     "new", "set_live", "live", "intern", "symbol_name", "symbols", "max_ts",
     "advance", "flush", "tick", "step_dag", "clear_outputs",
+    "set_lateness", "lateness", "release",
 })
 
 
 def _rs_getter(name):
     rs = _rs_ident(name)
-    if rs in _ENGINE_METHODS or rs.startswith("push_"):
+    if rs in _ENGINE_METHODS or rs.startswith(("push_", "feed_")):
         return "r_" + rs
     return rs
 
@@ -540,6 +541,8 @@ def _emit_stream_engine(ir_causal):
         ("clock", "Option<i64>", "None"),
         ("max_seen", "Option<i64>", "None"),
         ("flushed", "bool", "false"),
+        ("pushed", "bool", "false"),
+        ("late", L + "LateRows", L + "LateRows::new()"),
     ] + fields
 
     out = [
@@ -567,36 +570,66 @@ def _emit_stream_engine(ir_causal):
         "    pub fn max_ts(&self) -> Option<i64> { self.max_seen }",
         "",
     ]
-    for name, nid, kind in fed_inputs:
+    out += [
+        "    pub fn set_lateness(&mut self, ns: i64) -> Result<(), String> {",
+        '        if self.pushed { return Err("set the lateness before the first push".to_string()); }',
+        "        self.late.set_lateness(ns)",
+        "    }",
+        "    pub fn lateness(&self) -> i64 { self.late.lateness() }",
+        "",
+    ]
+    # Each push either goes straight in or, in live mode with a lateness,
+    # waits in `late` until the latest row is the lateness past it; then
+    # `release` feeds it in through the private `feed_<input>`.
+    feeds = []
+    release = ["    fn release(&mut self, upto: i64) -> Result<(), String> {",
+               "        while let Some(r) = self.late.pop_upto(upto) {",
+               "            match r.input {"]
+    for k, (name, nid, kind) in enumerate(fed_inputs):
         if kind == "stream":
             sig, row, note = "ts: i64, value: f64", "%sEvent { ts: ts, value: value }" % L, True
+            args, held, call = "ts, value", "0, value", "r.ts, r.value"
         elif kind == "panel":
             sig, row, note = "sym: %sSymId, ts: i64, value: f64" % L, "%sPanelEvent { sym: sym, ts: ts, value: value }" % L, True
+            args, held, call = "sym, ts, value", "sym, value", "r.sym, r.ts, r.value"
         else:
             sig, row, note = "sym: %sSymId, ts: i64" % L, "%sUniverseEvent { sym: sym, ts: ts }" % L, False
+            args, held, call = "sym, ts", "sym, 0.0", "r.sym, r.ts"
         out.append("    pub fn push_%s(&mut self, %s) -> Result<(), String> {" % (name, sig))
         out.append('        if self.flushed { return Err("cannot push into a flushed StreamEngine".to_string()); }')
         out.append("        self.clear_outputs();")
-        out.append("        self.tick(ts)?;")
-        if note:
-            out.append("        if self.max_seen.map_or(true, |m| ts > m) { self.max_seen = Some(ts); }")
-        out.append("        self.in_%d.push(%s);" % (nid, row))
-        out.append("        self.step_dag(None, false);")
-        out.append("        self.in_%d.clear();" % nid)
-        out.append("        Ok(())")
+        out.append("        self.pushed = true;")
+        out.append("        if self.live && self.late.lateness() > 0 {")
+        out.append("            self.late.hold(ts, %d, %s, self.clock)?;" % (k, held))
+        out.append("            let upto = self.late.frontier();")
+        out.append("            return self.release(upto);")
+        out.append("        }")
+        out.append("        self.feed_%s(%s)" % (name, args))
         out.append("    }")
+        feeds.append("    fn feed_%s(&mut self, %s) -> Result<(), String> {" % (name, sig))
+        feeds.append("        self.tick(ts)?;")
+        if note:
+            feeds.append("        if self.max_seen.map_or(true, |m| ts > m) { self.max_seen = Some(ts); }")
+        feeds.append("        self.in_%d.push(%s);" % (nid, row))
+        feeds.append("        self.step_dag(None, false);")
+        feeds.append("        self.in_%d.clear();" % nid)
+        feeds.append("        Ok(())")
+        feeds.append("    }")
+        release.append("                %d => self.feed_%s(%s)?," % (k, name, call))
         if kind != "stream":
             rest = "ts: i64, value: f64" if kind == "panel" else "ts: i64"
-            call = "ts, value" if kind == "panel" else "ts"
+            callp = "ts, value" if kind == "panel" else "ts"
             out.append("    pub fn push_%s_by_name(&mut self, sym: &str, %s) -> Result<(), String> {" % (name, rest))
             out.append("        let id = self.syms.intern(sym);")
-            out.append("        self.push_%s(id, %s)" % (name, call))
+            out.append("        self.push_%s(id, %s)" % (name, callp))
             out.append("    }")
         out.append("")
+    release += ["                _ => {}", "            }", "        }", "        Ok(())", "    }", ""]
     out += [
         "    pub fn advance(&mut self, wm: i64) -> Result<(), String> {",
         '        if self.flushed { return Err("cannot advance a flushed StreamEngine".to_string()); }',
         "        self.clear_outputs();",
+        "        self.release(wm)?;",
         "        self.step_dag(Some(wm), false);",
         "        Ok(())",
         "    }",
@@ -604,6 +637,7 @@ def _emit_stream_engine(ir_causal):
         "    pub fn flush(&mut self) {",
         "        self.clear_outputs();",
         "        if self.flushed { return; }",
+        "        let _ = self.release(i64::MAX);",
         "        self.flushed = true;",
         "        self.step_dag(None, true);",
         "    }",
@@ -611,7 +645,11 @@ def _emit_stream_engine(ir_causal):
     ]
     for fname, _, fkind in features:
         out.append("    pub fn %s(&self) -> &%s { &self.out_%s }" % (fname, out_type[fkind], fname))
-    out += ["", "    fn clear_outputs(&mut self) {"]
+    out.append("")
+    out += feeds
+    out.append("")
+    out += release
+    out += ["    fn clear_outputs(&mut self) {"]
     out += ["        self.out_%s.clear();" % fname for fname, _, _ in features]
     out += [
         "    }",

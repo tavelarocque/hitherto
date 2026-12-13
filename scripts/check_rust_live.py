@@ -7,9 +7,12 @@ each generated `StreamEngine` in live mode. The replays, the comparisons and
 the real day are check_cpp_live's own: every row must match pandas, come out
 on the same push as in the Python streaming backend, never be stamped after
 the clock, and, for cross-sectional rows, never come out before the
-watermark has reached them. The binary also checks the API: an out-of-order
-push is refused, an explicit `advance` at a bar boundary releases `present`
-and `top`, and a push after `flush` is refused.
+watermark has reached them. The same programs are replayed again with each
+row delayed by up to a lateness (scripts/check_late_rows.py), and every row
+must still match pandas and come out on the Python engine's push. The binary
+also checks the API: an out-of-order push is refused, an explicit `advance`
+at a bar boundary releases `present` and `top`, a push after `flush` is
+refused, and a row later than the lateness is refused.
 
     python3 scripts/check_rust_live.py                 # invented panels
     python3 scripts/check_rust_live.py --only-real-day # the 200-stock day
@@ -82,9 +85,11 @@ fn write_timed_out(path: &str, cols: &[Vec<TimedRow>]) {
 '''
 
 RS_REPLAY = r'''
-fn replay_@CRATE@(dir: &str, in_name: &str, out_name: &str) {
+fn replay_@CRATE@(dir: &str, in_name: &str, out_name: &str, lateness: i64) {
     let events = read_events(&format!("{}/{}", dir, in_name));
     let mut eng = @CRATE@::StreamEngine::new(true);
+    if lateness > 0 { eng.set_lateness(lateness).unwrap(); }
+    let t0 = Instant::now();
     let mut cols: Vec<Vec<TimedRow>> = (0..@NCOLS@).map(|_| Vec::new()).collect();
     for (i, e) in events.iter().enumerate() {
 @DISPATCH@
@@ -96,8 +101,9 @@ fn replay_@CRATE@(dir: &str, in_name: &str, out_name: &str) {
         let idx = -1i64;
 @DRAIN@
     }
+    let secs = t0.elapsed().as_secs_f64();
     write_timed_out(&format!("{}/{}", dir, out_name), &cols);
-    println!("{}: {} rows live", in_name, events.len());
+    println!("{}: {} rows live in {:.4}s", in_name, events.len(), secs);
 }
 '''
 
@@ -194,7 +200,29 @@ fn test_live_api() {
         assert!(eng.push_mid_by_name("AAPL", 3000000000, 103.0).is_err(), "push after flush not refused");
         assert!(eng.advance(4000000000).is_err(), "advance after flush not refused");
     }
-    println!("live API checks passed (out-of-order refusal + explicit advance + post-flush guard)");
+    // Lateness: a row up to the lateness late is held, one later is refused,
+    // and the lateness is fixed once a row is pushed.
+    {
+        let mut eng = many_stocks::StreamEngine::new(true);
+        assert!(eng.set_lateness(-1).is_err(), "a negative lateness was taken");
+        eng.set_lateness(1000000000).unwrap();
+        assert_eq!(eng.lateness(), 1000000000);
+        eng.push_mid_by_name("AAPL", 2000000000, 100.0).unwrap();
+        eng.push_mid_by_name("MSFT", 1000000000, 200.0).unwrap();
+        assert!(eng.push_mid_by_name("MSFT", 999999999, 200.0).is_err(), "a row later than the lateness was taken");
+        assert!(eng.set_lateness(0).is_err(), "the lateness changed after a push");
+    }
+    // advance lets held rows up to its watermark in; then a row before one
+    // that went in is refused, though it is within the lateness.
+    {
+        let mut eng = many_stocks::StreamEngine::new(true);
+        eng.set_lateness(1000000000).unwrap();
+        eng.push_mid_by_name("AAPL", 5000000000, 100.0).unwrap();
+        eng.push_mid_by_name("MSFT", 4500000000, 200.0).unwrap();
+        eng.advance(4800000000).unwrap();
+        assert!(eng.push_mid_by_name("AAPL", 4200000000, 100.0).is_err(), "a row before one that advance let in was taken");
+    }
+    println!("live API checks passed (out-of-order refusal + explicit advance + post-flush guard + lateness)");
 }
 
 fn main() {
@@ -202,17 +230,33 @@ fn main() {
     let dir = args.get(1).cloned().unwrap_or(".".to_string());
     let mode = args.get(2).cloned().unwrap_or("invented".to_string());
     if mode == "real" {
-        if args.get(3).map(|s| s == "bench").unwrap_or(false) { bench_real(&dir); }
-        replay_many_stocks(&dir, "real_events.bin", "real_out.bin");
+        let mut lateness = 0i64;
+        for a in args.iter().skip(3) {
+            if a == "bench" { bench_real(&dir); }
+            if let Some(v) = a.strip_prefix("late=") { lateness = v.parse().unwrap(); }
+        }
+        replay_many_stocks(&dir, "real_events.bin", "real_out.bin", lateness);
         return;
     }
     test_live_api();
     for seed in [7, 8, 9, 10, 11].iter() {
-        replay_many_stocks(&dir, &format!("many_s{}_events.bin", seed), &format!("many_s{}_out.bin", seed));
+        replay_many_stocks(&dir, &format!("many_s{}_events.bin", seed), &format!("many_s{}_out.bin", seed), 0);
     }
-    replay_market_beta(&dir, "beta_events.bin", "beta_out.bin");
-    replay_live_ops(&dir, "live_ops_events.bin", "live_ops_out.bin");
-    replay_extra_ops(&dir, "extra_ops_events.bin", "extra_ops_out.bin");
+    replay_market_beta(&dir, "beta_events.bin", "beta_out.bin", 0);
+    replay_live_ops(&dir, "live_ops_events.bin", "live_ops_out.bin", 0);
+    replay_extra_ops(&dir, "extra_ops_events.bin", "extra_ops_out.bin", 0);
+    // The same programs again, each row delayed by up to the lateness.
+    for a in args.iter().skip(3) {
+        let l: i64 = a.parse().unwrap();
+        let p = format!("late{}_", a);
+        for seed in [7, 8, 9, 10, 11].iter() {
+            replay_many_stocks(&dir, &format!("{}many_s{}_events.bin", p, seed),
+                               &format!("{}many_s{}_out.bin", p, seed), l);
+        }
+        replay_market_beta(&dir, &format!("{}beta_events.bin", p), &format!("{}beta_out.bin", p), l);
+        replay_live_ops(&dir, &format!("{}live_ops_events.bin", p), &format!("{}live_ops_out.bin", p), l);
+        replay_extra_ops(&dir, &format!("{}extra_ops_events.bin", p), &format!("{}extra_ops_out.bin", p), l);
+    }
 }
 '''
 

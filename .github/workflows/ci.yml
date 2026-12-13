@@ -99,6 +99,8 @@ jobs:
         run: python scripts/check_purged_cv.py
       - name: live top and across in the Python streaming backend
         run: python scripts/check_stream_live.py
+      - name: late rows in live mode, against a model of the buffer
+        run: python scripts/check_late_rows.py
       - name: C++20 backend, batch and stream
         run: python scripts/check_cpp_backend.py
       - name: C++20 live panels, push for push against the Python streaming backend

@@ -3011,6 +3011,151 @@ BUGS = [
         '      } else if (acc_.has_last) {\n        wm_candidate = acc_.last_end + offset_;',
         '      } else if (acc_.has_last) {\n        wm_candidate = acc_.last_end;',
     ),
+    # --- late rows in live mode ---
+    (
+        'late rows: a held row goes in only once the latest row is more than the lateness past it',
+        'runtime/hto_rt_stream.py',
+        '        while held and (upto is None or held[0][0] <= upto):',
+        '        while held and (upto is None or held[0][0] < upto):',
+    ),
+    (
+        'late rows: a row one nanosecond later than the lateness is taken',
+        'runtime/hto_rt_stream.py',
+        '        if floor is not None and ts_ns < floor:',
+        '        if floor is not None and ts_ns < floor - 1:',
+    ),
+    (
+        'late rows: after advance, a row before one already let in is taken',
+        'runtime/hto_rt_stream.py',
+        '        if self._clock is not None and (floor is None or self._clock > floor):',
+        '        if False and self._clock is not None and (floor is None or self._clock > floor):',
+    ),
+    (
+        'late rows: flush drops the rows still held',
+        'runtime/hto_rt_stream.py',
+        '        if self._held:\n            self._release(None)\n        self._flushed = True',
+        '        self._flushed = True',
+    ),
+    (
+        'late rows: advance does not let held rows in',
+        'runtime/hto_rt_stream.py',
+        '        if self._held:\n            self._release(wm_ns)',
+        '        if False:\n            self._release(wm_ns)',
+    ),
+    (
+        'late rows: the latest row seen is the first one, forever',
+        'runtime/hto_rt_stream.py',
+        '        if self._late_max is None or ts_ns > self._late_max:\n            self._late_max = ts_ns',
+        '        if self._late_max is None:\n            self._late_max = ts_ns',
+    ),
+    (
+        'late rows: the lateness can change after rows are held',
+        'runtime/hto_rt_stream.py',
+        '        if self._pushed:\n            raise RuntimeError("set the lateness before the first push")\n',
+        '',
+    ),
+    (
+        'late rows: rows are held outside live mode too',
+        'runtime/hto_rt_stream.py',
+        '        return self.live and self.lateness > 0',
+        '        return self.lateness > 0',
+    ),
+    (
+        'C++ late rows: a held row goes in only once the latest row is more than the lateness past it',
+        'runtime/hto_rt.hpp',
+        '    return !heap_.empty() && heap_.front().ts <= upto;',
+        '    return !heap_.empty() && heap_.front().ts < upto;',
+    ),
+    (
+        'C++ late rows: the floor is a nanosecond low, so a row that late is taken',
+        'runtime/hto_rt.hpp',
+        '    return max_ - lateness_;\n  }',
+        '    return max_ - lateness_ - 1;\n  }',
+    ),
+    (
+        'C++ late rows: after advance, a row before one already let in is taken',
+        'runtime/hto_rt.hpp',
+        '    if (clock.has_value() && *clock > floor) floor = *clock;',
+        '    (void)clock;',
+    ),
+    (
+        'C++ late rows: flush drops the rows still held',
+        'hitherto/emit_cpp.py',
+        '    lines.append("    release(std::numeric_limits<std::int64_t>::max());")',
+        '    lines.append("    release(std::numeric_limits<std::int64_t>::min());")',
+    ),
+    (
+        'C++ late rows: each held row let in clears the rows of the ones before it in the same push',
+        'hitherto/emit_cpp.py',
+        '        lines.append("  void feed_%s(%s) {" % (name, sig))\n        lines.append("    tick(ts);")',
+        '        lines.append("  void feed_%s(%s) {" % (name, sig))\n        lines.append("    clear_outputs();")\n        lines.append("    tick(ts);")',
+    ),
+    (
+        'C++ late rows: advance does not let held rows in',
+        'hitherto/emit_cpp.py',
+        '    lines.append("    release(wm);")',
+        '    lines.append("    release(std::numeric_limits<std::int64_t>::min());")',
+    ),
+    (
+        'Rust late rows: a held row goes in only once the latest row is more than the lateness past it',
+        'runtime/hto_rt.rs',
+        '            if self.heap.peek().map_or(false, |r| r.ts <= upto) {',
+        '            if self.heap.peek().map_or(false, |r| r.ts < upto) {',
+    ),
+    (
+        'Rust late rows: the latest row seen is the first one, forever',
+        'runtime/hto_rt.rs',
+        '            if self.max.map_or(true, |m| ts > m) {\n                self.max = Some(ts);',
+        '            if self.max.is_none() {\n                self.max = Some(ts);',
+    ),
+    (
+        'Rust late rows: flush drops the rows still held',
+        'hitherto/emit_rust.py',
+        '        "        let _ = self.release(i64::MAX);",',
+        '        "        let _ = self.release(i64::MIN);",',
+    ),
+    (
+        'Rust late rows: advance does not let held rows in',
+        'hitherto/emit_rust.py',
+        '        "        self.release(wm)?;",',
+        '        "        self.release(i64::MIN)?;",',
+    ),
+    (
+        'Rust late rows: each held row let in clears the rows of the ones before it in the same push',
+        'hitherto/emit_rust.py',
+        '        feeds.append("        self.tick(ts)?;")',
+        '        feeds.append("        self.clear_outputs();")\n        feeds.append("        self.tick(ts)?;")',
+    ),
+    (
+        'OCaml late rows: a held row goes in only once the latest row is more than the lateness past it',
+        'runtime/hto_rt_incr.ml',
+        '    if t.size = 0 || Int64.(t.heap.(0).ts > upto)',
+        '    if t.size = 0 || Int64.(t.heap.(0).ts >= upto)',
+    ),
+    (
+        'OCaml late rows: the heap forgets its right child when it sifts down',
+        'runtime/hto_rt_incr.ml',
+        '        if r < t.size && earlier t.heap.(r) t.heap.(!m) then m := r;',
+        '        ignore r;',
+    ),
+    (
+        "OCaml late rows: a fed row's output is not kept for the getters",
+        'hitherto/emit_ocaml.py',
+        '        lines.append("  Incr.stabilize ();")\n        lines.append("  collect t")',
+        '        lines.append("  Incr.stabilize ();")\n        lines.append("  ignore t")',
+    ),
+    (
+        "OCaml late rows: the getters keep only the last held row's output in a push",
+        'hitherto/emit_ocaml.py',
+        '            lines.append("   then t.%s_out := (match !(t.%s_out) with [] -> cur | o -> o @ cur));" % (fname, fname))',
+        '            lines.append("   then t.%s_out := (match !(t.%s_out) with [] -> cur | _ -> cur));" % (fname, fname))',
+    ),
+    (
+        'OCaml late rows: advance does not let held rows in',
+        'hitherto/emit_ocaml.py',
+        '        lines.append("  release t wm;")',
+        '        lines.append("  release t Int64.min_value;")',
+    ),
 ]
 
 # Bugs in the scripts that only the real day can show. They are run when
@@ -4224,6 +4369,7 @@ MIXES_CHECK = ("where and clip mixes", [sys.executable, "scripts/check_native_op
 RUST_CHECK = ("rust backend", [sys.executable, "scripts/check_ir_and_rust.py"])
 NAMES_CHECK = ("names", [sys.executable, "scripts/check_names.py"])
 RUST_LIVE_CHECK = ("rust live", [sys.executable, "scripts/check_rust_live.py"])
+LATE_CHECK = ("late rows", [sys.executable, "scripts/check_late_rows.py"])
 RUST_FILES = {"runtime/hto_rt.rs", "hitherto/emit_rust.py"}
 STREAM_FILES = {"runtime/hto_rt_stream.py", "hitherto/emit_stream.py"}
 POLARS_FILES = {"runtime/hto_rt_polars.py", "hitherto/emit_polars.py"}
@@ -4318,7 +4464,7 @@ def try_bug(work, bug):
         elif rel in POLARS_FILES:
             checks = [POLARS_CHECK, MIXES_CHECK]
         elif rel in STREAM_FILES:
-            checks = [STREAM_LIVE_CHECK, STREAM_BACKEND_CHECK, MIXES_CHECK, NAMES_CHECK]
+            checks = [STREAM_LIVE_CHECK, LATE_CHECK, STREAM_BACKEND_CHECK, MIXES_CHECK, NAMES_CHECK]
         elif rel in RUST_FILES:
             checks = [NATIVE_RUST_CHECK, RUST_CHECK, RUST_LIVE_CHECK, NAMES_CHECK]
         elif rel in OCAML_INCR_FILES:

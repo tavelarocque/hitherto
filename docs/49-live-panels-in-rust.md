@@ -71,7 +71,7 @@ There are 18 new bugs: 14 in the Rust live runtime, 3 in the engine the Rust gen
 
 ## Limits
 
-- As in C++, live mode needs rows in time order across all inputs, and refuses a late row rather than holding it.
+- As in C++, live mode needs rows in time order across all inputs, and refuses a late row rather than holding it. (Since docs/50, `set_lateness` holds rows up to a lateness.)
 - Centred `rolling` and `paired`, `ever`, `as_of`, `latest_revision`, and `clip` or `where` with a stream or panel bound or branch run in `run(...)` only.
 - The Rust and C++ engines were checked against each other byte for byte while this was built, but the check in the repository compares each with pandas and the Python streaming backend, not with each other.
 

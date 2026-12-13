@@ -57,6 +57,116 @@ let with_cutoff (node : 'a list signal Incr.t) : 'a list signal Incr.t =
   node
 ;;
 
+(* Rows held for lateness. In live mode with a lateness of L nanoseconds a row
+   may come up to L earlier than the latest row seen. It waits here and goes
+   in, in time order, once the latest row is L past it, so the operators still
+   see rows in time order. Rows with equal times go in in the order they came.
+   A row before the floor (the latest row less L, or the latest row let in if
+   that is later) is refused and nothing changes. A binary heap on (ts, seq). *)
+module Late_rows = struct
+  type row =
+    { ts : Int64.t
+    ; seq : int
+    ; input : int
+    ; sym : string
+    ; value : float
+    }
+
+  type t =
+    { mutable heap : row array
+    ; mutable size : int
+    ; mutable seq : int
+    ; mutable lateness : Int64.t
+    ; mutable max : Int64.t option
+    }
+
+  let create () = { heap = [||]; size = 0; seq = 0; lateness = 0L; max = None }
+  let lateness t = t.lateness
+
+  let set_lateness t ns =
+    if Int64.(ns < 0L)
+    then invalid_arg (Printf.sprintf "lateness must not be negative, got %Ld" ns);
+    t.lateness <- ns
+  ;;
+
+  let is_empty t = t.size = 0
+
+  (* The latest row less the lateness, or the least time if no row came yet. *)
+  let frontier t =
+    match t.max with
+    | None -> Int64.min_value
+    | Some m ->
+      if Int64.(m < min_value + t.lateness) then Int64.min_value else Int64.(m - t.lateness)
+  ;;
+
+  let earlier a b = Int64.(a.ts < b.ts) || (Int64.(a.ts = b.ts) && a.seq < b.seq)
+
+  let swap h i j =
+    let x = h.(i) in
+    h.(i) <- h.(j);
+    h.(j) <- x
+  ;;
+
+  let hold t ~ts ~input ~sym ~value ~clock =
+    let floor = frontier t in
+    let floor =
+      match clock with
+      | Some c when Int64.(c > floor) -> c
+      | _ -> floor
+    in
+    if (Option.is_some t.max || Option.is_some clock) && Int64.(ts < floor)
+    then
+      invalid_arg
+        (Printf.sprintf
+           "live mode takes rows at most %Ld ns late: got %Ld, but rows before %Ld are closed"
+           t.lateness
+           ts
+           floor);
+    let r = { ts; seq = t.seq; input; sym; value } in
+    t.seq <- t.seq + 1;
+    if t.size = Array.length t.heap
+    then (
+      let h = Array.create ~len:(Int.max 16 (2 * t.size)) r in
+      Array.blit ~src:t.heap ~src_pos:0 ~dst:h ~dst_pos:0 ~len:t.size;
+      t.heap <- h);
+    t.heap.(t.size) <- r;
+    let i = ref t.size in
+    t.size <- t.size + 1;
+    while !i > 0 && earlier t.heap.(!i) t.heap.((!i - 1) / 2) do
+      swap t.heap !i ((!i - 1) / 2);
+      i := (!i - 1) / 2
+    done;
+    match t.max with
+    | Some m when Int64.(ts <= m) -> ()
+    | _ -> t.max <- Some ts
+  ;;
+
+  (* The earliest held row if it is at or before [upto]. *)
+  let pop_upto t upto =
+    if t.size = 0 || Int64.(t.heap.(0).ts > upto)
+    then None
+    else (
+      let top = t.heap.(0) in
+      t.size <- t.size - 1;
+      t.heap.(0) <- t.heap.(t.size);
+      let i = ref 0 in
+      let go = ref true in
+      while !go do
+        let l = (2 * !i) + 1 in
+        let r = l + 1 in
+        let m = ref !i in
+        if l < t.size && earlier t.heap.(l) t.heap.(!m) then m := l;
+        if r < t.size && earlier t.heap.(r) t.heap.(!m) then m := r;
+        if !m = !i
+        then go := false
+        else (
+          swap t.heap !i !m;
+          i := !m)
+      done;
+      Some top)
+  ;;
+end
+
 let update_wm_ref (r : Int64.t option ref) (w : Int64.t) : unit =
   match !r with
   | None -> r := Some w

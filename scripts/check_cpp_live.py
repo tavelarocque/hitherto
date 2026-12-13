@@ -23,12 +23,16 @@ Requires:
       `scripts/check_ocaml_live.py` do;
   (e) live mode refuses out-of-order pushes with an exception, and explicit
       `advance(wm)` at an exact bar boundary releases `present` and `top`
-      before `flush`.
+      before `flush`;
+  (f) with each row delayed by up to a lateness (scripts/check_late_rows.py)
+      and `set_lateness` set, (a) and (b) still hold, a row later than the
+      lateness is refused, and a row before one `advance` let in is refused.
 
 Pass `--real-day` or `--only-real-day` to replay `examples/many_stocks.hto`
 live on the real 200-stock NASDAQ day in `demo/data/panels/2020-01-30/`,
 verify full-day pandas parity and push-for-push Python parity on the first
-20,000 rows, and measure compute-only ns/event (best of three).
+20,000 rows, measure compute-only ns/event (best of three), and do both
+checks again with each row delayed by up to 2 s.
 """
 
 import argparse
@@ -71,6 +75,7 @@ SNAPPED_SEED = 11
 ALL_SEEDS = SEEDS + (SNAPPED_SEED,)
 SEC = 1_000_000_000
 REAL_DATA_DIR = os.path.join(ROOT, "demo", "data", "panels", "2020-01-30")
+REAL_LATENESS = 2 * SEC
 
 LIVE_OPS_SRC = """\
 input mid   : Panel[event, lag 0ms]
@@ -201,6 +206,9 @@ static std::vector<RawEvent> read_events(const std::string& path) {
   return out;
 }
 
+// Set from the command line for the late replays; 0 replays rows as they come.
+static std::int64_t g_lateness = 0;
+
 struct TimedRow {
   std::string sym;
   std::int64_t ts;
@@ -245,6 +253,7 @@ static void replay_many_live(const std::string& dir, const std::string& in_name,
                              const std::string& out_name, bool bench_three) {
   const auto events = read_events(dir + "/" + in_name);
   gen_many::StreamEngine eng(true);
+  if (g_lateness > 0) eng.set_lateness(g_lateness);
   std::vector<std::vector<TimedRow>> cols(6);
 
   auto drain = [&](std::int64_t idx) {
@@ -339,6 +348,7 @@ static void replay_beta_live(const std::string& dir, const std::string& in_name,
                              const std::string& out_name) {
   const auto events = read_events(dir + "/" + in_name);
   gen_beta::StreamEngine eng(true);
+  if (g_lateness > 0) eng.set_lateness(g_lateness);
   std::vector<std::vector<TimedRow>> cols(3);
   auto drain = [&](std::int64_t idx) {
     append_panel(cols[0], eng.exposure(), eng.symbols(), idx);
@@ -361,6 +371,7 @@ static void replay_live_ops(const std::string& dir, const std::string& in_name,
                             const std::string& out_name) {
   const auto events = read_events(dir + "/" + in_name);
   gen_live_ops::StreamEngine eng(true);
+  if (g_lateness > 0) eng.set_lateness(g_lateness);
   std::vector<std::vector<TimedRow>> cols(9);
   auto drain = [&](std::int64_t idx) {
     append_panel(cols[0], eng.top_at_start(), eng.symbols(), idx);
@@ -390,6 +401,7 @@ static void replay_extra_ops(const std::string& dir, const std::string& in_name,
                              const std::string& out_name) {
   const auto events = read_events(dir + "/" + in_name);
   gen_extra_ops::StreamEngine eng(true);
+  if (g_lateness > 0) eng.set_lateness(g_lateness);
   std::vector<std::vector<TimedRow>> cols(@EXTRA_COUNT@);
   auto drain = [&](std::int64_t idx) {
 @EXTRA_DRAIN@
@@ -480,14 +492,67 @@ static void test_live_api() {
     if (!refused_after_flush) throw std::runtime_error("push after flush was not refused");
   }
 
-  std::printf("live API checks passed (out-of-order refusal + explicit advance + post-flush guard)\n");
+  // 3. Lateness: a row up to the lateness late is held, one later is refused
+  //    and changes nothing, and the lateness is fixed once a row is pushed.
+  {
+    gen_many::StreamEngine eng3(true);
+    bool refused_negative = false;
+    try {
+      eng3.set_lateness(-1);
+    } catch (const std::invalid_argument&) {
+      refused_negative = true;
+    }
+    if (!refused_negative) throw std::runtime_error("a negative lateness was taken");
+    eng3.set_lateness(INT64_C(1000000000));
+    if (eng3.lateness() != INT64_C(1000000000)) throw std::runtime_error("lateness not kept");
+    eng3.push_mid("AAPL", INT64_C(2000000000), 100.0);
+    eng3.push_mid("MSFT", INT64_C(1000000000), 200.0);  // exactly the lateness late: held
+    bool refused_late = false;
+    try {
+      eng3.push_mid("MSFT", INT64_C(999999999), 200.0);
+    } catch (const std::invalid_argument&) {
+      refused_late = true;
+    }
+    if (!refused_late) throw std::runtime_error("a row later than the lateness was taken");
+    bool refused_change = false;
+    try {
+      eng3.set_lateness(0);
+    } catch (const std::runtime_error&) {
+      refused_change = true;
+    }
+    if (!refused_change) throw std::runtime_error("the lateness changed after a push");
+  }
+
+  // 4. advance lets held rows up to its watermark in; then a row before one
+  //    that went in is refused, though it is within the lateness.
+  {
+    gen_many::StreamEngine eng4(true);
+    eng4.set_lateness(INT64_C(1000000000));
+    eng4.push_mid("AAPL", INT64_C(5000000000), 100.0);
+    eng4.push_mid("MSFT", INT64_C(4500000000), 200.0);
+    eng4.advance(INT64_C(4800000000));
+    bool refused_closed = false;
+    try {
+      eng4.push_mid("AAPL", INT64_C(4200000000), 100.0);
+    } catch (const std::invalid_argument&) {
+      refused_closed = true;
+    }
+    if (!refused_closed) throw std::runtime_error("a row before one that advance let in was taken");
+  }
+
+  std::printf("live API checks passed (out-of-order refusal + explicit advance + post-flush guard + lateness)\n");
 }
 
 int main(int argc, char** argv) {
   const std::string dir = argc > 1 ? argv[1] : ".";
   const std::string mode = argc > 2 ? argv[2] : "invented";
   if (mode == "real") {
-    const bool bench = (argc > 3 && std::string(argv[3]) == "bench");
+    bool bench = false;
+    for (int i = 3; i < argc; ++i) {
+      const std::string a = argv[i];
+      if (a == "bench") bench = true;
+      if (a.rfind("late=", 0) == 0) g_lateness = std::stoll(a.substr(5));
+    }
     replay_many_live(dir, "real_events.bin", "real_out.bin", bench);
   } else {
     test_live_api();
@@ -498,6 +563,19 @@ int main(int argc, char** argv) {
     replay_beta_live(dir, "beta_events.bin", "beta_out.bin");
     replay_live_ops(dir, "live_ops_events.bin", "live_ops_out.bin");
     replay_extra_ops(dir, "extra_ops_events.bin", "extra_ops_out.bin");
+    // The same programs again, each row delayed by up to the lateness.
+    for (int i = 3; i < argc; ++i) {
+      g_lateness = std::stoll(argv[i]);
+      const std::string p = "late" + std::string(argv[i]) + "_";
+      for (int seed : {7, 8, 9, 10, 11}) {
+        replay_many_live(dir, p + "many_s" + std::to_string(seed) + "_events.bin",
+                         p + "many_s" + std::to_string(seed) + "_out.bin", false);
+      }
+      replay_beta_live(dir, p + "beta_events.bin", p + "beta_out.bin");
+      replay_live_ops(dir, p + "live_ops_events.bin", p + "live_ops_out.bin");
+      replay_extra_ops(dir, p + "extra_ops_events.bin", p + "extra_ops_out.bin");
+    }
+    g_lateness = 0;
   }
   return 0;
 }
@@ -542,9 +620,10 @@ def strip_idx(timed):
     }
 
 
-def python_live_many(rows):
+def python_live_many(rows, lateness=0):
     eng = hitherto.compile_file(MANY, backend="stream").stream()
     eng.live = True
+    eng.set_lateness(lateness)
     out = {name: {} for name in MANY_FEATURES}
     for idx, (t, _, code, sym, v) in enumerate(rows):
         if code == 0:
@@ -565,9 +644,10 @@ def python_live_many(rows):
     return out
 
 
-def python_live_beta(rows):
+def python_live_beta(rows, lateness=0):
     eng = hitherto.compile_file(BETA, backend="stream").stream()
     eng.live = True
+    eng.set_lateness(lateness)
     out = {name: {} for name in BETA_FEATURES}
     for idx, (t, _, code, sym, v) in enumerate(rows):
         if code == 0:
@@ -586,9 +666,10 @@ def python_live_beta(rows):
     return out
 
 
-def python_live_ops(rows):
+def python_live_ops(rows, lateness=0):
     eng = hitherto.compile(LIVE_OPS_SRC, name="live_ops.hto", backend="stream").stream()
     eng.live = True
+    eng.set_lateness(lateness)
     out = {name: {} for name in LIVE_OPS_FEATURES}
     for idx, (t, _, code, sym, v) in enumerate(rows):
         if code == 0:
@@ -636,9 +717,10 @@ def ordered_extra(mid, flow, index, univ):
     return rows
 
 
-def python_live_extra(rows):
+def python_live_extra(rows, lateness=0):
     eng = hitherto.compile(EXTRA_OPS_SRC, name="extra_ops.hto", backend="stream").stream()
     eng.live = True
+    eng.set_lateness(lateness)
     out = {name: {} for name in EXTRA_OPS_FEATURES}
     for idx, (t, _, code, sym, v) in enumerate(rows):
         if code == 0:
@@ -771,6 +853,24 @@ def compute_clock_and_wm(rows):
     return clocks, wms
 
 
+def live_ops_inputs():
+    lmid, lflow, lindex_full = invented_panel(7)
+    cut = lindex_full.index[0] + pd.Timedelta("10s")
+    return lmid, lflow, lindex_full[lindex_full.index < cut]
+
+
+def extra_ops_inputs():
+    emid, eflow, eindex = invented_panel(7)
+    # A declared bar-1s universe covering a rotating subset of symbols.
+    t0 = ns(emid["AAPL"].index)[0]
+    t_start = ((t0 + SEC - 1) // SEC) * SEC
+    euniv = {}
+    for idx_s, sym in enumerate(sorted(emid)):
+        bar_ts = np.arange(t_start + idx_s * 2 * SEC, t_start + 120 * SEC, 2 * SEC, dtype="int64")
+        euniv[sym] = pd.DatetimeIndex(bar_ts.astype("datetime64[ns]"))
+    return emid, eflow, eindex, euniv
+
+
 def run_invented(cxx, build=build_cpp_binary, backend="C++20", banner=None):
     """Replays the invented panels through the binary `build(tool, tmp)`
     makes. scripts/check_rust_live.py passes its own."""
@@ -787,25 +887,23 @@ def run_invented(cxx, build=build_cpp_binary, backend="C++20", banner=None):
         brows = ordered_beta(bmid, bindex)
         write_panel_events(os.path.join(tmp, "beta_events.bin"), brows)
 
-        lmid, lflow, lindex_full = invented_panel(7)
-        cut = lindex_full.index[0] + pd.Timedelta("10s")
-        lindex = lindex_full[lindex_full.index < cut]
+        lmid, lflow, lindex = live_ops_inputs()
         lrows = ordered_many(lmid, lflow, lindex)
         write_panel_events(os.path.join(tmp, "live_ops_events.bin"), lrows)
 
-        emid, eflow, eindex = invented_panel(7)
-        # Build a declared bar-1s universe covering a rotating subset of symbols.
-        t0 = ns(emid["AAPL"].index)[0]
-        t_start = ((t0 + SEC - 1) // SEC) * SEC
-        euniv = {}
-        for idx_s, sym in enumerate(sorted(emid)):
-            bar_ts = np.arange(t_start + idx_s * 2 * SEC, t_start + 120 * SEC, 2 * SEC, dtype="int64")
-            euniv[sym] = pd.DatetimeIndex(bar_ts.astype("datetime64[ns]"))
+        emid, eflow, eindex, euniv = extra_ops_inputs()
         erows = ordered_extra(emid, eflow, eindex, euniv)
         write_panel_events(os.path.join(tmp, "extra_ops_events.bin"), erows)
 
+        import check_late_rows as clr
+        late_progs = clr.programs()
+        for _, tag, lseed, lrows_, _, _, _ in late_progs:
+            for lateness in clr.LATENESSES:
+                write_panel_events(os.path.join(tmp, f"late{lateness}_{tag}_events.bin"),
+                                   clr.late_order(lrows_, lateness, lseed))
+
         exe = build(cxx, tmp)
-        subprocess.run([exe, tmp, "invented"], cwd=tmp, check=True)
+        subprocess.run([exe, tmp, "invented"] + [str(x) for x in clr.LATENESSES], cwd=tmp, check=True)
 
         totals = {name: [0, 0] for name in CROSS}
         lags = {name: [] for name in CROSS}
@@ -909,9 +1007,27 @@ def run_invented(cxx, build=build_cpp_binary, backend="C++20", banner=None):
             % format(n_eo, ",")
         )
 
+        n_late = 0
+        for label, tag, lseed, lrows_, replay, lexpected, lfeatures in late_progs:
+            for lateness in clr.LATENESSES:
+                got = read_timed_out(os.path.join(tmp, f"late{lateness}_{tag}_out.bin"), lfeatures)
+                lab = f"{label} lateness {lateness}"
+                p_lp, n_l = check_against("pandas " + lab, strip_idx(got), lexpected, lfeatures)
+                assert not p_lp, f"{lab} pandas diff: {p_lp[:5]}"
+                p_ls, _ = compare_release_pushes(lab, got, replay(clr.late_order(lrows_, lateness, lseed), lateness),
+                                                 lfeatures)
+                assert not p_ls, f"{lab} push-parity diff: {p_ls[:5]}"
+                n_late += n_l
+        print(
+            "  late rows (each row delayed up to %s ms): %s rows over %d programs match pandas & "
+            "python-stream push-for-push"
+            % (" and ".join(str(x // 1_000_000) for x in clr.LATENESSES), format(n_late, ","), len(late_progs))
+        )
+
     print(
         "%s live verified (%s): pandas parity + exact push-index parity with Python stream "
-        "on %d many_stocks seeds (one with shared timestamps), market_beta, live_ops, and extra_ops"
+        "on %d many_stocks seeds (one with shared timestamps), market_beta, live_ops, and extra_ops, "
+        "in time order and with late rows"
         % (backend, banner, len(ALL_SEEDS))
     )
     return 0
@@ -1012,6 +1128,38 @@ def run_real_day(cxx, py_limit=20000, build=build_cpp_binary, backend="C++20", b
             f"  python stream push-parity on {len(slice_rows):,} real input rows: "
             f"{n_slice:,} feature rows match push-for-push within {TOL:g} relative (python {py_secs:.2f}s)"
         )
+
+        # The whole day again with each row delayed by up to REAL_LATENESS,
+        # then the slice against the Python engine with the same delays.
+        import check_late_rows as clr
+        late_rows = clr.late_order_np(rows, REAL_LATENESS, 30)
+        n_inv = clr.inversions(late_rows)
+        write_panel_events(os.path.join(tmp, "real_events.bin"), late_rows)
+        del late_rows
+        subprocess.run([exe, tmp, "real", f"late={REAL_LATENESS}"], cwd=tmp, check=True)
+        late_timed = read_timed_out(os.path.join(tmp, "real_out.bin"), MANY_FEATURES)
+        problems, n_late = check_against("real-day late pandas", strip_idx(late_timed), expected, MANY_FEATURES)
+        if problems:
+            for p in problems[:10]:
+                print("DIFF", p)
+            print(f"REAL-DAY LATE PANDAS CHECK FAILED: {len(problems)} differences")
+            return 1
+        del late_timed
+        print(f"  full day, rows delayed up to {REAL_LATENESS // 1_000_000} ms ({n_inv:,} arrive out of order): "
+              f"{n_late:,} feature rows match pandas")
+        late_slice = clr.late_order(slice_rows, REAL_LATENESS, 31)
+        write_panel_events(os.path.join(tmp, "real_events.bin"), late_slice)
+        subprocess.run([exe, tmp, "real", f"late={REAL_LATENESS}"], cwd=tmp, check=True)
+        cc_late = read_timed_out(os.path.join(tmp, "real_out.bin"), MANY_FEATURES)
+        p_push, n_ls = compare_release_pushes("real-day late slice", cc_late,
+                                              python_live_many(late_slice, REAL_LATENESS), MANY_FEATURES)
+        if p_push:
+            for p in p_push[:10]:
+                print("DIFF", p)
+            print(f"REAL-DAY LATE PUSH-PARITY FAILED: {len(p_push)} differences")
+            return 1
+        print(f"  the same delays on {len(slice_rows):,} real input rows: {n_ls:,} feature rows match "
+              f"Python stream push-for-push")
 
     print(
         f"{backend} real-day live verified ({banner}): {n_rows:,} feature rows across {len(mid)} stocks "

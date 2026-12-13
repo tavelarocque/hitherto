@@ -95,6 +95,6 @@ Watermarks cost nothing measurable when live mode is off. The non-live replay of
 
 ## Limits
 
-- Live mode requires rows in non-decreasing timestamp order across all inputs. Late or out-of-order rows are rejected rather than buffered with a lateness tolerance.
+- Live mode requires rows in non-decreasing timestamp order across all inputs. Late or out-of-order rows are rejected rather than buffered with a lateness tolerance. (Since docs/50, `set_lateness` holds rows up to a lateness.)
 - Each distinct timestamp advances the watermark across every active symbol in every panel node, so live mode costs more per row than non-live mode when many symbols are active.
 - The C++ backend still runs panel programs in batch only.

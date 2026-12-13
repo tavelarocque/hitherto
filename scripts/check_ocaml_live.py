@@ -18,11 +18,15 @@ Requires:
   (d) more than 90% of cross-sectional rows released before the end, printing
       the share and median/95th lateness as `scripts/check_stream_live.py` does;
   (e) live mode refuses out-of-order pushes, and explicit `advance ~wm`
-      releases completed bars before `flush`.
+      releases completed bars before `flush`;
+  (f) with each row delayed by up to a lateness (scripts/check_late_rows.py)
+      and `set_lateness` set, (a) and (b) still hold, a row later than the
+      lateness is refused, and a row before one `advance` let in is refused.
 
 Pass `--real-day` to also replay `examples/many_stocks.hto` live on the real
 200-stock NASDAQ day in `demo/data/panels/2020-01-30/` and compare release push
-indices and values with the Python streaming backend.
+indices and values with the Python streaming backend, in time order and with
+each row delayed by up to 2 s.
 """
 
 import argparse
@@ -71,6 +75,7 @@ SNAPPED_SEED = 11
 ALL_SEEDS = SEEDS + (SNAPPED_SEED,)
 SEC = 1_000_000_000
 REAL_DATA_DIR = os.path.join(ROOT, "demo", "data", "panels", "2020-01-30")
+REAL_LATENESS = 2 * SEC
 
 LIVE_OPS_SRC = """\
 input mid   : Panel[event, lag 0ms]
@@ -111,6 +116,9 @@ DUNE = "(executable\n (name live_main)\n (libraries core incremental))\n"
 LIVE_MAIN_ML = r'''
 open Core
 
+(* Set from the command line for the late replays; 0 replays rows as they come. *)
+let g_lateness = ref 0L
+
 let write_timed_out path queues =
   let hdr = Bytes.create 8 in
   let slen_buf = Bytes.create 2 in
@@ -139,6 +147,7 @@ let replay_many_live dir in_name out_name =
   in
   let n = Int64.to_int_exn (i64 ()) in
   let eng = Many_stocks.create ~live:true () in
+  if Int64.(!g_lateness > 0L) then Many_stocks.set_lateness eng !g_lateness;
   let features =
     [ "momentum", Many_stocks.momentum
     ; "imbalance", Many_stocks.imbalance
@@ -186,6 +195,7 @@ let replay_beta_live dir in_name out_name =
   in
   let n = Int64.to_int_exn (i64 ()) in
   let eng = Market_beta.create ~live:true () in
+  if Int64.(!g_lateness > 0L) then Market_beta.set_lateness eng !g_lateness;
   let queues =
     [ "exposure", Market_beta.exposure, Queue.create ()
     ; "residual", Market_beta.residual, Queue.create ()
@@ -226,6 +236,7 @@ let replay_live_ops dir in_name out_name =
   in
   let n = Int64.to_int_exn (i64 ()) in
   let eng = Live_ops.create ~live:true () in
+  if Int64.(!g_lateness > 0L) then Live_ops.set_lateness eng !g_lateness;
   let queues =
     [ "top_at_start", Live_ops.top_at_start, Queue.create ()
     ; "stream_at_start", (fun e -> List.map (Live_ops.stream_at_start e) ~f:(fun r -> "", r)), Queue.create ()
@@ -307,7 +318,33 @@ let test_live_api () =
   let msft = List.Assoc.find_exn rel2 ~equal:String.equal "MSFT" in
   if not Float.(aapl.value > 0.0 && msft.value < 0.0)
   then failwith "unexpected relative values after explicit advance";
-  printf "live API checks passed (out-of-order refusal + explicit advance)\n%!"
+  (* 3. Lateness: a row up to the lateness late is held, one later is refused,
+     and the lateness is fixed once a row is pushed. *)
+  let eng3 = Many_stocks.create ~live:true () in
+  (match Many_stocks.set_lateness eng3 (-1L) with
+   | () -> failwith "a negative lateness was taken"
+   | exception Invalid_argument _ -> ());
+  Many_stocks.set_lateness eng3 1_000_000_000L;
+  if not Int64.(Many_stocks.lateness eng3 = 1_000_000_000L) then failwith "lateness not kept";
+  Many_stocks.push_mid eng3 ~sym:"AAPL" ~ts:2_000_000_000L 100.0;
+  Many_stocks.push_mid eng3 ~sym:"MSFT" ~ts:1_000_000_000L 200.0;
+  (match Many_stocks.push_mid eng3 ~sym:"MSFT" ~ts:999_999_999L 200.0 with
+   | () -> failwith "a row later than the lateness was taken"
+   | exception Invalid_argument _ -> ());
+  (match Many_stocks.set_lateness eng3 0L with
+   | () -> failwith "the lateness changed after a push"
+   | exception Failure _ -> ());
+  (* 4. advance lets held rows up to its watermark in; then a row before one
+     that went in is refused, though it is within the lateness. *)
+  let eng4 = Many_stocks.create ~live:true () in
+  Many_stocks.set_lateness eng4 1_000_000_000L;
+  Many_stocks.push_mid eng4 ~sym:"AAPL" ~ts:5_000_000_000L 100.0;
+  Many_stocks.push_mid eng4 ~sym:"MSFT" ~ts:4_500_000_000L 200.0;
+  Many_stocks.advance eng4 ~wm:4_800_000_000L;
+  (match Many_stocks.push_mid eng4 ~sym:"AAPL" ~ts:4_200_000_000L 100.0 with
+   | () -> failwith "a row before one that advance let in was taken"
+   | exception Invalid_argument _ -> ());
+  printf "live API checks passed (out-of-order refusal + explicit advance + lateness)\n%!"
 ;;
 
 let () =
@@ -315,7 +352,11 @@ let () =
   let dir = if Array.length argv > 1 then argv.(1) else "." in
   let mode = if Array.length argv > 2 then argv.(2) else "invented" in
   if String.equal mode "real"
-  then replay_many_live dir "real_events.bin" "real_out.bin"
+  then (
+    Array.iteri argv ~f:(fun i a ->
+      if i >= 3 && String.is_prefix a ~prefix:"late="
+      then g_lateness := Int64.of_string (String.drop_prefix a 5));
+    replay_many_live dir "real_events.bin" "real_out.bin")
   else (
     test_live_api ();
     List.iter [ 7; 8; 9; 10; 11 ] ~f:(fun seed ->
@@ -324,7 +365,21 @@ let () =
         (Printf.sprintf "many_s%d_events.bin" seed)
         (Printf.sprintf "many_s%d_out.bin" seed));
     replay_beta_live dir "beta_events.bin" "beta_out.bin";
-    replay_live_ops dir "live_ops_events.bin" "live_ops_out.bin")
+    replay_live_ops dir "live_ops_events.bin" "live_ops_out.bin";
+    (* The same programs again, each row delayed by up to the lateness. *)
+    Array.iteri argv ~f:(fun i a ->
+      if i >= 3
+      then (
+        g_lateness := Int64.of_string a;
+        let p = "late" ^ a ^ "_" in
+        List.iter [ 7; 8; 9; 10; 11 ] ~f:(fun seed ->
+          replay_many_live
+            dir
+            (Printf.sprintf "%smany_s%d_events.bin" p seed)
+            (Printf.sprintf "%smany_s%d_out.bin" p seed));
+        replay_beta_live dir (p ^ "beta_events.bin") (p ^ "beta_out.bin");
+        replay_live_ops dir (p ^ "live_ops_events.bin") (p ^ "live_ops_out.bin")));
+    g_lateness := 0L)
 ;;
 '''
 
@@ -353,9 +408,10 @@ def strip_idx(timed):
     }
 
 
-def python_live_many(mid, flow, index, rows):
+def python_live_many(mid, flow, index, rows, lateness=0):
     eng = hitherto.compile_file(MANY, backend="stream").stream()
     eng.live = True
+    eng.set_lateness(lateness)
     out = {name: {} for name in MANY_FEATURES}
     for idx, (t, _, code, sym, v) in enumerate(rows):
         if code == 0:
@@ -376,9 +432,10 @@ def python_live_many(mid, flow, index, rows):
     return out
 
 
-def python_live_beta(rows):
+def python_live_beta(rows, lateness=0):
     eng = hitherto.compile_file(BETA, backend="stream").stream()
     eng.live = True
+    eng.set_lateness(lateness)
     out = {name: {} for name in BETA_FEATURES}
     for idx, (t, _, code, sym, v) in enumerate(rows):
         if code == 0:
@@ -397,9 +454,10 @@ def python_live_beta(rows):
     return out
 
 
-def python_live_ops(rows):
+def python_live_ops(rows, lateness=0):
     eng = hitherto.compile(LIVE_OPS_SRC, name="live_ops.hto", backend="stream").stream()
     eng.live = True
+    eng.set_lateness(lateness)
     out = {name: {} for name in LIVE_OPS_FEATURES}
     for idx, (t, _, code, sym, v) in enumerate(rows):
         if code == 0:
@@ -528,6 +586,13 @@ def compute_clock_and_wm(rows):
     return clocks, wms
 
 
+def _py_many(rows, lateness):
+    return python_live_many(None, None, None, rows, lateness)
+
+
+ccl_py = {"many": _py_many, "beta": python_live_beta}
+
+
 def run_invented():
     with tempfile.TemporaryDirectory(prefix="hto-ocaml-live-") as tmp:
         seed_data = {}
@@ -549,11 +614,28 @@ def run_invented():
         lrows = ordered_many(lmid, lflow, lindex)
         write_panel_events(os.path.join(tmp, "live_ops_events.bin"), lrows)
 
+        # The programs again with each row delayed by up to a lateness
+        # (scripts/check_late_rows.py); live_ops is this file's own.
+        import check_late_rows as clr
+        lo_exp_raw = hitherto.compile(LIVE_OPS_SRC, name="live_ops.hto", backend="pandas").run(
+            mid=lmid, flow=lflow, index=lindex)["features"]
+        late_progs = [p for p in clr.programs() if p[1].startswith("many_s") or p[1] == "beta"]
+        late_progs = [
+            (label, tag, lseed, lrows_, (lambda r, l, _m=ccl_py[tag[:4]]: _m(r, l)), lexp, lfeat)
+            for label, tag, lseed, lrows_, _, lexp, lfeat in late_progs
+        ] + [("live_ops", "live_ops", 22, lrows, python_live_ops,
+              {f: ({"": lo_exp_raw[f]} if f in LIVE_OPS_STREAM_FEATURES else lo_exp_raw[f])
+               for f in LIVE_OPS_FEATURES}, LIVE_OPS_FEATURES)]
+        for _, tag, lseed, lrows_, _, _, _ in late_progs:
+            for lateness in clr.LATENESSES:
+                write_panel_events(os.path.join(tmp, f"late{lateness}_{tag}_events.bin"),
+                                   clr.late_order(lrows_, lateness, lseed))
+
         exe = build_dune_project(tmp)
         if exe is None:
             return 2
 
-        subprocess.run([exe, tmp, "invented"], cwd=tmp, check=True)
+        subprocess.run([exe, tmp, "invented"] + [str(x) for x in clr.LATENESSES], cwd=tmp, check=True)
 
         totals = {name: [0, 0] for name in CROSS}
         lags = {name: [] for name in CROSS}
@@ -643,9 +725,27 @@ def run_invented():
             % format(n_lo, ",")
         )
 
+        n_late = 0
+        for label, tag, lseed, lrows_, replay, lexpected, lfeatures in late_progs:
+            for lateness in clr.LATENESSES:
+                got = read_timed_out(os.path.join(tmp, f"late{lateness}_{tag}_out.bin"), lfeatures)
+                lab = f"{label} lateness {lateness}"
+                p_lp, n_l = check_against("pandas " + lab, strip_idx(got), lexpected, lfeatures)
+                assert not p_lp, f"{lab} pandas diff: {p_lp[:5]}"
+                p_ls, _ = compare_release_pushes(lab, got, replay(clr.late_order(lrows_, lateness, lseed), lateness),
+                                                 lfeatures)
+                assert not p_ls, f"{lab} push-parity diff: {p_ls[:5]}"
+                n_late += n_l
+        print(
+            "  late rows (each row delayed up to %s ms): %s rows over %d programs match pandas & "
+            "python-stream push-for-push"
+            % (" and ".join(str(x // 1_000_000) for x in clr.LATENESSES), format(n_late, ","), len(late_progs))
+        )
+
     print(
         "OCaml Incremental live verified: pandas parity + exact push-index parity with Python stream "
-        "on %d many_stocks seeds (one with shared timestamps), market_beta, and live_ops" % len(ALL_SEEDS)
+        "on %d many_stocks seeds (one with shared timestamps), market_beta, and live_ops, in time order "
+        "and with late rows" % len(ALL_SEEDS)
     )
     return 0
 
@@ -748,6 +848,39 @@ def run_real_day(py_limit=20000):
             f"  python stream push-parity on {len(slice_rows):,} real input rows: "
             f"{n_slice:,} feature rows match push-for-push within {TOL:g} relative (python {py_secs:.2f}s)"
         )
+
+        # The whole day again with each row delayed by up to REAL_LATENESS,
+        # then the slice against the Python engine with the same delays.
+        import check_late_rows as clr
+        late_rows = clr.late_order_np(rows, REAL_LATENESS, 30)
+        n_inv = clr.inversions(late_rows)
+        write_panel_events(os.path.join(tmp, "real_events.bin"), late_rows)
+        del late_rows
+        subprocess.run([exe, tmp, "real", f"late={REAL_LATENESS}"], cwd=tmp, check=True)
+        late_timed = read_timed_out(os.path.join(tmp, "real_out.bin"), MANY_FEATURES)
+        problems, n_late = check_against("real-day late pandas", strip_idx(late_timed), expected, MANY_FEATURES)
+        if problems:
+            for p in problems[:10]:
+                print("DIFF", p)
+            print(f"REAL-DAY LATE PANDAS CHECK FAILED: {len(problems)} differences")
+            return 1
+        del late_timed
+        print(f"  full day, rows delayed up to {REAL_LATENESS // 1_000_000} ms ({n_inv:,} arrive out of order): "
+              f"{n_late:,} feature rows match pandas")
+        late_slice = clr.late_order(slice_rows, REAL_LATENESS, 31)
+        write_panel_events(os.path.join(tmp, "real_events.bin"), late_slice)
+        subprocess.run([exe, tmp, "real", f"late={REAL_LATENESS}"], cwd=tmp, check=True)
+        oc_late = read_timed_out(os.path.join(tmp, "real_out.bin"), MANY_FEATURES)
+        p_push, n_ls = compare_release_pushes("real-day late slice", oc_late,
+                                              python_live_many(None, None, None, late_slice, REAL_LATENESS),
+                                              MANY_FEATURES)
+        if p_push:
+            for p in p_push[:10]:
+                print("DIFF", p)
+            print(f"REAL-DAY LATE PUSH-PARITY FAILED: {len(p_push)} differences")
+            return 1
+        print(f"  the same delays on {len(slice_rows):,} real input rows: {n_ls:,} feature rows match "
+              f"Python stream push-for-push")
 
     print(
         f"OCaml Incremental real-day live verified: {n_rows:,} feature rows across {len(mid)} stocks "

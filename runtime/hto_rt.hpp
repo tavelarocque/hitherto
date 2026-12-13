@@ -2973,6 +2973,71 @@ class SymTable {
   std::unordered_map<std::string, SymId, StringHash, std::equal_to<>> to_id_;
 };
 
+// Rows held for lateness. In live mode with a lateness of L nanoseconds a row
+// may come up to L earlier than the latest row seen. It waits here and goes in,
+// in time order, once the latest row is L past it, so the operators still see
+// rows in time order. Rows with equal times go in in the order they came. A
+// row before the floor (the latest row less L, or the latest row let in if
+// that is later) is refused and nothing changes.
+struct HeldRow {
+  std::int64_t ts;
+  std::uint64_t seq;
+  std::uint32_t input;
+  SymId sym;
+  double value;
+};
+
+class LateRows {
+ public:
+  [[nodiscard]] std::int64_t lateness() const noexcept { return lateness_; }
+  void set_lateness(std::int64_t ns) {
+    if (ns < 0) throw std::invalid_argument("lateness must not be negative, got " + std::to_string(ns));
+    lateness_ = ns;
+  }
+  [[nodiscard]] bool empty() const noexcept { return heap_.empty(); }
+  // The latest row less the lateness, or the least time if no row came yet.
+  [[nodiscard]] std::int64_t frontier() const noexcept {
+    if (!has_max_) return std::numeric_limits<std::int64_t>::min();
+    if (max_ < std::numeric_limits<std::int64_t>::min() + lateness_) return std::numeric_limits<std::int64_t>::min();
+    return max_ - lateness_;
+  }
+  void hold(std::int64_t ts, std::uint32_t input, SymId sym, double value,
+            std::optional<std::int64_t> clock) {
+    std::int64_t floor = frontier();
+    if (clock.has_value() && *clock > floor) floor = *clock;
+    if ((has_max_ || clock.has_value()) && ts < floor) {
+      throw std::invalid_argument("live mode takes rows at most " + std::to_string(lateness_) +
+                                  " ns late: got " + std::to_string(ts) + ", but rows before " +
+                                  std::to_string(floor) + " are closed");
+    }
+    heap_.push_back({ts, seq_++, input, sym, value});
+    std::push_heap(heap_.begin(), heap_.end(), later);
+    if (!has_max_ || ts > max_) {
+      has_max_ = true;
+      max_ = ts;
+    }
+  }
+  [[nodiscard]] bool ready(std::int64_t upto) const noexcept {
+    return !heap_.empty() && heap_.front().ts <= upto;
+  }
+  HeldRow pop() {
+    std::pop_heap(heap_.begin(), heap_.end(), later);
+    const HeldRow r = heap_.back();
+    heap_.pop_back();
+    return r;
+  }
+
+ private:
+  static bool later(const HeldRow& a, const HeldRow& b) noexcept {
+    return a.ts != b.ts ? a.ts > b.ts : a.seq > b.seq;
+  }
+  std::vector<HeldRow> heap_;
+  std::uint64_t seq_ = 0;
+  std::int64_t lateness_ = 0;
+  std::int64_t max_ = 0;
+  bool has_max_ = false;
+};
+
 inline void update_wm(std::optional<std::int64_t>& cur, std::int64_t w) noexcept {
   if (!cur.has_value() || w > *cur) cur = w;
 }

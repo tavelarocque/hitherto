@@ -427,12 +427,15 @@ def program(source, checked):
         "  ; live : bool ref",
         "  ; clock : Int64.t option ref",
         "  ; max_ts : Int64.t ref",
+        "  ; late : Hto_rt_incr.Late_rows.t",
+        "  ; pushed : bool ref",
     ]
     for name, kind in fed:
         lines.append("  ; %s_var : %s Incr.Var.t" % (name, _VAR_TYPE[kind]))
     for fname, _, kind in features:
         lines.append("  ; %s_obs : %s Incr.Observer.t" % (fname, _VAR_TYPE[kind]))
         lines.append("  ; %s_adv : %s ref" % (fname, _VAR_TYPE[kind]))
+        lines.append("  ; %s_out : %s ref" % (fname, _VAR_TYPE[kind]))
     lines.append("  }")
     lines.append("")
 
@@ -462,16 +465,53 @@ def program(source, checked):
     lines.append("  ; live = ref live")
     lines.append("  ; clock = ref None")
     lines.append("  ; max_ts")
+    lines.append("  ; late = Hto_rt_incr.Late_rows.create ()")
+    lines.append("  ; pushed = ref false")
     for name, _ in fed:
         lines.append("  ; %s_var" % name)
     for fname, _, _ in features:
         lines.append("  ; %s_obs" % fname)
         lines.append("  ; %s_adv = ref []" % fname)
+        lines.append("  ; %s_out = ref []" % fname)
     lines.append("  }")
     lines.append(";;")
     lines.append("")
 
     lines.append("let set_live t v = t.live := v;;")
+    lines.append("")
+    lines.append("let set_lateness t ns =")
+    lines.append('  if !(t.pushed) then failwith "set the lateness before the first push";')
+    lines.append("  Hto_rt_incr.Late_rows.set_lateness t.late ns")
+    lines.append(";;")
+    lines.append("")
+    lines.append("let lateness t = Hto_rt_incr.Late_rows.lateness t.late;;")
+    lines.append("")
+    # What a feature getter returns: every row out of the last push, advance
+    # or flush. One push can let several held rows in, so each step's rows
+    # are added on.
+    lines.append("let clear_out t =")
+    if features:
+        for fname, _, _ in features:
+            lines.append("  if not (List.is_empty !(t.%s_out)) then t.%s_out := [];" % (fname, fname))
+        lines.append("  ()")
+    else:
+        lines.append("  ignore t")
+    lines.append(";;")
+    lines.append("")
+    lines.append("let collect t =")
+    if features:
+        for fname, _, _ in features:
+            lines.append("  (let cur =")
+            lines.append("     match !(t.%s_adv) with" % fname)
+            lines.append("     | [] -> Incr.Observer.value_exn t.%s_obs" % fname)
+            lines.append("     | xs -> xs @ Incr.Observer.value_exn t.%s_obs" % fname)
+            lines.append("   in")
+            lines.append("   if not (List.is_empty cur)")
+            lines.append("   then t.%s_out := (match !(t.%s_out) with [] -> cur | o -> o @ cur));" % (fname, fname))
+        lines.append("  ()")
+    else:
+        lines.append("  ignore t")
+    lines.append(";;")
     lines.append("")
 
     lines.append("let clear_inputs t =")
@@ -530,13 +570,6 @@ def program(source, checked):
         lines.append(";;")
         lines.append("")
 
-    lines.append("let advance t ~wm =")
-    lines.append("  clear_adv t;")
-    lines.append("  clear_inputs t;")
-    lines.append("  Incr.Var.set t.wm_var (Some wm);")
-    lines.append("  Incr.stabilize ()")
-    lines.append(";;")
-    lines.append("")
 
     def clear_others(me):
         for other, _ in fed:
@@ -548,45 +581,93 @@ def program(source, checked):
 
     # The end of the sample is the latest row pushed into a stream or panel,
     # as in the Python streaming engine; universe rows do not move it.
+    # `feed_<input>` puts one row in; `push_<input>` either feeds it or, in
+    # live mode with a lateness, holds it until the latest row is the
+    # lateness past it, and `release` feeds held rows in time order.
     for name, kind in fed:
         if kind == "stream":
-            lines.append("let push_%s t ~ts value =" % name)
+            lines.append("let feed_%s t ~ts value =" % name)
             lines.append("  tick t ts;")
             lines.append("  if Int64.(ts > !(t.max_ts)) then t.max_ts := ts;")
             lines.append("  if Option.is_some (Incr.Var.value t.wm_var) then Incr.Var.set t.wm_var None;")
             lines.append("  Incr.Var.set t.%s_var [ { Hto_rt_incr.ts; value } ];" % name)
         elif kind == "panel":
-            lines.append("let push_%s t ~sym ~ts value =" % name)
+            lines.append("let feed_%s t ~sym ~ts value =" % name)
             lines.append("  tick t ts;")
             lines.append("  if Int64.(ts > !(t.max_ts)) then t.max_ts := ts;")
             lines.append("  if Option.is_some (Incr.Var.value t.wm_var) then Incr.Var.set t.wm_var None;")
             lines.append("  Incr.Var.set t.%s_var [ sym, { Hto_rt_incr.ts; value } ];" % name)
         else:
-            lines.append("let push_%s t ~sym ~ts =" % name)
+            lines.append("let feed_%s t ~sym ~ts =" % name)
             lines.append("  tick t ts;")
             lines.append("  if Option.is_some (Incr.Var.value t.wm_var) then Incr.Var.set t.wm_var None;")
             lines.append("  Incr.Var.set t.%s_var [ sym, ts ];" % name)
         clear_others(name)
-        lines.append("  Incr.stabilize ()")
+        lines.append("  Incr.stabilize ();")
+        lines.append("  collect t")
         lines.append(";;")
         lines.append("")
 
+    if fed:
+        lines.append("let rec release t upto =")
+        lines.append("  match Hto_rt_incr.Late_rows.pop_upto t.late upto with")
+        lines.append("  | None -> ()")
+        lines.append("  | Some (r : Hto_rt_incr.Late_rows.row) ->")
+        lines.append("    (match r.input with")
+        for k, (name, kind) in enumerate(fed):
+            call = {"stream": "~ts:r.ts r.value", "panel": "~sym:r.sym ~ts:r.ts r.value",
+                    "universe": "~sym:r.sym ~ts:r.ts"}[kind]
+            lines.append("     | %d -> feed_%s t %s" % (k, name, call))
+        lines.append("     | _ -> ());")
+        lines.append("    release t upto")
+        lines.append(";;")
+        lines.append("")
+
+    for k, (name, kind) in enumerate(fed):
+        sig, held, args = {
+            "stream": ("~ts value", '~sym:"" ~value', "~ts value"),
+            "panel": ("~sym ~ts value", "~sym ~value", "~sym ~ts value"),
+            "universe": ("~sym ~ts", "~sym ~value:0.0", "~sym ~ts"),
+        }[kind]
+        lines.append("let push_%s t %s =" % (name, sig))
+        lines.append("  clear_out t;")
+        lines.append("  t.pushed := true;")
+        lines.append("  if !(t.live) && Int64.(Hto_rt_incr.Late_rows.lateness t.late > 0L)")
+        lines.append("  then (")
+        lines.append("    Hto_rt_incr.Late_rows.hold t.late ~ts ~input:%d %s ~clock:!(t.clock);" % (k, held))
+        lines.append("    release t (Hto_rt_incr.Late_rows.frontier t.late))")
+        lines.append("  else feed_%s t %s" % (name, args))
+        lines.append(";;")
+        lines.append("")
+
+    lines.append("let advance t ~wm =")
+    lines.append("  clear_out t;")
+    if fed:
+        lines.append("  release t wm;")
+    lines.append("  clear_adv t;")
+    lines.append("  clear_inputs t;")
+    lines.append("  Incr.Var.set t.wm_var (Some wm);")
+    lines.append("  Incr.stabilize ();")
+    lines.append("  collect t")
+    lines.append(";;")
+    lines.append("")
+
     lines.append("let flush t =")
+    lines.append("  clear_out t;")
+    if fed:
+        lines.append("  release t Int64.max_value;")
     lines.append("  clear_adv t;")
     lines.append("  clear_inputs t;")
     lines.append("  if Option.is_some (Incr.Var.value t.wm_var) then Incr.Var.set t.wm_var None;")
     lines.append("  Incr.Var.set t.flush_var true;")
     lines.append("  Incr.stabilize ();")
+    lines.append("  collect t;")
     lines.append("  Incr.Var.set t.flush_var false")
     lines.append(";;")
     lines.append("")
 
     for fname, _, kind in features:
-        lines.append("let %s t : %s =" % (fname, _VAR_TYPE[kind]))
-        lines.append("  match !(t.%s_adv) with" % fname)
-        lines.append("  | [] -> Incr.Observer.value_exn t.%s_obs" % fname)
-        lines.append("  | xs -> xs @ Incr.Observer.value_exn t.%s_obs" % fname)
-        lines.append(";;")
+        lines.append("let %s t : %s = !(t.%s_out);;" % (fname, _VAR_TYPE[kind], fname))
     lines.append("")
     lines.append("let dispose t =")
     if features:

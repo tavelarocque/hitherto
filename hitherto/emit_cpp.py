@@ -617,6 +617,8 @@ def _emit_panel_stream_engine(ir_causal):
         "  bool has_max_ts_ = false;",
         "  std::int64_t max_ts_ = std::numeric_limits<std::int64_t>::min();",
         "  bool flushed_ = false;",
+        "  bool pushed_ = false;",
+        "  hto_rt::live::LateRows late_;",
     ]
     ctor_inits = ["live_(is_live_)"]
     ctor_body = []
@@ -943,39 +945,38 @@ def _emit_panel_stream_engine(ir_causal):
     )
     lines.append("")
 
-    for name, nid, kind in fed_inputs:
-        if kind == "stream":
-            lines.append("  void push_%s(std::int64_t ts, double value) {" % name)
-            lines.append('    if (flushed_) throw std::runtime_error("cannot push into a flushed StreamEngine");')
-            lines.append("    clear_outputs();")
-            lines.append("    tick(ts);")
-            lines.append("    if (!has_max_ts_ || ts > max_ts_) { has_max_ts_ = true; max_ts_ = ts; }")
-            lines.append("    in_%d_.push_back({ts, value});" % nid)
-            lines.append("    step_dag(std::nullopt, false);")
-            lines.append("    in_%d_.clear();" % nid)
-            lines.append("  }")
-        elif kind == "panel":
-            lines.append("  void push_%s(hto_rt::live::SymId sym, std::int64_t ts, double value) {" % name)
-            lines.append('    if (flushed_) throw std::runtime_error("cannot push into a flushed StreamEngine");')
-            lines.append("    clear_outputs();")
-            lines.append("    tick(ts);")
-            lines.append("    if (!has_max_ts_ || ts > max_ts_) { has_max_ts_ = true; max_ts_ = ts; }")
-            lines.append("    in_%d_.push_back({sym, ts, value});" % nid)
-            lines.append("    step_dag(std::nullopt, false);")
-            lines.append("    in_%d_.clear();" % nid)
-            lines.append("  }")
+    # Each push either goes straight in or, in live mode with a lateness,
+    # waits in `late_` until the latest row is the lateness past it; then
+    # `release` feeds it in through the private `feed_<input>`.
+    sigs = {
+        "stream": ("std::int64_t ts, double value", "ts, value", "0, value"),
+        "panel": ("hto_rt::live::SymId sym, std::int64_t ts, double value", "sym, ts, value", "sym, value"),
+        "universe": ("hto_rt::live::SymId sym, std::int64_t ts", "sym, ts", "sym, 0.0"),
+    }
+    lines.append("  void set_lateness(std::int64_t ns) {")
+    lines.append('    if (pushed_) throw std::runtime_error("set the lateness before the first push");')
+    lines.append("    late_.set_lateness(ns);")
+    lines.append("  }")
+    lines.append("  [[nodiscard]] std::int64_t lateness() const noexcept { return late_.lateness(); }")
+    lines.append("")
+    for k, (name, nid, kind) in enumerate(fed_inputs):
+        sig, args, held = sigs[kind]
+        lines.append("  void push_%s(%s) {" % (name, sig))
+        lines.append('    if (flushed_) throw std::runtime_error("cannot push into a flushed StreamEngine");')
+        lines.append("    clear_outputs();")
+        lines.append("    pushed_ = true;")
+        lines.append("    if (live_ && late_.lateness() > 0) {")
+        lines.append("      late_.hold(ts, %d, %s, has_clock_ ? std::optional<std::int64_t>{clock_} : std::nullopt);" % (k, held))
+        lines.append("      release(late_.frontier());")
+        lines.append("      return;")
+        lines.append("    }")
+        lines.append("    feed_%s(%s);" % (name, args))
+        lines.append("  }")
+        if kind == "panel":
             lines.append("  void push_%s(std::string_view sym, std::int64_t ts, double value) {" % name)
             lines.append("    push_%s(syms_.intern(sym), ts, value);" % name)
             lines.append("  }")
-        else:
-            lines.append("  void push_%s(hto_rt::live::SymId sym, std::int64_t ts) {" % name)
-            lines.append('    if (flushed_) throw std::runtime_error("cannot push into a flushed StreamEngine");')
-            lines.append("    clear_outputs();")
-            lines.append("    tick(ts);")
-            lines.append("    in_%d_.push_back({sym, ts});" % nid)
-            lines.append("    step_dag(std::nullopt, false);")
-            lines.append("    in_%d_.clear();" % nid)
-            lines.append("  }")
+        elif kind == "universe":
             lines.append("  void push_%s(std::string_view sym, std::int64_t ts) {" % name)
             lines.append("    push_%s(syms_.intern(sym), ts);" % name)
             lines.append("  }")
@@ -984,12 +985,14 @@ def _emit_panel_stream_engine(ir_causal):
     lines.append("  void advance(std::int64_t wm) {")
     lines.append('    if (flushed_) throw std::runtime_error("cannot advance a flushed StreamEngine");')
     lines.append("    clear_outputs();")
+    lines.append("    release(wm);")
     lines.append("    step_dag(wm, false);")
     lines.append("  }")
     lines.append("")
     lines.append("  void flush() {")
     lines.append("    clear_outputs();")
     lines.append("    if (flushed_) return;")
+    lines.append("    release(std::numeric_limits<std::int64_t>::max());")
     lines.append("    flushed_ = true;")
     lines.append("    step_dag(std::nullopt, true);")
     lines.append("  }")
@@ -1002,6 +1005,30 @@ def _emit_panel_stream_engine(ir_causal):
         )
     lines.append("")
     lines.append(" private:")
+    for name, nid, kind in fed_inputs:
+        sig = sigs[kind][0]
+        lines.append("  void feed_%s(%s) {" % (name, sig))
+        lines.append("    tick(ts);")
+        if kind != "universe":
+            lines.append("    if (!has_max_ts_ || ts > max_ts_) { has_max_ts_ = true; max_ts_ = ts; }")
+        row = {"stream": "{ts, value}", "panel": "{sym, ts, value}", "universe": "{sym, ts}"}[kind]
+        lines.append("    in_%d_.push_back(%s);" % (nid, row))
+        lines.append("    step_dag(std::nullopt, false);")
+        lines.append("    in_%d_.clear();" % nid)
+        lines.append("  }")
+    lines.append("")
+    lines.append("  void release(std::int64_t upto) {")
+    lines.append("    while (late_.ready(upto)) {")
+    lines.append("      const hto_rt::live::HeldRow r = late_.pop();")
+    lines.append("      switch (r.input) {")
+    for k, (name, nid, kind) in enumerate(fed_inputs):
+        call = {"stream": "r.ts, r.value", "panel": "r.sym, r.ts, r.value", "universe": "r.sym, r.ts"}[kind]
+        lines.append("        case %d: feed_%s(%s); break;" % (k, name, call))
+    lines.append("        default: break;")
+    lines.append("      }")
+    lines.append("    }")
+    lines.append("  }")
+    lines.append("")
     lines.append("  void clear_outputs() noexcept {")
     for fname, _, _ in features:
         lines.append("    out_%s_.clear();" % fname)

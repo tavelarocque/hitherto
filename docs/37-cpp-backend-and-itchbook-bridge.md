@@ -62,7 +62,7 @@ In both rows the slowest of the five was the first run. On all five, `imbalance`
 
 ## What this does not show
 
-- The workload is invented. It is one symbol with a two-order book, and it is not a replay of NASDAQ TotalView-ITCH. A real day through `itchbook`'s parser is the next step.
+- The workload is invented. It is one symbol with a two-order book, and it is not a replay of NASDAQ TotalView-ITCH. Real days through `itchbook`'s parser, all eight of them, are in docs/52.
 - The times are from two machines, each with one compiler. The Mac runs are the newer ones, so the two tables also differ in runtime and pandas version, not only in hardware.
 - `momentum` was identical to pandas on the Mac, but only on this workload. Elsewhere the runtime's spreads can differ from pandas' in the last bits (docs/41).
 - The mid is known only at executions, as on the real tapes.

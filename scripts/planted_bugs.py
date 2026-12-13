@@ -3408,6 +3408,52 @@ PANEL_BUGS = [
 
 PANEL_FILES = {rel for _, rel, _, _ in PANEL_BUGS}
 
+# Bugs in the check that runs a raw ITCH day through the C++20 live engine,
+# which applies export_itch.py's rules again as records arrive. They are run
+# against that check on one day, when the raw file, itchbook and the exports
+# are at hand. Three more rules (a locked or crossed quote, trading state T,
+# an over-executed record) are copied there too, but no exported symbol meets
+# them on any of the eight days, so a bug in them cannot be seen (docs/52).
+ITCH_DAY_BUGS = [
+    (
+        "live from ITCH, rows outside the regular session are kept",
+        "scripts/check_itch_day_live.py",
+        "    if (r.phase != tape::kRegular) return;\n",
+        "",
+    ),
+    (
+        "live from ITCH, non-printable executions count towards flow",
+        "scripts/check_itch_day_live.py",
+        "r.sign != 0 && r.printable != 'N')",
+        "r.sign != 0)",
+    ),
+    (
+        "live from ITCH, mid keeps the first quote at a timestamp",
+        "scripts/check_itch_day_live.py",
+        "    if (r.bid_px > 0 && r.ask_px > 0 && r.bid_px < r.ask_px) {",
+        "    if (!s.has_mid && r.bid_px > 0 && r.ask_px > 0 && r.bid_px < r.ask_px) {",
+    ),
+    (
+        "live from ITCH, midnight is taken in Chicago",
+        "scripts/check_itch_day_live.py",
+        '    midnight = pd.Timestamp(day, tz="America/New_York").value',
+        '    midnight = pd.Timestamp(day, tz="America/Chicago").value',
+    ),
+    (
+        "live from ITCH, the engines are not flushed at the end of the day",
+        "scripts/check_itch_day_live.py",
+        "        s.eng->flush();\n",
+        "",
+    ),
+    (
+        "live from ITCH, the mid is half the sum of two prices in dollars",
+        "scripts/check_itch_day_live.py",
+        "static_cast<double>(s.mid_sum) / 20000.0",
+        "0.5 * (static_cast<double>(s.mid_sum) * 1e-4)",
+    ),
+]
+ITCH_DAY_FILES = {rel for _, rel, _, _ in ITCH_DAY_BUGS}
+
 # Bugs in the measurement of what a hindsight list knows: the script that
 # runs the compiled lists and makes the tables, and the script that
 # repeats it at looser tests, with its second route and its drawing of
@@ -4356,6 +4402,10 @@ REAL_DATA_CHECK = ("real data", [sys.executable, "scripts/diff_itch.py", "--quic
 # use the one day they always used (docs/51).
 os.environ.setdefault("HITHERTO_PANEL_DAYS", "2020-01-30")
 PANEL_CHECK = ("many real stocks", [sys.executable, "scripts/diff_panel.py", "--quick", "--require-tape"])
+# The copies of the repository are not beside itchbook, so the check is told where it is.
+os.environ.setdefault("HITHERTO_ITCHBOOK", os.path.join(os.path.dirname(ROOT), "itchbook"))
+ITCH_DAY_CHECK = ("a raw ITCH day, live", [sys.executable, "scripts/check_itch_day_live.py",
+                                          "--day", "2019-12-30", "--no-timing"])
 BASELINE_CHECK = ("a fairer baseline", [sys.executable, "scripts/fair_baseline.py"])
 GEN_CHECK = ("generator differential", [sys.executable, "scripts/diff_gen.py", "1000", "0"])
 PACKAGE_CHECK = ("the package", [sys.executable, "scripts/check_package.py"])
@@ -4457,6 +4507,8 @@ def try_bug(work, bug):
             checks = [REAL_DATA_CHECK]
         elif rel in PANEL_FILES:
             checks = [PANEL_CHECK]
+        elif rel in ITCH_DAY_FILES:
+            checks = [ITCH_DAY_CHECK]
         elif rel in BASELINE_FILES:
             checks = [BASELINE_CHECK]
         elif rel in GEN_FILES:
@@ -4492,9 +4544,10 @@ def try_bug(work, bug):
                     break
             return codes
 
-        if checks == [PANEL_CHECK]:
-            # This check holds a whole day of 200 stocks in memory, several
-            # times over. Two of them at once can run a small machine out
+        if checks in ([PANEL_CHECK], [ITCH_DAY_CHECK]):
+            # These checks hold a whole day in memory (200 stocks several
+            # times over, or the whole market's book and an engine for every
+            # symbol, about 7 GB). Two of them at once can run a machine out
             # of memory, so they take turns.
             with ONE_AT_A_TIME:
                 codes = run_checks()
@@ -4608,6 +4661,14 @@ def main():
                 "%s (the check on many real stocks does not pass here: it needs demo/data/panels, "
                 "the tape, pandas and pyarrow)" % bug[0]
                 for bug in PANEL_BUGS
+            ]
+        if run(ITCH_DAY_CHECK[1], works[0])[0] == 0:
+            bugs += ITCH_DAY_BUGS
+        else:
+            skipped += [
+                "%s (the raw ITCH check does not pass here: it needs the raw file, itchbook, zlib "
+                "and the exports in demo/data)" % bug[0]
+                for bug in ITCH_DAY_BUGS
             ]
         if run(BASELINE_CHECK[1], works[0])[0] == 0:
             bugs += BASELINE_BUGS

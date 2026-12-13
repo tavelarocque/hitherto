@@ -28,15 +28,24 @@ where a minute has too few, over ten minutes.
 scripts/diff_itch.py compares each with its compiled program on real data.
 """
 
+import numpy as np
+
 
 def spread(returns, rows, at_least):
     """The standard deviation of the last `rows` rows, missing with fewer
     than `at_least` values among them."""
     window = returns.rolling(rows, min_periods=at_least)
+    # Each window's spread is worked out from its own returns, two passes
+    # with numpy. pandas' own rolling `std` keeps running sums, and when
+    # the spread is thousands of times smaller than the returns (two
+    # returns of 3.9012e-4 and 3.9027e-4 on CROX, 30 January 2020) that
+    # loses about 1e-9 of it, more than the check allows. The runtime
+    # works from each window's rows (docs/41), so this has to as well.
+    spread = window.apply(lambda w: np.std(w[~np.isnan(w)], ddof=1), raw=True)
     # A window in which every return was the same has a spread of exactly
     # zero. pandas 3 can leave about 1e-11 there, and pandas 2 does not, so
     # it is set by hand. Found on the real day: see docs/12.
-    return window.std().mask(window.max() == window.min(), 0.0)
+    return spread.mask(window.max() == window.min(), 0.0)
 
 
 def by_hand(mid, flow, carry=False, fill=False, enough=False):

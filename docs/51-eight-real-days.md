@@ -70,6 +70,16 @@ The whole-day list is at a test of 20 seconds; the best honest list is active so
 
 So the conclusion of docs/22 holds on every day, and more firmly than one day could show. The whole-day list never beats the best honest list: the gap is negative on all eight days, and on three of them (30 January, 30 July and 30 December 2019) the honest list is ahead with the range clear of zero. Against the honest list at its own test the whole-day list is ahead on all eight days, by +0.003 to +0.044, but the range clears zero on one day only. And 83% to 95% of the stocks it names before they are active are already on the honest list at 5 seconds. What the hindsight buys is mostly the choice of a strict test, which an honest list can undo by being looser.
 
+## The three symbol-days, and a check that had stopped running
+
+The single-stock check, `scripts/diff_itch.py`, runs on the symbol-days of docs/12 and docs/13: Apple on 30 December 2019, and CROX and TRNX on 30 January 2020. Their exports were not on this machine, so the check, and the 24 planted bugs that need it, had been skipped on every full run since. With the tapes found, the three days were exported again with `scripts/export_itch.py`.
+
+The check then failed on CROX. In `pipeline.hto`, `momentum` at 19:59:36 UTC was 3624.3936570829674 compiled and 3624.3936635835403 by hand, 1.8e-9 apart, against an allowed 1e-9. The 60-second window there holds two returns, 3.9012e-4 and 3.9027e-4, so its spread, 1.08e-7, is about 3,600 times smaller than the returns. Worked out in exact fractions, `momentum` is 3624.3936570829674: the compiled program is right to the bit, and the hand-written version is the one that is off.
+
+The cause is in the check. Since docs/41 the runtime works out each trailing `std` from the window's own rows. `scripts/pipeline_by_hand.py` still used pandas' rolling `std`, which keeps running sums and loses about that much when the spread is so much smaller than the values. The hand-written spread now takes each window's returns and computes the standard deviation in two passes with numpy, which shares nothing with the runtime. On Apple, the largest difference from the compiled program fell from 8.43e-11 to 8.88e-16.
+
+All three days now pass every part of the check: the export against a second reading of the tape, the four pipelines by hand, the reference interpreter on every output row, and 20 cuts with the future changed. `scripts/check_demo.py` prints the same figures as before. The 24 planted bugs that had been skipped are all caught. On the full run that followed (`planted_bugs.py --jobs 8`, 74 minutes) all 701 ran and all 701 were caught, the first full run with none skipped.
+
 ## How long
 
 One run of each, all on one Apple M-series Mac, with other checks running at the same time, so these are rough: `diff_panel.py` 19 minutes for the eight days, the C++ live check 23 minutes, Rust 23, OCaml 35, `check_beta_real_day.py` 4, `check_beta_real_day_backends.py` 3, `fair_baseline.py` 1.5 and `demo_universe.py` under 1. One compiled run of `many_stocks` in pandas over a whole day took 5.1 to 7.2 s.
@@ -79,4 +89,5 @@ One run of each, all on one Apple M-series Mac, with other checks running at the
 - Eight days from one exchange, all in 2019 and early 2020. None is a half day or had a market-wide halt, and the most traded stock each day is one of four large ones (AAPL, AMD, MSFT, NFLX).
 - The panels are still chosen with hindsight: a stock is a candidate only if it trades that day (docs/20).
 - CI has no exchange data, so none of this runs there; it runs where the tapes are.
-- The planted bugs still run against 2020-01-30 only, as before.
+- The planted bugs on many stocks run against 2020-01-30 only, as before.
+- The symbol-days are still the three of docs/13; `diff_itch.py` runs on whatever is exported, so more can be added with `export_itch.py --tape --symbol`.

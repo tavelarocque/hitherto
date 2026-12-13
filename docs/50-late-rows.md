@@ -53,3 +53,7 @@ There are 24 new bugs: 8 in the Python buffer, 6 in C++ (3 in the runtime, 3 in 
 - Rows with equal times go in in the order they came. No output here depends on that order: each stream, and each symbol of a panel, needs strictly increasing times, and rows at one time do not move the watermark. So the planted bugs that reversed it could not be caught, and were dropped.
 - The lateness is fixed once a row is pushed.
 - The C++ stream-only engine (programs of plain streams that need no watermark) has no live mode and no lateness.
+
+## Version 0.12.0
+
+Version 0.12.0 covers this: `set_lateness` in the Python streaming, C++, Rust and OCaml live engines, `scripts/check_late_rows.py` and its CI step, the late replays in the C++, Rust and OCaml live checks, and 24 planted bugs.

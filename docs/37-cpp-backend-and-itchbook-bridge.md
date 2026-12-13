@@ -49,10 +49,21 @@ One run of the script at its default size (best of three timed passes inside it)
 | `imbalance` | 1,502 | 1,499 | 0 | 0 (identical to the bit) |
 | `momentum` | 1,503 | 1,501 | 0 | 1.41e-15 |
 
+### On an Apple M5 Pro
+
+Five runs of the script at its default size on an Apple M5 Pro (18 cores, 48 GB, macOS 27.2.1), Apple clang 21.0.0 with `-O3 -ffp-contract=off`, Python 3.13.18 and pandas 3.1.2. Each run reports the best of its three timed passes; the table gives the median of the five and the range.
+
+| What | Median per unit | Range over five runs |
+| --- | ---: | ---: |
+| FastBook, TapeBuilder and StreamEngine together | 20.6 ns per book message (48.5M messages/s) | 19.5 to 26.4 ns |
+| StreamEngine alone, on the same events | 25.6 ns per event (39.1M events/s) | 24.3 to 34.0 ns |
+
+In both rows the slowest of the five was the first run. On all five, `imbalance` (1,502 rows) and `momentum` (1,503 rows) were identical to pandas to the bit. The Linux run above had `momentum` off by 1.41e-15; it used an older runtime, from before trailing spreads were worked out from each window's own rows (docs/41), and pandas 3.0.6. Which of the two changes removed the difference was not checked.
+
 ## What this does not show
 
 - The workload is invented. It is one symbol with a two-order book, and it is not a replay of NASDAQ TotalView-ITCH. A real day through `itchbook`'s parser is the next step.
-- The times are from one machine and one compiler. Apple Clang on Apple Silicon will give other numbers.
-- `momentum` matches pandas to within the last bits of a double, not exactly.
+- The times are from two machines, each with one compiler. The Mac runs are the newer ones, so the two tables also differ in runtime and pandas version, not only in hardware.
+- `momentum` was identical to pandas on the Mac, but only on this workload. Elsewhere the runtime's spreads can differ from pandas' in the last bits (docs/41).
 - The mid is known only at executions, as on the real tapes.
 - The C++ runtime is tested, not proven. The Lean proof in `proofs/HithertoSoundness.lean` covers the core lag calculus and bitemporal `as_of`, not any generated code.

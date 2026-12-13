@@ -300,7 +300,7 @@ It has also been run on real data: three symbol-days from NASDAQ TotalView-ITCH,
 
 The programs with many stocks have been run on eight real days of 200 NASDAQ stocks each, from 30 January 2019 to 30 January 2020, chosen by one fixed rule from the least traded stock of the day to the most (`docs/51-eight-real-days.md`). On every day `many_stocks` agrees with a hand-written version on every row (248,987,682 in all), no row known by a cut changes when the day after it is changed (1,187,939,982 rows over 80 cuts), the two beta programs agree with pandas in pandas, Polars and OCaml, and the live C++, Rust and OCaml engines match pandas on all 213,127,174 feature rows, in time order and with rows up to 2 s late. The measurement of what a list made with hindsight knows (`scripts/fair_baseline.py`) gives the answer of 30 January 2020 on all eight: the whole-day list never beats the best honest list, and on three days the honest list is ahead with the resampled range clear of zero.
 
-The program for many stocks has been run on one real day of 200 NASDAQ stocks, chosen by a fixed rule to run from the least traded to the most. A hand-written version on one table agrees on all 31,363,813 output rows, the reference interpreter agrees on short stretches, and with the day changed after each of ten cut times, stocks stopping and vanishing among the changes, every row known by the cut stayed identical. `docs/20-real-stocks.md` has it, with a measurement of what a list of stocks made with hindsight knows.
+The program for many stocks has been run on eight real days of 200 NASDAQ stocks, chosen each day by a fixed rule to run from the least traded to the most. A hand-written version on one table agrees on all 31,363,813 output rows of 30 January 2020 (248,987,682 over the eight days), the reference interpreter agrees on short stretches, and with the day changed after each of ten cut times, stocks stopping and vanishing among the changes, every row known by the cut stayed identical. `docs/20-real-stocks.md` has it, with a measurement of what a list of stocks made with hindsight knows.
 
 Compiled to standalone zero-crate Rust (`--backend rust`, `rustc -O`, single-threaded) and run on the same 200-stock NASDAQ TotalView-ITCH day (`scripts/bench_rust_panel.py`), `examples/many_stocks.hto` produces all 31,363,813 rows in 1.89 s best / 1.94 s median (16.62M rows/s) versus 3.64 s in pandas 3.1.1 and 7.76 s in Polars, with 0 NaN differences, bit-for-bit `0.00e+00` agreement on 6 of 7 outputs (`imbalance`, `excess`, `relative`, `vs_market`, `strength`, `fwd_ret`), and `6.76e-12` max relative difference on `momentum`.
 
@@ -334,7 +334,7 @@ The changed-future test holds two things fixed: the moment the sample as a whole
 
 A feature free of look-ahead is not a good feature. On a thinly traded stock the example pipeline is mostly zeros, or with a minimum count mostly missing. A minimum count is a number of values and says nothing about how they are spread in time, and bars and z-scores have none.
 
-Programs with many stocks have run on one real day: the 200-stock check runs in a few seconds against a hand-written table, and all 2,301 NASDAQ common stocks that traded on 30 January 2020 ran in 50.35 seconds with 6.69 GB peak memory on an 8 GB machine (358,787,861 rows; one changed-future cut checked). That is still one day of one exchange, and the stocks included are chosen by what traded that day, outside the checker. The argument that the rows of a panel do not leak is on paper, and the first drafts of those definitions were wrong six times before the tests and the real day agreed.
+Programs with many stocks have run on eight real days of 200 stocks (docs/51), each checked against a hand-written table. All 2,301 NASDAQ common stocks that traded on 30 January 2020 ran in 50.35 seconds with 6.69 GB peak memory on an 8 GB machine (358,787,861 rows; one changed-future cut checked). That run is one day, all eight days are one exchange, and the stocks included are chosen by what traded that day, outside the checker. The argument that the rows of a panel do not leak is on paper, and the first drafts of those definitions were wrong six times before the tests and the real day agreed.
 
 A universe built from the whole sample is refused in a feature. That is the only kind of survivorship caught. Which symbols a panel holds comes from the data and is outside the checker: a file of survivors gives a panel of survivors, and a universe input with a false declared lag is believed.
 
@@ -342,7 +342,7 @@ Adding a bar up in the runtime costs time. On two million rows that step takes 0
 
 How far a series reaches is worked out in 64-bit arithmetic that wraps round, in both generators. Two shifts of 292 years each would give a wrong moment. No run can reach it, since pandas refuses the first of those shifts with an overflow error.
 
-Three single-stock days and one day of 200 stocks is all the real data it has seen, and that data is a tape of executions, so the mid-quote is known only at the moments something traded.
+Three single-stock days and eight days of 200 stocks is all the real data it has seen, all from one exchange, and that data is a tape of executions, so the mid-quote is known only at the moments something traded.
 
 ## Build and test
 

@@ -134,7 +134,8 @@ def call(env, node):
                 expr_at(env, args[0]), w_ns, how, bound_text(emit.bound_of(env, args[0])), stamp
             )
         until = ""
-        if emit.from_panel(env, args[0]):
+        # Every stream's bars run to its reach, as in emit.py (docs/53).
+        if emit.bound_of(env, args[0]):
             env.uses_end = True
             until = ", until=" + bound_text(emit.bound_of(env, args[0]))
         return 'hto_rt_polars.bar(%s, %d, "%s"%s%s)' % (expr_at(env, args[0]), w_ns, how, until, stamp)
@@ -197,12 +198,11 @@ def program(source, checked):
     env = emit.Env()
     params, series_params, checks, body, freeable, features, labels = [], [], [], [], [], [], []
 
-    def bind(name, value, reach, panel):
+    def bind(name, value, reach):
         if value[0] == "duration":
             return
         env.kinds[name] = value[0]
         env.bounds[name] = reach
-        env.from_panel[name] = panel
 
     for decl, value in checked:
         name = decl["name"]
@@ -219,7 +219,7 @@ def program(source, checked):
                 series_params.append(param)
             if value[0] in (emit.PANEL, emit.UNIVERSE):
                 freeable.append(name)
-            bind(name, value, [("sample",)] if value[0] in (emit.STREAM, emit.PANEL) else [], value[0] == emit.PANEL)
+            bind(name, value, [("sample",)] if value[0] in (emit.STREAM, emit.PANEL) else [])
             continue
         node = decl["body"]
         if decl["word"] == "let" and value[0] == "duration":
@@ -235,7 +235,7 @@ def program(source, checked):
             features.append(name)
         elif decl["word"] == "label":
             labels.append(name)
-        bind(name, value, emit.bound_of(env, node), emit.from_panel(env, node))
+        bind(name, value, emit.bound_of(env, node))
 
     def outputs(names):
         return "{" + ", ".join('"%s": %s' % (n, py_name(n)) for n in names) + "}"

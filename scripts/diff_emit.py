@@ -244,6 +244,26 @@ feature nested = paired(paired(c, d, 3s, trailing, %(how)s), c, 4s, trailing, %(
     for how in ("cov", "corr", "beta")
 ]
 
+# The leak of docs/53. Until then a stream's bars ran to its own last row,
+# so an empty bar existed only if the stream traded again, and `asof` on
+# another stream's clock read a stale count where it would not. With the
+# second stream's rows the clock, every bar shape is read across streams.
+# Random data seldom leaves a whole bar empty just before the cut, since
+# rows crowd there, so `check_a_stream_that_stops` runs this program on
+# two days written by hand as well. Here it holds the two compilers to
+# each other on the new rule.
+STREAMS_THAT_STOP = """input s : Stream[event, lag 0ms]
+input c : Stream[event, lag 0ms]
+input g : Stream[bar 1s, lag 0ms]
+feature stale = asof(c, bar(s, 1s, count))
+feature filled = fill(asof(g, bar(s, 1s, sum)), 0)
+feature moved = asof(c, bar(shift(s, 2s), 1s, count))
+feature gone = asof(c, shift(bar(lead(s, 3s), 1s, count), 3s))
+feature both = bar(s, 1s, count) + bar(c, 1s, count)
+label ahead = asof(c, bar(lead(s, 5s), 1s, count))
+"""
+FIXED.append(STREAMS_THAT_STOP)
+
 # The example programs that type check are run as well.
 for _name in ("pipeline.hto", "pipeline_carry.hto", "pipeline_fill.hto", "pipeline_enough.hto"):
     with open(os.path.join(ROOT, "examples", _name), encoding="utf-8") as _f:
@@ -635,10 +655,13 @@ def changed_after(rng, decls, data, cut):
     then: its timestamp plus the input's declared lag is at or before
     the cut. Those rows are kept exactly. Everything later is replaced.
 
-    Two things are held fixed besides. Each single stream ends at the
-    moment it ended before, because a stream's bars run to its own last
-    row. And the sample as a whole ends at the moment it ended before,
-    because the bars of a panel run to there.
+    One thing is held fixed besides: the sample as a whole ends at the
+    moment it ended before, because every bar runs to a reach worked out
+    from there, and live that moment is simply now. Where each single
+    stream ends is not held fixed. A stream may stop at the cut, or run
+    on to the end of the sample where before it stopped early: until
+    docs/53 its bars ran to its own last row, and this test, which held
+    that row fixed, could not see what that leaked.
     """
     other = {}
     end = end_of_sample(data)
@@ -658,31 +681,32 @@ def changed_after(rng, decls, data, cut):
         lag = kind[2]
         kept = [(t, v) for t, v in data[name] if t + lag <= cut]
         first_new = cut - lag + 1  # the earliest timestamp that was not available by the cut
-        new = random_stamps(rng, kind[1], max(first_new, BASE), BASE + SPAN, cut)
         old_later = [t for t, _ in data[name] if t + lag > cut]
-        if rng.random() < 0.5:
-            # Reuse some of the old later timestamps, with new values.
-            new = sorted(set(new) | set(rng.sample(old_later, len(old_later) // 2)))
-        # Keep the stream ending at the same moment as before. Bars are laid
-        # out from the first row to the last, so where the data ends decides
-        # which empty bars exist at all. That is an effect of where the
-        # sample stops, not of what the later data says, and it is kept out
-        # of this test on purpose. docs/11-bars-joins-and-zscores.md has more.
-        if old_later:
-            new = sorted(t for t in set(new) | {old_later[-1]} if t <= old_later[-1])
+        choice = rng.random()
+        if choice < 0.35:
+            new = []  # the stream stops at the cut
         else:
-            new = []
-        other[name] = kept + [(t, random_value(rng)) for t in new]
-    # Keep the sample as a whole ending at the same moment. Every stream
-    # above has kept its own end. If the last row of all belonged to a
-    # panel and has gone, some symbol of that panel gets a row there.
+            new = random_stamps(rng, kind[1], max(first_new, BASE), end if end is not None else BASE + SPAN, cut)
+            if choice < 0.6:
+                # Reuse some of the old later timestamps, with new values.
+                new = sorted(set(new) | set(rng.sample(old_later, len(old_later) // 2)))
+        other[name] = kept + [(t, random_value(rng)) for t in new if end is None or t <= end]
+    # Keep the sample as a whole ending at the same moment. If the last row
+    # of all has gone, some input gets a row there: one that had it, or any
+    # stream of events, which can take a row at any moment. Not always the
+    # one that had it, or a stream that held the last row could never be
+    # seen to stop.
     if end is not None and end_of_sample(other) != end:
-        for decl in decls:
-            name = decl["name"]
-            if decl["word"] == "input" and decl["type_struct"][0] == "panel" and last_row(data[name]) == end:
-                symbol = rng.choice(sorted(other[name]))
-                other[name][symbol] = other[name][symbol] + [(end, random_value(rng))]
-                break
+        holders = [d for d in decls if d["word"] == "input" and last_row(data[d["name"]]) == end]
+        events = [d for d in decls if d["word"] == "input" and d["type_struct"][0] == "stream"
+                  and d["type_struct"][1] is None]
+        decl = rng.choice(holders + events)
+        name = decl["name"]
+        if decl["type_struct"][0] == "panel":
+            symbol = rng.choice(sorted(other[name]))
+            other[name][symbol] = other[name][symbol] + [(end, random_value(rng))]
+        else:
+            other[name] = sorted(set(other[name]) | {(end, random_value(rng))})
     return other
 
 
@@ -1247,6 +1271,62 @@ def check_stocks_that_come_and_go(tmp):
     if same_stream(before({"h": got_quiet["hindsight"]}, cut)["h"],
                    before({"h": got_busy["hindsight"]}, cut)["h"], exact=True):
         print("a count over `ever` did not change when a stock appeared later, so this check is blind")
+        return False
+    return True
+
+
+def check_a_stream_that_stops(tmp):
+    """The leak of docs/53, on two days written by hand.
+
+    The days are the same up to the cut at 10 seconds. On the first, the
+    stream `s` stops at 6.5 seconds. On the second it trades again at
+    12.5 and 18.5. The stream `c` and the one-second grid `g` run to 20
+    seconds on both, so the sample ends at the same moment. Nobody
+    standing at 10 seconds can tell the days apart, so no feature may
+    differ at or before 10 seconds.
+
+    Until docs/53 the bars of `s` ran to its own last row. On the first
+    day its last bar ended at 7 seconds, and `stale` at `c`'s rows at
+    8.25 and 9.25 read that bar's count of 1. On the second day the bars
+    at 8 and 9 existed, empty, and it read 0. The label reads 5 seconds
+    ahead, and must differ, or this check could not see anything.
+    """
+    cut = BASE + 10 * 10**9
+    s_early = seconds([(0.5, 1.0), (3.5, 2.0), (6.5, 3.0)])
+    s_later = seconds([(12.5, 4.0), (18.5, 5.0)])
+    c_rows = seconds([(1.25, 1.0), (4.25, 2.0), (7.25, 3.0), (8.25, 4.0), (9.25, 5.0),
+                      (14.25, 6.0), (19.25, 7.0)])
+    g_rows = [(BASE + k * 10**9, float(k)) for k in range(1, 21)]
+    first = compiled_outputs(tmp, STREAMS_THAT_STOP, {"s": s_early, "c": c_rows, "g": g_rows})
+    second = compiled_outputs(tmp, STREAMS_THAT_STOP, {"s": s_early + s_later, "c": c_rows, "g": g_rows})
+    if first is None or second is None:
+        return False
+    (got_quiet, lags), (got_busy, _) = first, second
+    features = lambda outputs: {k: v for k, v in outputs.items() if output_of(k) != "ahead"}  # noqa: E731
+    then_quiet, then_busy = before(features(got_quiet), cut), before(features(got_busy), cut)
+    differ = [k for k in sorted(set(then_quiet) | set(then_busy))
+              if not same_stream(then_quiet.get(k, []), then_busy.get(k, []), exact=True)]
+    if differ:
+        print("a stream that was about to trade again changed a feature beforehand:")
+        for name in differ:
+            print("  `%s` on the day `s` stops: %s" % (name, show(then_quiet.get(name, []), 12)))
+            print("  `%s` on the day `s` trades again: %s" % (name, show(then_busy.get(name, []), 12)))
+        return False
+    # By hand: the bars of `s` run on through quiet time on the day it
+    # stops, so at 8.25 and 9.25 `stale` reads an empty bar.
+    stale = dict(then_quiet["stale"])
+    for t in (8.25, 9.25):
+        if stale.get(BASE + int(t * 10**9)) != 0.0:
+            print("`stale` at %ss should read an empty bar, a count of 0, and gives %r"
+                  % (t, stale.get(BASE + int(t * 10**9))))
+            return False
+    if lags.get("ahead") != 5 * 10**9:
+        print("the checker should give `ahead`, which leads by 5 seconds, a lag of 5 seconds: %r"
+              % lags.get("ahead"))
+        return False
+    if same_stream(before({"a": got_quiet["ahead"]}, cut)["a"],
+                   before({"a": got_busy["ahead"]}, cut)["a"], exact=True):
+        print("a label that reads 5 seconds ahead did not change when `s` traded again, so this check is blind")
         return False
     return True
 
@@ -1856,6 +1936,8 @@ def main():
         if not check_panel_inputs(tmp):
             return 1
         if not check_stocks_that_come_and_go(tmp):
+            return 1
+        if not check_a_stream_that_stops(tmp):
             return 1
         if not check_level_stocks(tmp):
             return 1

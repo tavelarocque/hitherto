@@ -19,8 +19,9 @@ Definitions, for a stream s:
     rolling(s, w, trailing, f)   at each row t of s, f over the rows of s in (t - w, t]
     rolling(s, w, centred, f)    at each row t of s, f over the rows in (t - w/2, t + w/2]
     bar(s, d, f)          one row at every whole multiple T of d, from the bar holding the
-                          first row of s to the bar holding the last: f over the rows of
-                          s in (T - d, T]
+                          first row of s to the bar holding the moment s can reach,
+                          defined further down: f over the rows of s in (T - d, T].
+                          Where the rows of s stop is not visible in its bars
     bar(s, d, f, at_start)   the same bars, each stamped T - d instead of T
     asof(a, b)            at each row t of a, the value of the latest row of b at or before t
     asof(a, b, forward)   at each row t of a, the value of the first row of b at or after t
@@ -65,9 +66,6 @@ is a member.
 
     f(p), p a panel       f applied to each symbol's stream by itself, for every
                           function above that takes one stream, except `bar`
-    bar(s, d, f), s a stream made from a panel, as by `across`
-                          the bars of s, carried on to the bar holding the moment s
-                          can reach
     bar(p, d, f)          for each symbol, one row at every whole multiple of d from
                           the bar holding that symbol's first row to the bar holding
                           the moment p can reach, which is defined just below. Where
@@ -320,9 +318,10 @@ def paired(a, b, window, mode, how, least=None):
 
 
 def bar(stream, width, how, at_start, until=None):
-    """`until` is the time of the last row the bars must reach. For one
-    stream that is its own last row. For a symbol of a panel it is the
-    last row of the whole panel."""
+    """`until` is the moment the bars must reach: the moment the stream,
+    or the panel the symbol belongs to, can reach. Without it, which is
+    only for a stream that has no such moment, the bars stop at the
+    stream's own last row."""
     if not stream:
         return []
     # The bar that holds a row at u ends at the first whole multiple of
@@ -520,24 +519,7 @@ def reach(reaches, durations, node):
     return None
 
 
-def from_panel(names, node):
-    """Whether any row of an expression comes from a panel: a panel does,
-    a stream made from one by `across` does, and so does anything built
-    on either. `names` holds the names so far for which it is so."""
-    if node.kind == "var":
-        return node.text in names
-    if node.kind == "neg":
-        return from_panel(names, node.children[0])
-    if node.kind == "binop":
-        return any(from_panel(names, child) for child in node.children)
-    if node.kind == "call" and node.text == "paired":
-        return any(from_panel(names, child) for child in node.children[:2])
-    if node.kind == "call" and node.text not in ("present", "top", "ever"):
-        return from_panel(names, node.children[0])
-    return False
-
-
-def evaluate(env, durations, node, reaches=None, panels=frozenset()):
+def evaluate(env, durations, node, reaches=None):
     """The value of an expression: a float, a stream, a panel or a universe."""
     reaches = reaches or {}
     if node.kind == "number":
@@ -545,77 +527,78 @@ def evaluate(env, durations, node, reaches=None, panels=frozenset()):
     if node.kind == "var":
         return env[node.text]
     if node.kind == "neg":
-        value = evaluate(env, durations, node.children[0], reaches, panels)
+        value = evaluate(env, durations, node.children[0], reaches)
         if is_stream(value) or isinstance(value, Panel):
             return each(value, lambda stream: [(t, -v) for t, v in stream])
         return -value
     if node.kind == "binop":
-        left = evaluate(env, durations, node.children[0], reaches, panels)
-        right = evaluate(env, durations, node.children[1], reaches, panels)
+        left = evaluate(env, durations, node.children[0], reaches)
+        right = evaluate(env, durations, node.children[1], reaches)
         return pair(left, right, lambda a, b: arithmetic(node.text, a, b))
     if node.kind == "call":
         name, args = node.text, node.children
         if name in ("shift", "lead"):
-            value = evaluate(env, durations, args[0], reaches, panels)
+            value = evaluate(env, durations, args[0], reaches)
             amount = duration_of(durations, args[1])
             move = amount if name == "shift" else -amount
             if isinstance(value, Universe):
                 return Universe((k, [t + move for t in value[k]]) for k in sorted(value))
             return each(value, lambda stream: [(t + move, v) for t, v in stream])
         if name == "rolling":
-            value = evaluate(env, durations, args[0], reaches, panels)
+            value = evaluate(env, durations, args[0], reaches)
             least = int(args[4].text) if len(args) == 5 else None
             window, mode, how = duration_of(durations, args[1]), args[2].text, args[3].text
             return each(value, lambda stream: rolling(stream, window, mode, how, least))
         if name == "paired":
-            a = evaluate(env, durations, args[0], reaches, panels)
-            b = evaluate(env, durations, args[1], reaches, panels)
+            a = evaluate(env, durations, args[0], reaches)
+            b = evaluate(env, durations, args[1], reaches)
             least = int(args[5].text) if len(args) == 6 else None
             window, mode, how = duration_of(durations, args[2]), args[3].text, args[4].text
             return pair(a, b, lambda x, y: paired(x, y, window, mode, how, least))
         if name == "bar":
-            value = evaluate(env, durations, args[0], reaches, panels)
+            value = evaluate(env, durations, args[0], reaches)
             at_start = len(args) == 4 and args[3].text == "at_start"
             width, how = duration_of(durations, args[1]), args[2].text
             if isinstance(value, Panel):
                 return bar_panel(value, width, how, at_start, reach(reaches, durations, args[0]))
-            if from_panel(panels, args[0]) and value:
-                # A stream made from a panel: its bars run as far as a panel's would.
-                until = reach(reaches, durations, args[0])
+            until = reach(reaches, durations, args[0])
+            if until is not None and value:
+                # Every stream's bars run to the moment it can reach, not to
+                # its own last row, which is its own future (docs/53).
                 assert value[-1][0] <= until, "a row lies past what its stream can reach"
                 return bar(value, width, how, at_start, until=until)
             return bar(value, width, how, at_start)
         if name == "asof":
-            a = evaluate(env, durations, args[0], reaches, panels)
-            b = evaluate(env, durations, args[1], reaches, panels)
+            a = evaluate(env, durations, args[0], reaches)
+            b = evaluate(env, durations, args[1], reaches)
             forward = len(args) == 3 and args[2].text == "forward"
             return pair(a, b, lambda x, y: asof(x, y, forward), reads=True)
         if name == "zscore":
-            value = evaluate(env, durations, args[0], reaches, panels)
+            value = evaluate(env, durations, args[0], reaches)
             return each(value, lambda stream: zscore(stream, args[1].text))
         if name == "minmax":
-            value = evaluate(env, durations, args[0], reaches, panels)
+            value = evaluate(env, durations, args[0], reaches)
             return each(value, lambda stream: minmax(stream, args[1].text))
         if name == "ewm":
-            value = evaluate(env, durations, args[0], reaches, panels)
+            value = evaluate(env, durations, args[0], reaches)
             halflife = duration_of(durations, args[1])
             return each(value, lambda stream: ewm(stream, halflife, args[2].text))
         if name == "fill":
             return pair(
-                evaluate(env, durations, args[0], reaches, panels),
-                evaluate(env, durations, args[1], reaches, panels),
+                evaluate(env, durations, args[0], reaches),
+                evaluate(env, durations, args[1], reaches),
                 fill,
                 reads=True,
             )
         if name == "present":
-            return present(evaluate(env, durations, args[0], reaches, panels))
+            return present(evaluate(env, durations, args[0], reaches))
         if name == "ever":
-            return ever(evaluate(env, durations, args[0], reaches, panels))
+            return ever(evaluate(env, durations, args[0], reaches))
         if name == "top":
-            return top(evaluate(env, durations, args[0], reaches, panels), int(args[1].text))
+            return top(evaluate(env, durations, args[0], reaches), int(args[1].text))
         if name == "across":
-            panel = evaluate(env, durations, args[0], reaches, panels)
-            universe = evaluate(env, durations, args[1], reaches, panels)
+            panel = evaluate(env, durations, args[0], reaches)
+            universe = evaluate(env, durations, args[1], reaches)
             return across(panel, universe, args[2].text)
         raise Unsupported(name)
     raise Unsupported(node.kind)
@@ -641,12 +624,9 @@ def run(decls, inputs):
             stamps.append(value[-1][0])
     end = max(stamps) if stamps else None
     reaches = {}
-    panels = set()
     for name, value in inputs.items():
         if isinstance(value, Panel) or is_stream(value):
             reaches[name] = end
-        if isinstance(value, Panel):
-            panels.add(name)
     result = {"features": {}, "labels": {}}
     for decl in decls:
         word, name = decl["word"], decl["name"]
@@ -659,11 +639,9 @@ def run(decls, inputs):
         if body.kind == "var" and body.text in durations:
             durations[name] = durations[body.text]
             continue
-        value = evaluate(env, durations, body, reaches, panels)
+        value = evaluate(env, durations, body, reaches)
         env[name] = value
         reaches[name] = reach(reaches, durations, body)
-        if from_panel(panels, body):
-            panels.add(name)
         if isinstance(value, Universe):
             continue  # a universe is used by `across` and is never an output
         if word == "feature":

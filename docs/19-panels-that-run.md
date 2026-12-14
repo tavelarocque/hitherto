@@ -185,6 +185,8 @@ The changed-future test holds G fixed between its two samples. It is the one thi
 
 A plain stream, with no panel behind it, still runs its bars to its own last row, as it has since day 11. So for programs with two streams that end at different moments the older limit stands, and the test still holds each stream's own end fixed. Running a stream's bars to the end of the sample too would remove that limit and would change numbers from days 11 to 16 that are written down in many places. It was left alone and is a decision for later.
 
+*Note added at milestone 53: it was not only a limit of the test but a leak, and a stream's bars now run to its reach too. `docs/53-where-a-stream-stops.md` has the case.*
+
 ## Generated code
 
 A panel is a Python dict from symbol to Series. A universe is a dict from symbol to the DatetimeIndex of the bars at which the symbol is a member.
@@ -279,7 +281,7 @@ Nothing here has been run on real data with many stocks. That is milestone 20. E
 
 The argument for rows is on paper. The test built to break it found five things, which says the test works and also that the first drafts of these definitions were wrong five times.
 
-The end of the sample is taken as known. A plain stream's bars still run to that stream's own last row.
+The end of the sample is taken as known. A plain stream's bars still run to that stream's own last row. *(No longer, since milestone 53.)*
 
 A file of survivors still passes, and so does a universe input with a false declared lag.
 

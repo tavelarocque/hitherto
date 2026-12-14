@@ -40,6 +40,8 @@ Each day's file is read twice, once without the features and once with them. The
 | 2020-01-30 | 423,285,709 | 7,654 | 12,492,939 | 282,808,144 | 61.8 s (146 ns/msg) | 82.7 s (195 ns/msg) | 20.9 s |
 | All eight | 2,671,544,615 | | 86,057,952 | 2,225,303,136 | 339.5 s (127 ns/msg) | 498.2 s (186 ns/msg) | 158.8 s |
 
+*Note added at milestone 53: these feature rows were counted under the old rule, where a stream's bars stopped at its own last row. Flow can stop before mid, when a stock's last trade is hidden, and its bars now run on to the last mid. The eight days now give 2,252,436,417 feature rows, 1.2% more, and the exported symbols 68,939,424. See docs/53.*
+
 The features add about 20 s a day, and that cost follows the feature rows, not the messages. `pipeline_fill.hto` works on one-second bars, so every symbol that trades gives a row of each feature for every second from its first trade to its last: about 275 million rows a day, against about 10 million input rows. The difference is about 71 ns per feature row, which includes reading each row back to count it. Book and parser alone run at 117 to 146 ns a message. itchbook's README gives 89 to 97 ns for its `FastBook` alone on a MacBook Air M2; here each run also starts a fresh book and builds the tape records.
 
 The raw file for 18 October 2019 has NASDAQ's other file name, `S101819-v50.txt.gz`. The script looks for both names. The message count it reads from that file, 302,347,067, is the count `itch-trades` recorded when it wrote the tape.
@@ -55,7 +57,7 @@ The day goes two ways:
 - through itchbook's own `itch-trades`, compiled from its source, to a tape, and then `export_itch.streams`, as the real exports were made;
 - through the C++ program above.
 
-The two must give the same rows to the bit, and the features must be what pandas gives. Before comparing, the check counts every rule on the tape and fails if any count is zero, so a change to the writer cannot quietly stop testing a rule. On the current day: 52,317 messages; 34 records outside the regular session; one each of orphan, over-executed, operational halt, state `H`, locked quote, crossed quote and one side empty; 996 with no state yet; 498 non-printable and 997 hidden executions; 1,446 records sharing a timestamp. All three symbols match: 9,717 mid rows, 8,225 flow rows and 19,796 feature rows. It takes about 7 s.
+The two must give the same rows to the bit, and the features must be what pandas gives. Before comparing, the check counts every rule on the tape and fails if any count is zero, so a change to the writer cannot quietly stop testing a rule. On the current day: 52,317 messages; 34 records outside the regular session; one each of orphan, over-executed, operational halt, state `H`, locked quote, crossed quote and one side empty; 996 with no state yet; 498 non-printable and 997 hidden executions; 1,446 records sharing a timestamp. All three symbols match: 9,717 mid rows, 8,225 flow rows and 19,796 feature rows. It takes about 7 s. *(19,799 since milestone 53.)*
 
 ## Planted bugs
 

@@ -117,6 +117,11 @@ feature fill_gaps = fill(log(s_idx - 300.0), shift(across(p_mid, top(p_mid, 3), 
 label   ever_some = across(p_mid, ever(log(p_mid - 75.0)), mean)
 feature top_ties  = across(p_mid, top(cnt, 2), mean)
 feature mean_same = across(cnt * 0.1, present(p_mid), mean)
+# Bars run to the reach of what they bar: the end of the sample moved by a
+# shift or a lead. Until docs/53 Rust and C++ ran these to the end of the
+# sample itself, a shift short of pandas, and no program here had one.
+feature b_moved  = bar(shift(mid, 2s), 1s, count)
+label   b_lead   = bar(lead(index, 3s), 1s, count, at_start)
 """
 
 REVISED_SRC = """\

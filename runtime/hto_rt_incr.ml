@@ -1282,6 +1282,23 @@ let where_scalar (cond : stream_sig Incr.t) (a : float) (b : float) : stream_sig
   unary_node (pass_wm (where_scalar_step a b)) cond
 ;;
 
+(* The reach of a series: how far its rows can go, worked out from the end
+   of the sample. Every bar runs to the reach of what it bars (docs/53).
+   Int64.min_value stands for a sample with no rows, and stays so. *)
+let reach_moved (m : Int64.t) (by : Int64.t) : Int64.t =
+  if Int64.equal m Int64.min_value then m else Int64.(m + by)
+;;
+
+let reach_barred (m : Int64.t) (width_ns : Int64.t) (at_start : bool) : Int64.t =
+  if Int64.equal m Int64.min_value
+  then m
+  else (
+    let e = ceil_div_mul m width_ns in
+    if at_start then Int64.(e - width_ns) else e)
+;;
+
+let reach_latest (ms : Int64.t list) : Int64.t = List.fold ms ~init:Int64.min_value ~f:Int64.max
+
 let bar_until
       ~(flush : bool Incr.t)
       ~(end_ns : unit -> Int64.t)

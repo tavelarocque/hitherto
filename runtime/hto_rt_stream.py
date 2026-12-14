@@ -341,15 +341,24 @@ class WhereAlignNode(Node):
             self.flush(end_ns)
 
 
+def reach_barred(moment, width_ns, at_start):
+    """The stamp of the bar of `width_ns` that holds `moment`."""
+    end = -(-moment // width_ns) * width_ns
+    return end - width_ns if at_start else end
+
+
 class BarNode(Node):
     """Incremental bar aggregation with Kahan sum and Welford spread."""
 
-    def __init__(self, width_ns, how, stamp="at_end", extend_to_end=False):
+    def __init__(self, width_ns, how, stamp="at_end", extend_to_end=False, reach=None):
         super().__init__()
         self.width_ns = int(width_ns)
         self.how = how
         self.stamp = stamp
         self.extend_to_end = extend_to_end
+        # The reach of what is barred, as a function of the end of the
+        # sample: how far its bars run at the flush (docs/53).
+        self.reach = reach
         self._cur_end = None
         self._last_emitted_end = None
         self._reset_acc()
@@ -482,7 +491,8 @@ class BarNode(Node):
             self._reset_acc()
             self._cur_end = None
         if self.extend_to_end and end_ns is not None and self._last_emitted_end is not None:
-            final_end = -(-end_ns // self.width_ns) * self.width_ns
+            until = end_ns if self.reach is None else self.reach(end_ns)
+            final_end = -(-until // self.width_ns) * self.width_ns
             empty = 0.0 if self.how == "count" else NAN
             b = self._last_emitted_end + self.width_ns
             while b <= final_end:
@@ -1215,6 +1225,15 @@ class PanelPairNode(PanelNode):
                     in_r._advance_wm(self._rwm)
                 if self._rflushed:
                     in_r.flush(None)
+            # A panel's watermark holds for symbols it has not seen yet, so a
+            # symbol that first shows up on one side starts the other panel
+            # side at that panel's watermark, as the C++, Rust and OCaml
+            # engines do. Without it the new symbol held the pair back until
+            # that side's watermark moved again (docs/53).
+            if self.kind_l != "stream" and self._lwm is not None:
+                in_l._advance_wm(self._lwm)
+            if self.kind_r != "stream" and self._rwm is not None:
+                in_r._advance_wm(self._rwm)
         return entry
 
     def on_panel_event(self, src, sym, ts_ns, val):

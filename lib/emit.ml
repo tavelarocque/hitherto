@@ -142,7 +142,6 @@ type env = {
   known : int64 Env.t; (* names bound to a duration fixed in the program *)
   kinds : kind Env.t; (* every other name *)
   bounds : bound Env.t; (* how far each stream and panel can reach *)
-  from_panel : bool Env.t; (* whether a name's rows come, in part, from a panel *)
 }
 
 let kind_of_type : Types.t -> kind option = function
@@ -203,26 +202,6 @@ let rec bound_of (env : env) (e : expr) : bound =
       | ("asof" | "fill"), a :: _ :: _ -> bound_of env a
       | "across", p :: _ -> bound_of env p
       | _, _ -> [])
-
-(* Whether any row of an expression comes from a panel. A panel does, and
-   so does a stream made from one by `across`, and anything built on
-   either. Where such a series stops is decided by where the panel's rows
-   stop, which is the panel's own future. So its bars must run to its
-   bound as a panel's do, and not to its own last row as the bars of a
-   plain stream do. *)
-let rec from_panel (env : env) (e : expr) : bool =
-  match e.v with
-  | Number _ | Duration _ -> false
-  | Var x -> ( match Env.find_opt x env.from_panel with Some b -> b | None -> false)
-  | Neg a -> from_panel env a
-  | Binop (_, a, b) -> from_panel env a || from_panel env b
-  | Call (f, args) -> (
-      match (f.v, args) with
-      | ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "ewm" | "bar" | "across"), s :: _ -> from_panel env s
-      (* The result has the rows of the first series. *)
-      | ("asof" | "fill"), a :: _ :: _ -> from_panel env a
-      | "paired", a :: b :: _ -> from_panel env a || from_panel env b
-      | _, _ -> false)
 
 (* A bound as Python: a timestamp, or None when the sample has no rows. *)
 let rec reach_text : reach -> string = function
@@ -384,11 +363,14 @@ and call (env : env) (f : string located) (args : expr list) : string =
             (bound_text (bound_of env s))
             stamp
       | KNum | KStream | KUniverse ->
+          (* A stream's bars run to its reach too, and not to its own last
+             row: where a stream stops is its own future (docs/53). *)
           let until =
-            if from_panel env s then (
-              uses_end := true;
-              ", until=" ^ bound_text (bound_of env s))
-            else ""
+            match bound_of env s with
+            | [] -> ""
+            | bound ->
+                uses_end := true;
+                ", until=" ^ bound_text bound
           in
           Printf.sprintf "hto_rt.bar(%s, %s, \"%s\"%s%s)" (expr_at env 0 s) width (word how) until
             stamp)
@@ -477,7 +459,7 @@ type parts = {
 
 let empty =
   {
-    env = { known = Env.empty; kinds = Env.empty; bounds = Env.empty; from_panel = Env.empty };
+    env = { known = Env.empty; kinds = Env.empty; bounds = Env.empty };
     params = [];
     series_params = [];
     checks = [];
@@ -494,7 +476,7 @@ let assignment (env : env) (name : string located) (body : expr) : string * stri
 
 (* The name is now in scope as whatever the checker said it is, reaching
    as far as [reach] says. *)
-let bind (parts : parts) (name : string located) (ty : Types.t) (reach : bound) (panel : bool) :
+let bind (parts : parts) (name : string located) (ty : Types.t) (reach : bound) :
     parts =
   match kind_of_type ty with
   | None -> parts
@@ -507,7 +489,6 @@ let bind (parts : parts) (name : string located) (ty : Types.t) (reach : bound) 
             env with
             kinds = Env.add name.v k env.kinds;
             bounds = Env.add name.v reach env.bounds;
-            from_panel = Env.add name.v panel env.from_panel;
           };
       }
 
@@ -536,11 +517,10 @@ let decl (parts : parts) ((d, ty) : decl * Types.t) : parts =
         | Stream _ | Panel _ -> param :: parts.series_params
         | Num | Duration | Universe _ -> parts.series_params
       in
-      let is_panel = match ty with Panel _ -> true | Num | Duration | Stream _ | Universe _ -> false in
       let freeable = if is_heavy ty then name.v :: parts.freeable else parts.freeable in
       bind
         { parts with params = param :: parts.params; series_params; checks; freeable }
-        name ty (input_reach ty) is_panel
+        name ty (input_reach ty)
   | Let (name, _, body) -> (
       match ty with
       | Duration ->
@@ -559,7 +539,7 @@ let decl (parts : parts) ((d, ty) : decl * Types.t) : parts =
           let freeable = if is_heavy ty then name.v :: parts.freeable else parts.freeable in
           bind
             { parts with body = assignment parts.env name body :: parts.body; freeable }
-            name ty (bound_of parts.env body) (from_panel parts.env body))
+            name ty (bound_of parts.env body))
   | Feature (name, body) ->
       bind
         {
@@ -567,7 +547,7 @@ let decl (parts : parts) ((d, ty) : decl * Types.t) : parts =
           body = assignment parts.env name body :: parts.body;
           features = name.v :: parts.features;
         }
-        name ty (bound_of parts.env body) (from_panel parts.env body)
+        name ty (bound_of parts.env body)
   | Label (name, body) ->
       bind
         {
@@ -575,7 +555,7 @@ let decl (parts : parts) ((d, ty) : decl * Types.t) : parts =
           body = assignment parts.env name body :: parts.body;
           labels = name.v :: parts.labels;
         }
-        name ty (bound_of parts.env body) (from_panel parts.env body)
+        name ty (bound_of parts.env body)
 
 (* Free each non-output panel or universe right after the last statement
    that reads it, unless that statement is the final one before return. *)

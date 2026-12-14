@@ -117,7 +117,8 @@ def main():
         text=True,
         check=True,
     )
-    assert "Hto_rt_incr.bar ~flush" in res.stdout
+    # A stream's bars run on to their reach (docs/53), so they are `bar_until`.
+    assert "Hto_rt_incr.bar_until ~flush" in res.stdout
     assert "Hto_rt_incr.asof" in res.stdout
     assert "Hto_rt_incr.rolling" in res.stdout
     assert res.stderr == ""

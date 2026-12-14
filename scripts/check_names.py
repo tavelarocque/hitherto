@@ -41,7 +41,7 @@ RUST_WORDS = (
 ).split()
 # Names the generated code itself uses, in one backend or another.
 GENERATED = (
-    "run Output StreamEngine hto_rt hto_rt_stream hto_rt_polars hitherto_gen end_ts std main engine features "
+    "run Output StreamEngine hto_rt hto_rt_stream hto_rt_polars hitherto_gen end_ts end_ns std main engine features "
     "labels live flush advance intern clock out result v_0 v_1 v_2 n_0 s_0 b_0 Some None Ok Err String Vec f64 "
     "i64 double int64_t Stream Panel Universe np pd pl math super self cls "
     "set_lateness lateness release feed_x late pushed collect clear_out held"

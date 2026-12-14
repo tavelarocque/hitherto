@@ -1995,18 +1995,6 @@ BUGS = [
         '| Binop (_, a, b) -> ignore b; bound_of env a\n  | Call (f, args) -> (\n      match (f.v, args) with\n      | "shift", [ s; d ] -> moved',
     ),
     (
-        'the bars of a stream made from a panel stop at its own last row',
-        'lib/emit.ml',
-        '            if from_panel env s then (',
-        '            if false && from_panel env s then (',
-    ),
-    (
-        'a stream made by across is not taken to come from a panel',
-        'lib/emit.ml',
-        '| ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "ewm" | "bar" | "across"), s :: _ -> from_panel env s',
-        '| ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "ewm" | "bar"), s :: _ -> from_panel env s',
-    ),
-    (
         'the end of the sample is read from the streams alone',
         'lib/emit.ml',
         '        | Stream _ | Panel _ -> param :: parts.series_params\n        | Num | Duration | Universe _ -> parts.series_params',
@@ -2061,12 +2049,6 @@ BUGS = [
         "    return min(known) if known else None",
     ),
     (
-        "a stream that only reads something made from a panel is treated as made from it",
-        "lib/emit.ml",
-        '| ("asof" | "fill"), a :: _ :: _ -> from_panel env a',
-        '| ("asof" | "fill"), a :: b :: _ -> from_panel env a || from_panel env b',
-    ),
-    (
         "the count in `top` keeps its leading zeros",
         "lib/emit.ml",
         'Printf.sprintf "hto_rt.top(%s, %s)" (expr_at env 0 p) (number n)',
@@ -2108,12 +2090,6 @@ BUGS = [
         "lib/emit.ml",
         '| ("rolling" | "zscore" | "minmax" | "ewm"), s :: _ -> bound_of env s',
         '| ("rolling" | "zscore" | "ewm"), s :: _ -> bound_of env s',
-    ),
-    (
-        "a stream that reads a minmax of a panel is not taken to come from the panel",
-        "lib/emit.ml",
-        '| ("shift" | "lead" | "rolling" | "zscore" | "minmax" | "ewm" | "bar" | "across"), s :: _ -> from_panel env s',
-        '| ("shift" | "lead" | "rolling" | "zscore" | "ewm" | "bar" | "across"), s :: _ -> from_panel env s',
     ),
     (
         "every minmax is generated as a zscore",
@@ -2499,12 +2475,6 @@ BUGS = [
         '        lines.append("         ignore prev;")',
     ),
     (
-        "OCaml Incremental panel_wm ignores a symbol with no watermark yet",
-        "runtime/hto_rt_incr.ml",
-        "  Hashtbl.fold steps ~init:(Some bound) ~f:(fun ~key:_ ~data:st acc ->\n    match acc, get_wm st with\n    | None, _ | _, None -> None\n    | Some a, Some b -> Some (Int64.min a b))",
-        "  Hashtbl.fold steps ~init:(Some bound) ~f:(fun ~key:_ ~data:st acc ->\n    match acc, get_wm st with\n    | None, _ -> None\n    | Some a, None -> Some a\n    | Some a, Some b -> Some (Int64.min a b))",
-    ),
-    (
         "OCaml Incremental move_universe drops its shift on the watermark",
         "runtime/hto_rt_incr.ml",
         "       let wm = advance_wm (Option.map su.wm ~f:(fun w -> Int64.(w + by_ns))) in",
@@ -2527,12 +2497,6 @@ BUGS = [
         'runtime/hto_rt_incr.ml',
         '(List.filter (Hashtbl.keys pbuf) ~f:(fun t -> Int64.(t <= limit)))',
         '(List.filter (Hashtbl.keys pbuf) ~f:(fun t -> Int64.(t < limit)))',
-    ),
-    (
-        'OCaml Incremental stream bar vouches for one bar past the last it emitted',
-        'runtime/hto_rt_incr.ml',
-        '| Some le -> Some Int64.(le + offset)',
-        '| Some le -> Some Int64.(le + width_ns + offset)',
     ),
     (
         'OCaml Incremental bar closes only once the watermark is past its end',
@@ -2596,12 +2560,6 @@ BUGS = [
         '    lines.append("        step_dag(ts, false);")',
     ),
     (
-        "C++20 live PanelPair ignores a symbol with no watermark yet",
-        "runtime/hto_rt.hpp",
-        "      if (lwm_.has_value() && rwm_.has_value()) {\n        std::optional<std::int64_t> bound = std::min(*lwm_, *rwm_);\n        for (std::size_t slot : lagging_slots_) {\n          const auto swm = entries_[slot].op.wm();\n          if (!swm.has_value()) {\n            bound = std::nullopt;\n            break;\n          }\n          if (*swm < *bound) bound = *swm;\n        }\n        out.wm = advance_wm(cur_wm_, bound);\n      }",
-        "      if (lwm_.has_value() && rwm_.has_value()) {\n        std::optional<std::int64_t> bound = std::min(*lwm_, *rwm_);\n        for (std::size_t slot : lagging_slots_) {\n          const auto swm = entries_[slot].op.wm();\n          if (!swm.has_value()) {\n            continue;\n          }\n          if (*swm < *bound) bound = *swm;\n        }\n        out.wm = advance_wm(cur_wm_, bound);\n      }",
-    ),
-    (
         "C++20 live map_panel_shift moves the watermark the wrong way",
         "runtime/hto_rt.hpp",
         "inline void map_panel_shift(const PanelSignal& in, std::int64_t by_ns, PanelSignal& out,\n                            std::optional<std::int64_t>& cur_wm) {\n  out.rows.clear();\n  out.rows.reserve(in.rows.size());\n  for (const PanelEvent& e : in.rows) out.rows.push_back({e.sym, e.ts + by_ns, e.value});\n  out.wm = in.wm.has_value() ? advance_wm(cur_wm, *in.wm + by_ns) : std::nullopt;\n}",
@@ -2624,12 +2582,6 @@ BUGS = [
         "runtime/hto_rt.hpp",
         "  SymId intern(std::string_view sv) {\n    auto it = to_id_.find(sv);\n    if (it != to_id_.end()) return it->second;",
         "  SymId intern(std::string_view sv) {\n    auto it = to_id_.find(sv);\n    if (it != to_id_.end()) return 0;",
-    ),
-    (
-        'C++20 live stream bar vouches for one bar past the last it emitted',
-        'runtime/hto_rt.hpp',
-        'wm_candidate = acc_.last_end + offset_;',
-        'wm_candidate = acc_.last_end + width_ns_ + offset_;',
     ),
     (
         'C++20 live stream bar closes only once the watermark is past its end',
@@ -2833,8 +2785,8 @@ BUGS = [
     (
         'C++20 generator writes an input called `Output` as is',
         'hitherto/emit_cpp.py',
-        '_CPP_GENERATED = frozenset({"Output", "StreamEngine"})',
-        '_CPP_GENERATED = frozenset({"StreamEngine"})',
+        '_CPP_GENERATED = frozenset({"Output", "StreamEngine", "end_ts", "end_ns"})',
+        '_CPP_GENERATED = frozenset({"StreamEngine", "end_ts", "end_ns"})',
     ),
     (
         'C++20 generator lowers where on a stream with stream branches to number branches',
@@ -2904,18 +2856,6 @@ BUGS = [
     ),
     # --- the Rust live engine ---
     (
-        'Rust live: a bar stamped at its start passes on the end-of-bar watermark',
-        'runtime/hto_rt.rs',
-        '                } else if self.acc.has_last {\n                    wm_candidate = Some(self.acc.last_end + off);',
-        '                } else if self.acc.has_last {\n                    wm_candidate = Some(self.acc.last_end);',
-    ),
-    (
-        'Rust live: a bar passes on the end of the next bar as its watermark',
-        'runtime/hto_rt.rs',
-        '                    wm_candidate = Some(self.acc.last_end + off);',
-        '                    wm_candidate = Some(self.acc.last_end + w + off);',
-    ),
-    (
         'Rust live: a stream bar closes only once the watermark is past its end',
         'runtime/hto_rt.rs',
         '                if self.acc.has_cur && wm_ns >= self.acc.cur_end {',
@@ -2958,12 +2898,6 @@ BUGS = [
         '            out.rows.push(UniverseEvent { sym: e.sym, ts: e.ts + by_ns });\n        }\n        out.wm = match input.wm {\n            Some(w) => advance_wm(cur_wm, Some(w)),',
     ),
     (
-        'Rust live: a panel pair lets a symbol with no watermark yet go by',
-        'runtime/hto_rt.rs',
-        '            if ow.is_none() || ol.is_none() || or.is_none() {\n                return true;',
-        '            if ow.is_none() || ol.is_none() || or.is_none() {\n                return false;',
-    ),
-    (
         'Rust live: interning a known symbol again gives id 0',
         'runtime/hto_rt.rs',
         '            if let Some(&id) = self.to_id.get(sv) {\n                return id;',
@@ -3004,12 +2938,6 @@ BUGS = [
         'hitherto/emit_rust.py',
         '"        let end_ns: Option<i64> = if flush_flag { self.max_seen } else { None };"',
         '"        let end_ns: Option<i64> = None;"',
-    ),
-    (
-        'C++20 live: a stream bar stamped at its start passes on the end-of-bar watermark',
-        'runtime/hto_rt.hpp',
-        '      } else if (acc_.has_last) {\n        wm_candidate = acc_.last_end + offset_;',
-        '      } else if (acc_.has_last) {\n        wm_candidate = acc_.last_end;',
     ),
     # --- late rows in live mode ---
     (
@@ -3156,6 +3084,91 @@ BUGS = [
         '        lines.append("  release t wm;")',
         '        lines.append("  release t Int64.min_value;")',
     ),
+    # --- every stream's bars run to their reach (docs/53) ---
+    (
+        "a stream's bars stop at its own last row again, in htoc",
+        "lib/emit.ml",
+        "            match bound_of env s with\n            | [] -> \"\"",
+        "            match (if false then bound_of env s else []) with\n            | [] -> \"\"",
+    ),
+    (
+        "the reference stops every stream's bars at its own last row",
+        "scripts/eval_ref.py",
+        "            if until is not None and value:",
+        "            if until is not None and value and False:",
+    ),
+    (
+        "the IR forgets that a shift moves a reach",
+        "hitherto/ir.py",
+        '        return emit.moved(_attr_dict(node)["by_ns"], reach_of(nodes_by_id, node.args[0]))',
+        "        return reach_of(nodes_by_id, node.args[0])",
+    ),
+    (
+        "Rust does not move a reach",
+        "runtime/hto_rt.rs",
+        "    m.map(|e| e.wrapping_add(by))",
+        "    m.map(|e| e.wrapping_add(0 * by))",
+    ),
+    (
+        "C++ does not move a reach",
+        "runtime/hto_rt.hpp",
+        "static_cast<std::uint64_t>(*m) + static_cast<std::uint64_t>(by)",
+        "static_cast<std::uint64_t>(*m) + 0 * static_cast<std::uint64_t>(by)",
+    ),
+    (
+        "the C++ stream engine stops a stream's bars at its last row at the flush",
+        "runtime/hto_rt.hpp",
+        "      if (until) {\n        const std::int64_t last_end = ceil_div_mul(*until, width_ns_);",
+        "      if (false && until) {\n        const std::int64_t last_end = ceil_div_mul(*until, width_ns_);",
+    ),
+    (
+        "the C++ stream engine is not told how far its bars reach",
+        "hitherto/emit_cpp.py",
+        '            until = _reach(nodes_by_id, args[0], "end_ns") or "std::nullopt"',
+        '            until = "std::nullopt"',
+    ),
+    (
+        "OCaml does not move a reach",
+        "runtime/hto_rt_incr.ml",
+        "then m else Int64.(m + by)",
+        "then m else Int64.(m + (by * 0L))",
+    ),
+    (
+        "OCaml stops a stream's bars at its own last row",
+        "hitherto/emit_ocaml.py",
+        "        until = _reach(nodes_by_id, a.id)\n        if until is not None:\n",
+        "        until = _reach(nodes_by_id, a.id)\n        if until is not None and a.kind == \"panel\":\n",
+    ),
+    (
+        "Rust's live bars of a stream do not run on through quiet time",
+        "hitherto/emit_rust.py",
+        '                      % (L, w, how, stamp, "true" if until is not None else "false"))',
+        '                      % (L, w, how, stamp, "false"))',
+    ),
+    (
+        "the live Python engine runs every bar to the end of the sample, unmoved",
+        "runtime/hto_rt_stream.py",
+        "            until = end_ns if self.reach is None else self.reach(end_ns)",
+        "            until = end_ns",
+    ),
+    (
+        "the live Python engine starts a stock new to a pair with no watermark on its other panel side",
+        "runtime/hto_rt_stream.py",
+        "            if self.kind_r != \"stream\" and self._rwm is not None:\n                in_r._advance_wm(self._rwm)\n",
+        "",
+    ),
+    (
+        "the live Python engine stops a stream's bars at its own last row",
+        "hitherto/emit_stream.py",
+        "                w_ns, how, stamp, bool(bound), reach)",
+        "                w_ns, how, stamp, False, reach)",
+    ),
+    (
+        "Polars stops a stream's bars at its own last row",
+        "hitherto/emit_polars.py",
+        "        if emit.bound_of(env, args[0]):",
+        "        if False:",
+    ),
 ]
 
 # Bugs in the scripts that only the real day can show. They are run when
@@ -3267,14 +3280,14 @@ REAL_DATA_BUGS = [
     (
         "by hand, a bar is stamped with the second it starts in",
         "scripts/pipeline_by_hand.py",
-        '    mid_1s = mid.groupby(mid.index.ceil("1s")).last().asfreq("1s")',
-        '    mid_1s = mid.groupby(mid.index.floor("1s")).last().asfreq("1s")',
+        '    mid_1s = seconds(mid.groupby(mid.index.ceil("1s")).last(), end)',
+        '    mid_1s = seconds(mid.groupby(mid.index.floor("1s")).last(), end)',
     ),
     (
         "by hand, an empty second of flow is left missing in the filled program",
         "scripts/pipeline_by_hand.py",
-        '    flow_1s = flow_1s.asfreq("1s", fill_value=0.0) if fill else flow_1s.asfreq("1s")',
-        '    flow_1s = flow_1s.asfreq("1s")',
+        '    flow_1s = seconds(flow_1s, end, 0.0) if fill else seconds(flow_1s, end)',
+        '    flow_1s = seconds(flow_1s, end)',
     ),
     (
         "by hand, a missing momentum is filled with one",
@@ -3792,18 +3805,6 @@ GEN_BUGS = [
         '        return bound_of(env, node.children[0])',
     ),
     (
-        'the Python generator says a stream that only reads a panel comes from it',
-        'hitherto/emit.py',
-        '    if f in ("asof", "as_of", "fill") and len(args) >= 2:\n        return from_panel(env, args[0])',
-        '    if f in ("asof", "as_of", "fill") and len(args) >= 2:\n        return from_panel(env, args[0]) or from_panel(env, args[1])',
-    ),
-    (
-        'the Python generator forgets that a stream made by `across` comes from a panel',
-        'hitherto/emit.py',
-        'if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar", "across", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:\n        return from_panel(env, args[0])',
-        'if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:\n        return from_panel(env, args[0])',
-    ),
-    (
         'the Python generator writes a reach moved earlier as moved later',
         'hitherto/emit.py',
         '        return "hto_rt.later(%s, -%s)" % (reach_text(reach[1]), timedelta(wrapped(-by)))',
@@ -3888,9 +3889,9 @@ GEN_BUGS = [
         '    if how == "last":\n        return ".apply(hto_rt.first_valid, raw=True)"',
     ),
     (
-        'the Python generator lets the bars of a stream made from a panel stop at its last row',
+        "the Python generator lets every stream's bars stop at its last row, one made from a panel too",
         'hitherto/emit.py',
-        '        if from_panel(env, args[0]):\n            env.uses_end = True\n            until = ", until=" + bound_text(bound_of(env, args[0]))',
+        '        if bound_of(env, args[0]):\n            env.uses_end = True\n            until = ", until=" + bound_text(bound_of(env, args[0]))',
         '        if False:\n            env.uses_end = True\n            until = ", until=" + bound_text(bound_of(env, args[0]))',
     ),
     (
@@ -3978,12 +3979,6 @@ GEN_BUGS = [
         '',
     ),
     (
-        'the Python generator calls an input panel a plain stream when it asks where rows come from',
-        'hitherto/emit.py',
-        'bind(name, value, [("sample",)] if value[0] in (STREAM, PANEL) else [], value[0] == PANEL)',
-        'bind(name, value, [("sample",)] if value[0] in (STREAM, PANEL) else [], False)',
-    ),
-    (
         'the Python generator returns the labels among the features',
         'hitherto/emit.py',
         '        elif decl["word"] == "feature":\n            features.append(name)\n        elif decl["word"] == "label":\n            labels.append(name)',
@@ -4031,12 +4026,6 @@ GEN_BUGS = [
         'hitherto/emit.py',
         'if f in ("rolling", "zscore", "minmax", "ewm", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:\n        return bound_of(env, args[0])',
         'if f in ("rolling", "zscore", "ewm", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:\n        return bound_of(env, args[0])',
-    ),
-    (
-        'the Python generator forgets that a stream reading a minmax of a panel comes from the panel',
-        'hitherto/emit.py',
-        'if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar", "across", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:\n        return from_panel(env, args[0])',
-        'if f in ("shift", "lead", "rolling", "zscore", "ewm", "bar", "across", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:\n        return from_panel(env, args[0])',
     ),
     (
         "the Python generator writes every minmax as a zscore",
@@ -4465,6 +4454,8 @@ STREAM_FILES = {"runtime/hto_rt_stream.py", "hitherto/emit_stream.py"}
 POLARS_FILES = {"runtime/hto_rt_polars.py", "hitherto/emit_polars.py"}
 OCAML_INCR_FILES = {"runtime/hto_rt_incr.ml", "hitherto/emit_ocaml.py"}
 CPP_LIVE_FILES = {"runtime/hto_rt.hpp", "hitherto/emit_cpp.py"}
+# The IR is read only by the Rust, C++ and OCaml generators.
+IR_FILES = {"hitherto/ir.py"}
 
 # Whether this pandas leaves anything behind in the spread of a window of
 # identical values. Version 3.0.5 does and 2.3.3 does not. Where it does
@@ -4556,13 +4547,19 @@ def try_bug(work, bug):
         elif rel in POLARS_FILES:
             checks = [POLARS_CHECK, MIXES_CHECK]
         elif rel in STREAM_FILES:
-            checks = [STREAM_LIVE_CHECK, LATE_CHECK, STREAM_BACKEND_CHECK, MIXES_CHECK, NAMES_CHECK]
+            # The C++ live check holds the Python engine to C++ push for
+            # push, which sees a row the Python engine lets out a push late.
+            checks = [STREAM_LIVE_CHECK, LATE_CHECK, STREAM_BACKEND_CHECK, MIXES_CHECK, NAMES_CHECK,
+                      CPP_LIVE_CHECK]
         elif rel in RUST_FILES:
             checks = [NATIVE_RUST_CHECK, RUST_CHECK, RUST_LIVE_CHECK, NAMES_CHECK]
         elif rel in OCAML_INCR_FILES:
             checks = [OCAML_INCR_CHECK, OCAML_INCR_LIVE_CHECK]
         elif rel in CPP_LIVE_FILES:
             checks = [CPP_LIVE_CHECK, CPP_BACKEND_CHECK, NATIVE_CPP_CHECK, NAMES_CHECK]
+        elif rel in IR_FILES:
+            checks = [NATIVE_RUST_CHECK, NATIVE_CPP_CHECK, RUST_CHECK, RUST_LIVE_CHECK, CPP_LIVE_CHECK,
+                      OCAML_INCR_LIVE_CHECK]
         elif rel == "scripts/demo.py":
             checks = [DEMO_CHECK]
         else:

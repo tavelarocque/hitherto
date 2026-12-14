@@ -28,7 +28,6 @@ class IRNode:
     grid: object  # None (event) or int ns
     lag: object  # int ns or "future"
     name: str = ""
-    from_panel: bool = False
 
 
 @dataclass
@@ -86,7 +85,7 @@ class _Lowerer:
         self.known_dur = {}  # var name -> int ns
         self._next_id = 0
 
-    def emit_node(self, op, args, attrs, kind, grid, lag, name="", from_panel=False):
+    def emit_node(self, op, args, attrs, kind, grid, lag, name=""):
         nid = self._next_id
         self._next_id += 1
         node = IRNode(
@@ -98,7 +97,6 @@ class _Lowerer:
             grid=grid,
             lag=lag,
             name=name,
-            from_panel=from_panel,
         )
         self.nodes.append(node)
         return nid
@@ -122,24 +120,23 @@ class _Lowerer:
             inner_id = self.lower_expr(node.children[0])
             inner = self.get(inner_id)
             return self.emit_node(
-                "neg", (inner_id,), {}, inner.kind, inner.grid, inner.lag, from_panel=inner.from_panel
+                "neg", (inner_id,), {}, inner.kind, inner.grid, inner.lag
             )
         if node.kind == "binop":
             lid = self.lower_expr(node.children[0])
             rid = self.lower_expr(node.children[1])
             l, r = self.get(lid), self.get(rid)
             if l.kind == "num" and r.kind == "num":
-                kind, grid, lag, fp = "num", None, 0, False
+                kind, grid, lag = "num", None, 0
             elif l.kind == "num":
-                kind, grid, lag, fp = r.kind, r.grid, r.lag, r.from_panel
+                kind, grid, lag = r.kind, r.grid, r.lag
             elif r.kind == "num":
-                kind, grid, lag, fp = l.kind, l.grid, l.lag, l.from_panel
+                kind, grid, lag = l.kind, l.grid, l.lag
             else:
                 kind = "panel" if "panel" in (l.kind, r.kind) else "stream"
                 grid = l.grid
                 lag = r.lag if checker.lag_at_most(l.lag, r.lag) else l.lag
-                fp = l.from_panel or r.from_panel
-            return self.emit_node("binop", (lid, rid), {"op": node.text}, kind, grid, lag, from_panel=fp)
+            return self.emit_node("binop", (lid, rid), {"op": node.text}, kind, grid, lag)
         # call
         f, args = node.text, node.children
         if f in ("shift", "lead"):
@@ -148,7 +145,7 @@ class _Lowerer:
             ns = self.dur_ns(args[1])
             by = ns if f == "shift" else -ns
             new_lag = checker.later(s.lag, -by)
-            return self.emit_node("shift", (sid,), {"by_ns": by}, s.kind, s.grid, new_lag, from_panel=s.from_panel)
+            return self.emit_node("shift", (sid,), {"by_ns": by}, s.kind, s.grid, new_lag)
         if f == "rolling":
             sid = self.lower_expr(args[0])
             s = self.get(sid)
@@ -167,7 +164,6 @@ class _Lowerer:
                 s.kind,
                 s.grid,
                 lag,
-                from_panel=s.from_panel,
             )
         if f == "paired":
             aid = self.lower_expr(args[0])
@@ -189,7 +185,6 @@ class _Lowerer:
                 kind,
                 a.grid,
                 lag,
-                from_panel=a.from_panel or b.from_panel,
             )
         if f == "bar":
             sid = self.lower_expr(args[0])
@@ -205,7 +200,6 @@ class _Lowerer:
                 s.kind,
                 w_ns,
                 lag,
-                from_panel=s.from_panel,
             )
         if f == "asof":
             aid = self.lower_expr(args[0])
@@ -215,57 +209,56 @@ class _Lowerer:
             kind = "panel" if "panel" in (a.kind, b.kind) else "stream"
             lag = checker.FUTURE if direction == "forward" else (b.lag if checker.lag_at_most(a.lag, b.lag) else a.lag)
             return self.emit_node(
-                "asof", (aid, bid), {"direction": direction}, kind, a.grid, lag, from_panel=a.from_panel
+                "asof", (aid, bid), {"direction": direction}, kind, a.grid, lag
             )
         if f == "as_of":
             cid = self.lower_expr(args[0])
             btid = self.lower_expr(args[1])
             c = self.get(cid)
             return self.emit_node(
-                "as_of", (cid, btid), {}, c.kind, c.grid, c.lag, from_panel=c.from_panel
+                "as_of", (cid, btid), {}, c.kind, c.grid, c.lag
             )
         if f == "latest_revision":
             btid = self.lower_expr(args[0])
             bt = self.get(btid)
             return self.emit_node(
-                "latest_revision", (btid,), {}, "stream", bt.grid, checker.FUTURE, from_panel=False
+                "latest_revision", (btid,), {}, "stream", bt.grid, checker.FUTURE
             )
         if f in ("zscore", "minmax"):
             sid = self.lower_expr(args[0])
             s = self.get(sid)
             mode = emit.word(args[1])
             lag = s.lag if mode == "expanding" else checker.FUTURE
-            return self.emit_node(f, (sid,), {"mode": mode}, s.kind, s.grid, lag, from_panel=s.from_panel)
+            return self.emit_node(f, (sid,), {"mode": mode}, s.kind, s.grid, lag)
         if f == "ewm":
             sid = self.lower_expr(args[0])
             s = self.get(sid)
             h_ns = self.dur_ns(args[1])
             how = emit.word(args[2])
             return self.emit_node(
-                "ewm", (sid,), {"halflife_ns": h_ns, "how": how}, s.kind, s.grid, s.lag, from_panel=s.from_panel
+                "ewm", (sid,), {"halflife_ns": h_ns, "how": how}, s.kind, s.grid, s.lag
             )
         if f in ("abs", "log", "exp", "sqrt", "sign"):
             sid = self.lower_expr(args[0])
             s = self.get(sid)
             return self.emit_node(
-                "unary_math", (sid,), {"op": f}, s.kind, s.grid, s.lag, from_panel=s.from_panel
+                "unary_math", (sid,), {"op": f}, s.kind, s.grid, s.lag
             )
         if f in ("gt", "ge", "lt", "le", "eq", "ne"):
             lid = self.lower_expr(args[0])
             rid = self.lower_expr(args[1])
             l, r = self.get(lid), self.get(rid)
             if l.kind == "num" and r.kind == "num":
-                kind, grid, lag, fp = "num", None, 0, False
+                kind, grid, lag = "num", None, 0
             elif l.kind == "num":
-                kind, grid, lag, fp = r.kind, r.grid, r.lag, r.from_panel
+                kind, grid, lag = r.kind, r.grid, r.lag
             elif r.kind == "num":
-                kind, grid, lag, fp = l.kind, l.grid, l.lag, l.from_panel
+                kind, grid, lag = l.kind, l.grid, l.lag
             else:
                 kind = "panel" if "panel" in (l.kind, r.kind) else "stream"
                 grid = l.grid
                 lag = r.lag if checker.lag_at_most(l.lag, r.lag) else l.lag
-                fp = l.from_panel or r.from_panel
-            return self.emit_node("cmp_op", (lid, rid), {"op": f}, kind, grid, lag, from_panel=fp)
+            return self.emit_node("cmp_op", (lid, rid), {"op": f}, kind, grid, lag)
         if f in ("clip", "where"):
             xid = self.lower_expr(args[0])
             loid = self.lower_expr(args[1])
@@ -279,29 +272,28 @@ class _Lowerer:
             lag = series[0].lag
             for n in series[1:]:
                 lag = n.lag if checker.lag_at_most(lag, n.lag) else lag
-            fp = any(n.from_panel for n in series)
-            return self.emit_node(f, (xid, loid, hiid), {}, kind, grid, lag, from_panel=fp)
+            return self.emit_node(f, (xid, loid, hiid), {}, kind, grid, lag)
         if f == "fill":
             sid = self.lower_expr(args[0])
             xid = self.lower_expr(args[1])
             s, x = self.get(sid), self.get(xid)
             if x.kind == "num":
-                return self.emit_node("fill", (sid, xid), {}, s.kind, s.grid, s.lag, from_panel=s.from_panel)
+                return self.emit_node("fill", (sid, xid), {}, s.kind, s.grid, s.lag)
             kind = "panel" if "panel" in (s.kind, x.kind) else "stream"
             lag = x.lag if checker.lag_at_most(s.lag, x.lag) else s.lag
-            return self.emit_node("fill", (sid, xid), {}, kind, s.grid, lag, from_panel=s.from_panel)
+            return self.emit_node("fill", (sid, xid), {}, kind, s.grid, lag)
         if f == "present":
             pid = self.lower_expr(args[0])
             p = self.get(pid)
-            return self.emit_node("present", (pid,), {}, "universe", p.grid, p.lag, from_panel=True)
+            return self.emit_node("present", (pid,), {}, "universe", p.grid, p.lag)
         if f == "ever":
             pid = self.lower_expr(args[0])
             p = self.get(pid)
-            return self.emit_node("ever", (pid,), {}, "universe", p.grid, checker.FUTURE, from_panel=True)
+            return self.emit_node("ever", (pid,), {}, "universe", p.grid, checker.FUTURE)
         if f == "top":
             pid = self.lower_expr(args[0])
             p = self.get(pid)
-            return self.emit_node("top", (pid,), {"n": int(args[1].text)}, "universe", p.grid, p.lag, from_panel=True)
+            return self.emit_node("top", (pid,), {"n": int(args[1].text)}, "universe", p.grid, p.lag)
         if f == "across":
             pid = self.lower_expr(args[0])
             uid = self.lower_expr(args[1])
@@ -309,7 +301,7 @@ class _Lowerer:
             how = emit.word(args[2])
             kind = "stream" if how in ("mean", "sum", "count") else "panel"
             lag = u.lag if checker.lag_at_most(p.lag, u.lag) else p.lag
-            return self.emit_node("across", (pid, uid), {"how": how}, kind, p.grid, lag, from_panel=True)
+            return self.emit_node("across", (pid, uid), {"how": how}, kind, p.grid, lag)
         raise emit.Unchecked("unsupported call `%s` in IR" % f)
 
 
@@ -325,7 +317,7 @@ def lower(source, checked):
             grid = value[1] if kind != "num" else None
             lag = value[2] if kind != "num" else 0
             nid = low.emit_node(
-                "input_" + kind, (), {"name": name}, kind, grid, lag, name=name, from_panel=(kind == "panel")
+                "input_" + kind, (), {"name": name}, kind, grid, lag, name=name
             )
             low.env[name] = nid
             inputs.append((name, nid))
@@ -350,6 +342,57 @@ def lower(source, checked):
 
 def _attr_dict(node):
     return dict(node.attrs)
+
+
+# How far the rows of a node can reach: emit.bound_of, on IR nodes. A
+# list of reaches, each ("sample",) for the end of the sample, ("moved",
+# r, by) for r moved later by `by` ns, or ("barred", r, width, at_start)
+# for the stamp of the bar that holds r. An empty list means no rows to
+# reach. Every `bar` runs to the reach of what it bars, in every backend,
+# so where a stream's or a panel's rows stop is never seen in its bars
+# (docs/53).
+_SAME_REACH = ("neg", "rolling", "zscore", "minmax", "ewm", "unary_math", "asof", "as_of", "fill", "across")
+_LATEST_REACH = ("binop", "cmp_op", "paired", "clip", "where")
+_NO_REACH = ("const_num", "input_num", "input_universe", "input_bitemporal", "latest_revision",
+             "present", "ever", "top")
+
+
+def reach_of(nodes_by_id, nid):
+    node = nodes_by_id[nid]
+    op = node.op
+    if op in ("input_stream", "input_panel"):
+        return [("sample",)]
+    if op in _NO_REACH:
+        return []
+    if op == "shift":
+        return emit.moved(_attr_dict(node)["by_ns"], reach_of(nodes_by_id, node.args[0]))
+    if op == "bar":
+        a = _attr_dict(node)
+        return [("barred", r, a["width_ns"], a["stamp"] == "at_start") for r in reach_of(nodes_by_id, node.args[0])]
+    if op in _SAME_REACH:
+        return reach_of(nodes_by_id, node.args[0])
+    if op in _LATEST_REACH:
+        out = []
+        for arg in node.args:
+            out = emit.latest(out, reach_of(nodes_by_id, arg))
+        return out
+    raise emit.Unchecked("no reach rule for the IR operation `%s`" % op)
+
+
+def render_reach(bound, sample, moved, barred, latest):
+    """A reach as code: `sample` is the text for the end of the sample, and
+    `moved(text, by)`, `barred(text, width, at_start)` and `latest(texts)`
+    write the rest."""
+    def one(r):
+        if r[0] == "sample":
+            return sample
+        if r[0] == "moved":
+            return moved(one(r[1]), r[2])
+        return barred(one(r[1]), r[2], r[3])
+    if not bound:
+        raise emit.Unchecked("a bar over a series that has no rows to reach")
+    texts = [one(r) for r in bound]
+    return texts[0] if len(texts) == 1 else latest(texts)
 
 
 def optimize(prog, keep_labels=True):
@@ -445,13 +488,12 @@ def optimize(prog, keep_labels=True):
                     old.grid,
                     old.lag,
                     old.name,
-                    old.from_panel,
                 )
                 remap[old.id] = add_or_cse(fused)
                 continue
 
         rebuilt = IRNode(
-            old.id, op, args, old.attrs, old.kind, old.grid, old.lag, old.name, old.from_panel
+            old.id, op, args, old.attrs, old.kind, old.grid, old.lag, old.name
         )
         remap[old.id] = add_or_cse(rebuilt)
 
@@ -486,7 +528,6 @@ def optimize(prog, keep_labels=True):
             n.grid,
             n.lag,
             n.name,
-            n.from_panel,
         )
         for n in kept_nodes
     ]

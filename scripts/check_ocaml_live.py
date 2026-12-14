@@ -116,6 +116,21 @@ feature cnt_now        = across(p_end, u_now, count)
 feature moved_both     = across(shift(p_end, 1s), u_prev, demean)
 feature asof_shifted   = asof(p_end, shift(index, 2s))
 feature hold_none_wm   = across(p_end + p_idx_shift, u_now, demean)
+# A plain stream's bars run to the reach of what they bar, worked out from
+# the end of the sample, and not to the stream's own last row. Here `index`
+# stops after ten seconds and the panels run on (docs/53).
+feature idx_stale      = asof(mkt_mean, bar(index, 1s, count))
+feature idx_moved      = bar(shift(index, 2s), 1s, count)
+feature idx_early      = shift(bar(lead(index, 3s), 1s, count), 3s)
+feature idx_twice      = bar(shift(bar(index, 1s, sum, at_start), 1s), 5s, count)
+feature idx_both       = bar(index + shift(index, 1s), 2s, count)
+# Two that make one input's watermark trail the other's, now that a stream's
+# bars no longer hold theirs back at the stream's last row. In the first, a
+# stock's first bar can arrive after the other side of the pair has moved
+# on, and must start from that side's watermark. In the second, the bar
+# stamped at its start trails by five seconds, and the sum must wait for it.
+feature wm_new_symbol  = across(p_end + shift(asof(p_end, bar(index, 5s, last, at_start)), 5s), u_now, demean)
+feature wm_trailing    = shift(asof(mkt_mean, bar(index, 5s, last, at_start)), 5s) + mkt_mean
 """
 LIVE_OPS_FEATURES = (
     "top_at_start",
@@ -126,8 +141,17 @@ LIVE_OPS_FEATURES = (
     "moved_both",
     "asof_shifted",
     "hold_none_wm",
+    "idx_stale",
+    "idx_moved",
+    "idx_early",
+    "idx_twice",
+    "idx_both",
+    "wm_new_symbol",
+    "wm_trailing",
 )
-LIVE_OPS_STREAM_FEATURES = {"stream_at_start", "sum_prev_p", "cnt_now"}
+LIVE_OPS_STREAM_FEATURES = {"stream_at_start", "sum_prev_p", "cnt_now",
+                            "idx_stale", "idx_moved", "idx_early", "idx_twice", "idx_both",
+                            "wm_trailing"}
 
 DUNE_PROJECT = "(lang dune 3.0)\n(name hto_ocaml_live)\n"
 DUNE = "(executable\n (name live_main)\n (libraries core incremental))\n"
@@ -265,6 +289,13 @@ let replay_live_ops dir in_name out_name =
     ; "moved_both", Live_ops.moved_both, Queue.create ()
     ; "asof_shifted", Live_ops.asof_shifted, Queue.create ()
     ; "hold_none_wm", Live_ops.hold_none_wm, Queue.create ()
+    ; "idx_stale", (fun e -> List.map (Live_ops.idx_stale e) ~f:(fun r -> "", r)), Queue.create ()
+    ; "idx_moved", (fun e -> List.map (Live_ops.idx_moved e) ~f:(fun r -> "", r)), Queue.create ()
+    ; "idx_early", (fun e -> List.map (Live_ops.idx_early e) ~f:(fun r -> "", r)), Queue.create ()
+    ; "idx_twice", (fun e -> List.map (Live_ops.idx_twice e) ~f:(fun r -> "", r)), Queue.create ()
+    ; "idx_both", (fun e -> List.map (Live_ops.idx_both e) ~f:(fun r -> "", r)), Queue.create ()
+    ; "wm_new_symbol", Live_ops.wm_new_symbol, Queue.create ()
+    ; "wm_trailing", (fun e -> List.map (Live_ops.wm_trailing e) ~f:(fun r -> "", r)), Queue.create ()
     ]
   in
   let drain idx =

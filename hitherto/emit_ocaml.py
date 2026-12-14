@@ -59,6 +59,20 @@ def _i64(val):
 _RT = "Hto_rt_incr."
 
 
+def _reach(nodes_by_id, nid):
+    """The reach of a node as OCaml, read from `max_ts` (Int64.min_value
+    while nothing has come); None if it has no rows to reach (docs/53)."""
+    bound = ir.reach_of(nodes_by_id, nid)
+    if not bound:
+        return None
+    return ir.render_reach(
+        bound, "!max_ts",
+        lambda t, by: "(%sreach_moved %s %s)" % (_RT, t, _i64(by)),
+        lambda t, w, at_start: "(%sreach_barred %s %s %s)" % (_RT, t, _i64(w), "true" if at_start else "false"),
+        lambda ts: "(%sreach_latest [%s])" % (_RT, "; ".join(ts)),
+    )
+
+
 def _unary_step(node, nodes_by_id):
     """The step maker for an operator with one stream or panel operand, as an
     OCaml expression of type `unit -> Hto_rt_incr.unary_step`, and that
@@ -76,8 +90,9 @@ def _unary_step(node, nodes_by_id):
     if op == "shift":
         return "(fun () -> %sshift_step %s)" % (_RT, _i64(attrs["by_ns"])), src
     if op == "bar":
-        extend = src.kind == "panel" or src.from_panel
-        end_arg = "~end_ns:(fun () -> !max_ts) " if extend else ""
+        # Only a panel's bars come here; a stream's are `bar_until` below.
+        until = _reach(nodes_by_id, args[0])
+        end_arg = "~end_ns:(fun () -> %s) " % until if until is not None else ""
         return (
             '(fun () -> %sbar_step %s%s "%s" "%s")'
             % (_RT, end_arg, _i64(attrs["width_ns"]), attrs["how"], attrs["stamp"]),
@@ -278,9 +293,11 @@ def _emit_node(node, nodes_by_id):
     if op == "bar":
         a = nodes_by_id[args[0]]
         w, how, stamp = attrs["width_ns"], attrs["how"], attrs["stamp"]
-        if a.from_panel:
-            return '  let %s = Hto_rt_incr.bar_until ~flush ~end_ns:(fun () -> !max_ts) %s %s "%s" "%s" in' % (
-                dst, _var(a.id), _i64(w), how, stamp
+        # A stream's bars run on to their reach, as a panel's do (docs/53).
+        until = _reach(nodes_by_id, a.id)
+        if until is not None:
+            return '  let %s = Hto_rt_incr.bar_until ~flush ~end_ns:(fun () -> %s) %s %s "%s" "%s" in' % (
+                dst, until, _var(a.id), _i64(w), how, stamp
             )
         return '  let %s = Hto_rt_incr.bar ~flush %s %s "%s" "%s" in' % (
             dst, _var(a.id), _i64(w), how, stamp

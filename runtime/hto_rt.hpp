@@ -1287,6 +1287,27 @@ inline std::optional<std::int64_t> end_of_sample(
   return latest;
 }
 
+// The reach of a series: how far its rows can go, worked out from the end
+// of the sample. Every bar runs to the reach of what it bars (docs/53).
+inline std::optional<std::int64_t> reach_moved(std::optional<std::int64_t> m, std::int64_t by) {
+  if (!m) return m;
+  return static_cast<std::int64_t>(static_cast<std::uint64_t>(*m) + static_cast<std::uint64_t>(by));
+}
+
+inline std::optional<std::int64_t> reach_barred(std::optional<std::int64_t> m, std::int64_t width_ns,
+                                                bool at_start) {
+  if (!m) return m;
+  return ceil_div_mul(*m, width_ns) - (at_start ? width_ns : 0);
+}
+
+inline std::optional<std::int64_t> reach_latest(std::initializer_list<std::optional<std::int64_t>> ms) {
+  std::optional<std::int64_t> out;
+  for (const auto& m : ms) {
+    if (m) out = out ? std::max(*out, *m) : *m;
+  }
+  return out;
+}
+
 inline Stream bar_until(const Stream& s, std::int64_t width_ns, std::string_view how,
                         std::string_view stamp, std::optional<std::int64_t> until) {
   Stream b = bar(s, width_ns, how, stamp);
@@ -1859,7 +1880,10 @@ class OnlineBar {
         offset_(stamp == "at_start" ? -width_ns : 0),
         empty_val_(how_ == "count" ? 0.0 : kNaN) {}
 
-  void step(const Batch& in, bool flush, Batch& out) {
+  // At the flush the bars run on, empty, to the bar that holds `until`:
+  // the reach of what is barred, worked out from the end of the sample,
+  // and not this stream's own last row (docs/53).
+  void step(const Batch& in, bool flush, std::optional<std::int64_t> until, Batch& out) {
     out.clear();
     for (const Event& e : in) {
       const std::int64_t b_end = ceil_div_mul(e.ts, width_ns_);
@@ -1882,6 +1906,12 @@ class OnlineBar {
     }
     if (flush && has_bar_) {
       out.push_back({cur_end_ + offset_, finalize_bar()});
+      if (until) {
+        const std::int64_t last_end = ceil_div_mul(*until, width_ns_);
+        for (std::int64_t nb = cur_end_ + width_ns_; nb <= last_end; nb += width_ns_) {
+          out.push_back({nb + offset_, empty_val_});
+        }
+      }
       has_bar_ = false;
       reset_bar();
     }

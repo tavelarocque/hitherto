@@ -59,6 +59,8 @@ This is worth being exact about, because it is the kind of thing the project exi
 
 So I treat it as an effect of where the sample stops and not as a look-ahead leak. The test now keeps each input ending at the same moment in both runs. That is a narrowing of the test, made on the day the test failed, so it is recorded here and in the list of limits. The claim from day 6 was argued for values, and for values it held on every row.
 
+*Note added at milestone 53: the argument above was wrong. Whether a bar row exists carries no information to that stream alone, but a second stream that reads it, through `asof`, `fill` or arithmetic, gets a different value according to whether the row is there. `asof(c, bar(s, 1s, count))` said 0 or 1 at a moment before the cut according to whether `s` traded again later. Every stream's bars now run to a moment worked out from the end of the sample, and the test no longer keeps each input's end. `docs/53-where-a-stream-stops.md` has the case.*
+
 ### 2. A narrow bar over a long stream
 
 A random program asked for one-nanosecond bars over twenty minutes of data. pandas tried to allocate 879 billion rows and the run died with a memory error.

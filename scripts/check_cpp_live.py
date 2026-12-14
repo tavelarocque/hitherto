@@ -120,6 +120,22 @@ feature hold_none_wm   = across(p_end + p_idx_shift, u_now, demean)
 # last bar it closed. The right side's row comes a bar early and must wait
 # for that watermark before it can go out alone.
 feature idx_start      = shift(bar(index, 1s, last, at_start), 1s) - shift(bar(index, 1s, first), 1s)
+# A plain stream's bars run to the reach of what they bar, worked out from
+# the end of the sample, and not to the stream's own last row. Here `index`
+# stops after ten seconds and the panels run on, so each of these has bars
+# after the last row of `index`, moved, rounded up or both (docs/53).
+feature idx_stale      = asof(mkt_mean, bar(index, 1s, count))
+feature idx_moved      = bar(shift(index, 2s), 1s, count)
+feature idx_early      = shift(bar(lead(index, 3s), 1s, count), 3s)
+feature idx_twice      = bar(shift(bar(index, 1s, sum, at_start), 1s), 5s, count)
+feature idx_both       = bar(index + shift(index, 1s), 2s, count)
+# Two that make one input's watermark trail the other's, now that a stream's
+# bars no longer hold theirs back at the stream's last row. In the first, a
+# stock's first bar can arrive after the other side of the pair has moved
+# on, and must start from that side's watermark. In the second, the bar
+# stamped at its start trails by five seconds, and the sum must wait for it.
+feature wm_new_symbol  = across(p_end + shift(asof(p_end, bar(index, 5s, last, at_start)), 5s), u_now, demean)
+feature wm_trailing    = shift(asof(mkt_mean, bar(index, 5s, last, at_start)), 5s) + mkt_mean
 """
 LIVE_OPS_FEATURES = (
     "top_at_start",
@@ -131,8 +147,17 @@ LIVE_OPS_FEATURES = (
     "asof_shifted",
     "hold_none_wm",
     "idx_start",
+    "idx_stale",
+    "idx_moved",
+    "idx_early",
+    "idx_twice",
+    "idx_both",
+    "wm_new_symbol",
+    "wm_trailing",
 )
-LIVE_OPS_STREAM_FEATURES = {"stream_at_start", "sum_prev_p", "cnt_now", "idx_start"}
+LIVE_OPS_STREAM_FEATURES = {"stream_at_start", "sum_prev_p", "cnt_now", "idx_start",
+                            "idx_stale", "idx_moved", "idx_early", "idx_twice", "idx_both",
+                            "wm_trailing"}
 
 EXTRA_OPS_SRC = """\
 input mid   : Panel[event, lag 0ms]
@@ -391,17 +416,9 @@ static void replay_live_ops(const std::string& dir, const std::string& in_name,
   const auto events = read_events(dir + "/" + in_name);
   gen_live_ops::StreamEngine eng(true);
   if (g_lateness > 0) eng.set_lateness(g_lateness);
-  std::vector<std::vector<TimedRow>> cols(9);
+  std::vector<std::vector<TimedRow>> cols(@LIVE_COUNT@);
   auto drain = [&](std::int64_t idx) {
-    append_panel(cols[0], eng.top_at_start(), eng.symbols(), idx);
-    append_stream(cols[1], eng.stream_at_start(), idx);
-    append_panel(cols[2], eng.z_prev_u(), eng.symbols(), idx);
-    append_stream(cols[3], eng.sum_prev_p(), idx);
-    append_stream(cols[4], eng.cnt_now(), idx);
-    append_panel(cols[5], eng.moved_both(), eng.symbols(), idx);
-    append_panel(cols[6], eng.asof_shifted(), eng.symbols(), idx);
-    append_panel(cols[7], eng.hold_none_wm(), eng.symbols(), idx);
-    append_stream(cols[8], eng.idx_start(), idx);
+@LIVE_DRAIN@
   };
   for (std::size_t i = 0; i < events.size(); ++i) {
     const auto& e = events[i];
@@ -832,12 +849,16 @@ def build_cpp_binary(cxx, tmp):
 
     main_cpp = os.path.join(tmp, "live_main.cpp")
     with open(main_cpp, "w", encoding="utf-8") as f:
-        drain = "\n".join(
-            ("    append_stream(cols[%d], eng.%s(), idx);" if name in EXTRA_OPS_STREAM_FEATURES
-             else "    append_panel(cols[%d], eng.%s(), eng.symbols(), idx);") % (i, name)
-            for i, name in enumerate(EXTRA_OPS_FEATURES))
-        f.write(LIVE_MAIN_CPP.lstrip().replace("@EXTRA_COUNT@", str(len(EXTRA_OPS_FEATURES)))
-                .replace("@EXTRA_DRAIN@", drain))
+        def drain(features, stream_features):
+            return "\n".join(
+                ("    append_stream(cols[%d], eng.%s(), idx);" if name in stream_features
+                 else "    append_panel(cols[%d], eng.%s(), eng.symbols(), idx);") % (i, name)
+                for i, name in enumerate(features))
+        f.write(LIVE_MAIN_CPP.lstrip()
+                .replace("@LIVE_COUNT@", str(len(LIVE_OPS_FEATURES)))
+                .replace("@LIVE_DRAIN@", drain(LIVE_OPS_FEATURES, LIVE_OPS_STREAM_FEATURES))
+                .replace("@EXTRA_COUNT@", str(len(EXTRA_OPS_FEATURES)))
+                .replace("@EXTRA_DRAIN@", drain(EXTRA_OPS_FEATURES, EXTRA_OPS_STREAM_FEATURES)))
 
     exe = os.path.join(tmp, "live_main")
     subprocess.run(

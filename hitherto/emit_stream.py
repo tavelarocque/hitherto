@@ -10,7 +10,7 @@ DAG; `label` declarations (which may look ahead) are omitted.
 
 import os
 
-from . import checker, emit, lexer, parser
+from . import checker, emit, ir, lexer, parser
 from .version import VERSION
 
 GENERATED_WORDS = ("hto_rt_stream", "StreamEngine", "run", "self", "engine", "features")
@@ -123,10 +123,17 @@ class _Builder:
             how = emit.word(args[2])
             stamp = "at_start" if len(args) == 4 and emit.word(args[3]) == "at_start" else "at_end"
             v, k = self.build_expr(args[0])
-            extend = k == emit.PANEL or emit.from_panel(self.env, args[0])
-            ctor = 'hto_rt_stream.BarNode(%d, "%s", stamp="%s", extend_to_end=%s)' % (
-                w_ns, how, stamp, "True" if extend else "False"
+            # Every stream's bars, like a panel's, run on through quiet time
+            # to their reach, once that time has passed (docs/53).
+            bound = emit.bound_of(self.env, args[0])
+            reach = "None" if not bound else "lambda e: " + ir.render_reach(
+                bound, "e",
+                lambda t, by: "(%s + %d)" % (t, by),
+                lambda t, w, at_start: "hto_rt_stream.reach_barred(%s, %d, %s)" % (t, w, at_start),
+                lambda ts: "max(%s)" % ", ".join(ts),
             )
+            ctor = 'hto_rt_stream.BarNode(%d, "%s", stamp="%s", extend_to_end=%s, reach=%s)' % (
+                w_ns, how, stamp, bool(bound), reach)
             return self.build_unary(v, k, ctor)
         if f == "rolling" and len(args) >= 4:
             w_ns = emit.duration_value(known, args[1])
@@ -297,7 +304,7 @@ def program(source, checked):
             p = py_name(name)
             all_params.append(p)
             env.kinds[name] = value[0]
-            env.from_panel[name] = value[0] == emit.PANEL
+            env.bounds[name] = [("sample",)] if value[0] in (emit.STREAM, emit.PANEL) else []
             if value[0] == emit.NUM:
                 scalar_params.append(p)
             elif value[0] == emit.STREAM:
@@ -327,7 +334,7 @@ def program(source, checked):
 
         if decl["word"] == "label" or name not in needed:
             env.kinds[name] = value[0]
-            env.from_panel[name] = emit.from_panel(env, node)
+            env.bounds[name] = emit.bound_of(env, node)
             continue
 
         var, kind = builder.build_expr(node)
@@ -335,7 +342,7 @@ def program(source, checked):
         if var != p:
             builder.add("%s = %s" % (p, var))
         env.kinds[name] = kind
-        env.from_panel[name] = emit.from_panel(env, node)
+        env.bounds[name] = emit.bound_of(env, node)
 
         if decl["word"] == "feature":
             sink = builder.fresh("_sink")

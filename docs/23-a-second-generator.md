@@ -28,6 +28,8 @@ How far can its rows reach? Bars of a panel run to a fixed moment, and that mome
 
 Does any row come from a panel? A stream made by `across` does. A stream that only reads such a stream does not: its rows are its own. Bars of the first kind run to the reach. Bars of the second stop at the stream's own last row.
 
+*Note added at milestone 53: every stream's bars now run to the reach, so this third question decides nothing and was taken out of both generators. `docs/53-where-a-stream-stops.md` says why.*
+
 Everything else is text: parentheses where Python needs them, names that collide with Python's words given a trailing underscore, leading zeros taken off whole numbers.
 
 ## What agreement shows, and what it does not

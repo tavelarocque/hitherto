@@ -1317,6 +1317,20 @@ pub fn end_of_sample(streams: &[&Stream], panels: &[&Panel]) -> Option<i64> {
     latest
 }
 
+// The reach of a series: how far its rows can go, worked out from the end
+// of the sample. Every bar runs to the reach of what it bars (docs/53).
+pub fn reach_moved(m: Option<i64>, by: i64) -> Option<i64> {
+    m.map(|e| e.wrapping_add(by))
+}
+
+pub fn reach_barred(m: Option<i64>, width_ns: i64, at_start: bool) -> Option<i64> {
+    m.map(|e| ceil_div_mul(e, width_ns) - if at_start { width_ns } else { 0 })
+}
+
+pub fn reach_latest(ms: &[Option<i64>]) -> Option<i64> {
+    ms.iter().flatten().copied().max()
+}
+
 pub fn bar_until(s: &Stream, width_ns: i64, how: &str, stamp: &str, until: Option<i64>) -> Stream {
     let mut b = bar(s, width_ns, how, stamp);
     if b.is_empty() {

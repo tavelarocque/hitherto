@@ -38,7 +38,7 @@ _CPP_KW = frozenset({
 
 
 # Names the generated header itself uses.
-_CPP_GENERATED = frozenset({"Output", "StreamEngine"})
+_CPP_GENERATED = frozenset({"Output", "StreamEngine", "end_ts", "end_ns"})
 
 
 def _cpp_ident(name):
@@ -83,6 +83,24 @@ def _f64(val):
 def _i64(val):
     return "INT64_C(%d)" % val
 
+
+
+def _reach(nodes_by_id, nid, end):
+    """The reach of a node as C++, from `end`, an optional for the end of
+    the sample; None if it has no rows to reach (docs/53)."""
+    bound = ir.reach_of(nodes_by_id, nid)
+    if not bound:
+        return None
+    return ir.render_reach(
+        bound, end,
+        lambda t, by: "hto_rt::reach_moved(%s, %s)" % (t, _i64(by)),
+        lambda t, w, at_start: "hto_rt::reach_barred(%s, %s, %s)" % (t, _i64(w), "true" if at_start else "false"),
+        lambda ts: "hto_rt::reach_latest({%s})" % ", ".join(ts),
+    )
+
+
+def _bars_reach(nodes):
+    return any(n.op == "bar" and ir.reach_of({m.id: m for m in nodes}, n.args[0]) for n in nodes)
 
 def _emit_ternary_any(dst, fn, nodes):
     """`where` or `clip` with a mix of numbers, streams and panels the fast
@@ -180,13 +198,14 @@ def _emit_batch_node(node, nodes_by_id):
     if op == "bar":
         a = nodes_by_id[args[0]]
         w, how, stamp = _i64(attrs["width_ns"]), attrs["how"], attrs["stamp"]
+        until = _reach(nodes_by_id, a.id, "end_ts")
         if a.kind == "panel":
-            return '  auto %s = hto_rt::bar_panel(%s, %s, "%s", "%s", end_ts);' % (
-                dst, _var(a.id), w, how, stamp
+            return '  auto %s = hto_rt::bar_panel(%s, %s, "%s", "%s", %s);' % (
+                dst, _var(a.id), w, how, stamp, until or "std::nullopt"
             )
-        if a.from_panel:
-            return '  auto %s = hto_rt::bar_until(%s, %s, "%s", "%s", end_ts);' % (
-                dst, _var(a.id), w, how, stamp
+        if until is not None:
+            return '  auto %s = hto_rt::bar_until(%s, %s, "%s", "%s", %s);' % (
+                dst, _var(a.id), w, how, stamp, until
             )
         return '  auto %s = hto_rt::bar(%s, %s, "%s", "%s");' % (dst, _var(a.id), w, how, stamp)
 
@@ -454,7 +473,10 @@ def _emit_stream_engine(ir_causal):
             members.append('  hto_rt::stream::OnlineBar op_%d_{%s, "%s", "%s"};' % (
                 nid, _i64(attrs["width_ns"]), attrs["how"], attrs["stamp"]
             ))
-            step_lines.append("    op_%d_.step(b_%d_, flush_flag, b_%d_);" % (nid, args[0], nid))
+            # At the flush the bars run on to their reach, worked out from
+            # the latest row pushed, and not to the stream's last row (docs/53).
+            until = _reach(nodes_by_id, args[0], "end_ns") or "std::nullopt"
+            step_lines.append("    op_%d_.step(b_%d_, flush_flag, %s, b_%d_);" % (nid, args[0], until, nid))
         elif op == "rolling":
             mc = attrs["min_count"]
             mc_s = "std::optional<std::size_t>{%d}" % mc if mc is not None else "std::nullopt"
@@ -535,6 +557,7 @@ def _emit_stream_engine(ir_causal):
         lines.append("  void push_%s(std::int64_t ts, double value) {" % sname)
         for _, onid in stream_inputs:
             lines.append("    b_%d_.clear();" % onid)
+        lines.append("    if (!end_ns_ || ts > *end_ns_) end_ns_ = ts;")
         lines.append("    b_%d_.push_back({ts, value});" % snid)
         lines.append("    step(false);")
         lines.append("  }")
@@ -555,9 +578,12 @@ def _emit_stream_engine(ir_causal):
     lines.append(" private:")
     lines.append("  void step(bool flush_flag) {")
     lines.append("    (void)flush_flag;")
+    lines.append("    const std::optional<std::int64_t> end_ns = flush_flag ? end_ns_ : std::nullopt;")
+    lines.append("    (void)end_ns;")
     lines.extend(step_lines)
     lines.append("  }")
     lines.append("")
+    lines.append("  std::optional<std::int64_t> end_ns_;  // the latest row pushed: the end of the sample so far")
     lines.extend(members)
     lines.append("};")
     return lines
@@ -604,10 +630,7 @@ def _emit_panel_stream_engine(ir_causal):
     ]
     features = [(_cpp_ident(name), nid, nodes_by_id[nid].kind) for name, nid in ir_causal.features]
 
-    needs_end_ts = any(
-        n.op == "bar" and (nodes_by_id[n.args[0]].kind == "panel" or nodes_by_id[n.args[0]].from_panel)
-        for n in ir_causal.nodes
-    )
+    needs_end_ts = _bars_reach(ir_causal.nodes)
 
     members = [
         "  hto_rt::live::SymTable syms_;",
@@ -790,10 +813,13 @@ def _emit_panel_stream_engine(ir_causal):
                 members.append(
                     '  hto_rt::live::PanelBar op_%d_{%s, "%s", "%s", syms_};' % (nid, w, how, stamp)
                 )
-                step_lines.append("    op_%d_.step(b_%d_, flush_flag, end_ns, b_%d_);" % (nid, args[0], nid))
+                step_lines.append("    op_%d_.step(b_%d_, flush_flag, %s, b_%d_);"
+                                  % (nid, args[0], _reach(nodes_by_id, args[0], "end_ns") or "std::nullopt", nid))
             else:
-                extend = "true" if src.from_panel else "false"
-                end_arg = "end_ns" if src.from_panel else "std::nullopt"
+                # Every stream's bars run on through quiet time to its reach (docs/53).
+                until = _reach(nodes_by_id, args[0], "end_ns")
+                extend = "true" if until is not None else "false"
+                end_arg = until or "std::nullopt"
                 members.append(
                     '  hto_rt::live::LiveBar op_%d_{%s, "%s", "%s", %s};' % (nid, w, how, stamp, extend)
                 )
@@ -1107,10 +1133,7 @@ def program(source, checked):
     lines.append("inline Output run(%s) {" % params)
     stream_inputs = ["&" + _cpp_ident(name) for name, nid in ir_full.inputs if nodes_by_id[nid].kind == "stream"]
     panel_inputs = ["&" + _cpp_ident(name) for name, nid in ir_full.inputs if nodes_by_id[nid].kind == "panel"]
-    needs_end_ts = any(
-        n.op == "bar" and (nodes_by_id[n.args[0]].kind == "panel" or nodes_by_id[n.args[0]].from_panel)
-        for n in ir_full.nodes
-    )
+    needs_end_ts = _bars_reach(ir_full.nodes)
     if needs_end_ts:
         lines.append(
             "  const auto end_ts = hto_rt::end_of_sample({%s}, {%s});"

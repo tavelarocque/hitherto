@@ -293,14 +293,15 @@ let%expect_test "bar goes through the runtime, with the end stamp left unwritten
       label g = bar(a + b, 2s, count)\nlet w = 30s\nlabel h = bar(a, w, first)");
   [%expect {|
     def run(a, b):
+        end_ = hto_rt.end_of_sample(a, b)
         a = hto_rt.as_stream("a", a, bar=None)
         b = hto_rt.as_stream("b", b, bar=None)
-        c = hto_rt.bar(a, pd.Timedelta("1s"), "last")
-        d = hto_rt.bar(a, pd.Timedelta("1min"), "sum")
-        e = hto_rt.bar(a, pd.Timedelta("5s"), "mean", stamp="at_start")
-        f = hto_rt.bar(hto_rt.bar(a, pd.Timedelta("1s"), "sum"), pd.Timedelta("5s"), "sum")
-        g = hto_rt.bar(a + b, pd.Timedelta("2s"), "count")
-        h = hto_rt.bar(a, pd.Timedelta("30s"), "first")
+        c = hto_rt.bar(a, pd.Timedelta("1s"), "last", until=end_)
+        d = hto_rt.bar(a, pd.Timedelta("1min"), "sum", until=end_)
+        e = hto_rt.bar(a, pd.Timedelta("5s"), "mean", until=end_, stamp="at_start")
+        f = hto_rt.bar(hto_rt.bar(a, pd.Timedelta("1s"), "sum", until=end_), pd.Timedelta("5s"), "sum", until=hto_rt.bar_end(end_, pd.Timedelta("1s")))
+        g = hto_rt.bar(a + b, pd.Timedelta("2s"), "count", until=end_)
+        h = hto_rt.bar(a, pd.Timedelta("30s"), "first", until=end_)
         return {
             "features": {},
             "labels": {"c": c, "d": d, "e": e, "f": f, "g": g, "h": h},
@@ -364,12 +365,13 @@ let%expect_test "the target program, compiled" =
 
 
     def run(mid, flow):
+        end_ = hto_rt.end_of_sample(mid, flow)
         mid = hto_rt.as_stream("mid", mid, bar=None)
         flow = hto_rt.as_stream("flow", flow, bar=None)
-        mid_1s = hto_rt.bar(mid, pd.Timedelta("1s"), "last")
+        mid_1s = hto_rt.bar(mid, pd.Timedelta("1s"), "last", until=end_)
         ret_1s = mid_1s / mid_1s.shift(freq=pd.Timedelta("1s")) - 1
         vol_60 = hto_rt.rolling_std(ret_1s.rolling(pd.Timedelta("1min"), closed="right"))
-        flow_1s = hto_rt.bar(flow, pd.Timedelta("1s"), "sum")
+        flow_1s = hto_rt.bar(flow, pd.Timedelta("1s"), "sum", until=end_)
         momentum = hto_rt.rolling_mean(ret_1s.rolling(pd.Timedelta("30s"), closed="right")) / vol_60
         imbalance = hto_rt.rolling_sum(flow_1s.rolling(pd.Timedelta("10s"), closed="right"))
         fwd_ret = mid_1s.shift(freq=-pd.Timedelta("5s")) / mid_1s - 1
@@ -417,13 +419,14 @@ let%expect_test "the carried program, compiled: a clock of counts and an asof ag
   body (read_file "../examples/pipeline_carry.hto");
   [%expect {|
     def run(mid, flow):
+        end_ = hto_rt.end_of_sample(mid, flow)
         mid = hto_rt.as_stream("mid", mid, bar=None)
         flow = hto_rt.as_stream("flow", flow, bar=None)
-        clock = hto_rt.bar(mid, pd.Timedelta("1s"), "count")
+        clock = hto_rt.bar(mid, pd.Timedelta("1s"), "count", until=end_)
         mid_1s = hto_rt.asof(clock, mid)
         ret_1s = mid_1s / mid_1s.shift(freq=pd.Timedelta("1s")) - 1
         vol_60 = hto_rt.rolling_std(ret_1s.rolling(pd.Timedelta("1min"), closed="right"))
-        flow_1s = hto_rt.bar(flow, pd.Timedelta("1s"), "sum")
+        flow_1s = hto_rt.bar(flow, pd.Timedelta("1s"), "sum", until=end_)
         momentum = hto_rt.rolling_mean(ret_1s.rolling(pd.Timedelta("30s"), closed="right")) / vol_60
         imbalance = hto_rt.rolling_sum(flow_1s.rolling(pd.Timedelta("10s"), closed="right"))
         fwd_ret = mid_1s.shift(freq=-pd.Timedelta("5s")) / mid_1s - 1
@@ -474,13 +477,14 @@ let%expect_test "the filled program, compiled" =
   body (read_file "../examples/pipeline_fill.hto");
   [%expect {|
     def run(mid, flow):
+        end_ = hto_rt.end_of_sample(mid, flow)
         mid = hto_rt.as_stream("mid", mid, bar=None)
         flow = hto_rt.as_stream("flow", flow, bar=None)
-        clock = hto_rt.bar(mid, pd.Timedelta("1s"), "count")
+        clock = hto_rt.bar(mid, pd.Timedelta("1s"), "count", until=end_)
         mid_1s = hto_rt.asof(clock, mid)
         ret_1s = mid_1s / mid_1s.shift(freq=pd.Timedelta("1s")) - 1
         vol_60 = hto_rt.rolling_std(ret_1s.rolling(pd.Timedelta("1min"), closed="right"))
-        flow_1s = hto_rt.bar(flow, pd.Timedelta("1s"), "sum").fillna(0)
+        flow_1s = hto_rt.bar(flow, pd.Timedelta("1s"), "sum", until=end_).fillna(0)
         momentum = (hto_rt.rolling_mean(ret_1s.rolling(pd.Timedelta("30s"), closed="right")) / vol_60).fillna(0)
         imbalance = hto_rt.rolling_sum(flow_1s.rolling(pd.Timedelta("10s"), closed="right"))
         fwd_ret = mid_1s.shift(freq=-pd.Timedelta("5s")) / mid_1s - 1
@@ -543,14 +547,15 @@ let%expect_test "the program that waits for enough data, compiled" =
   body (read_file "../examples/pipeline_enough.hto");
   [%expect {|
     def run(mid, flow):
+        end_ = hto_rt.end_of_sample(mid, flow)
         mid = hto_rt.as_stream("mid", mid, bar=None)
         flow = hto_rt.as_stream("flow", flow, bar=None)
-        mid_1s = hto_rt.bar(mid, pd.Timedelta("1s"), "last")
+        mid_1s = hto_rt.bar(mid, pd.Timedelta("1s"), "last", until=end_)
         ret_1s = mid_1s / mid_1s.shift(freq=pd.Timedelta("1s")) - 1
         vol_fast = hto_rt.rolling_std(ret_1s.rolling(pd.Timedelta("1min"), closed="right", min_periods=10))
         vol_slow = hto_rt.rolling_std(ret_1s.rolling(pd.Timedelta("10min"), closed="right", min_periods=10))
         vol = vol_fast.fillna(vol_slow)
-        flow_1s = hto_rt.bar(flow, pd.Timedelta("1s"), "sum")
+        flow_1s = hto_rt.bar(flow, pd.Timedelta("1s"), "sum", until=end_)
         momentum = hto_rt.rolling_mean(ret_1s.rolling(pd.Timedelta("30s"), closed="right")) / vol
         imbalance = hto_rt.rolling_sum(flow_1s.rolling(pd.Timedelta("10s"), closed="right"))
         fwd_ret = mid_1s.shift(freq=-pd.Timedelta("5s")) / mid_1s - 1
@@ -645,7 +650,7 @@ let%expect_test "two series with a panel among them are paired symbol by symbol"
         }
     |}]
 
-let%expect_test "bar on a panel is its own function, and a stream keeps the old one" =
+let%expect_test "bar on a panel is its own function, and a stream's bars also run to the end of the sample" =
   body
     (panels
    ^ "feature a = bar(p, 1s, last)\nlabel b = bar(p, 1s, sum, at_start)\nfeature c = bar(x, 1s, count)\n\
@@ -658,7 +663,7 @@ let%expect_test "bar on a panel is its own function, and a stream keeps the old 
         x = hto_rt.as_stream("x", x, bar=None)
         a = hto_rt.bar_panel(p, pd.Timedelta("1s"), "last", until=end_)
         b = hto_rt.bar_panel(p, pd.Timedelta("1s"), "sum", until=end_, stamp="at_start")
-        c = hto_rt.bar(x, pd.Timedelta("1s"), "count")
+        c = hto_rt.bar(x, pd.Timedelta("1s"), "count", until=end_)
         d = hto_rt.bar_panel(hto_rt.pair(p, x, lambda a_, b_: a_ + b_), pd.Timedelta("5s"), "mean", until=end_)
         e = hto_rt.bar_panel(hto_rt.bar_panel(p, pd.Timedelta("1s"), "sum", until=end_), pd.Timedelta("1min"), "max", until=hto_rt.bar_end(end_, pd.Timedelta("1s")))
         return {
@@ -709,7 +714,7 @@ let%expect_test "across and the universes go through the runtime module" =
         }
     |}]
 
-let%expect_test "bars over a panel, or over a stream made from one, run to a moment worked out from the end of the sample" =
+let%expect_test "bars over a panel or a stream run to a moment worked out from the end of the sample" =
   body
     (bars
    ^ "feature a = bar(p, 5s, sum)\nfeature b = bar(shift(p, 2s), 5s, sum)\n\
@@ -719,7 +724,8 @@ let%expect_test "bars over a panel, or over a stream made from one, run to a mom
       feature i = bar(shift(m, 4s), 5s, count)\nfeature j = bar(asof(x, p), 5s, mean)\n\
       feature k = bar(asof(p, x), 5s, mean)\nfeature l = bar(shift(shift(p, 2s), 3s), 5s, sum)\n\
       label n = bar(lead(shift(p, 2s), 2s), 5s, sum)\n\
-      label o = bar(bar(p, 5s, sum, at_start), 1min, count)");
+      label o = bar(bar(p, 5s, sum, at_start), 1min, count)\n\
+      feature r = bar(shift(x, 2s), 5s, sum)\nlabel s = bar(bar(lead(x, 3s), 5s, sum, at_start), 1min, count)");
   [%expect {|
     def run(p, q, x, u):
         end_ = hto_rt.end_of_sample(p, q, x)
@@ -736,7 +742,7 @@ let%expect_test "bars over a panel, or over a stream made from one, run to a mom
         m = hto_rt.across(p, u, "mean")
         del u
         f = hto_rt.bar(m, pd.Timedelta("5s"), "last", until=end_)
-        g = hto_rt.bar(x, pd.Timedelta("5s"), "last")
+        g = hto_rt.bar(x, pd.Timedelta("5s"), "last", until=end_)
         h = hto_rt.bar(x + m, pd.Timedelta("5s"), "last", until=end_)
         i = hto_rt.bar(m.shift(freq=pd.Timedelta("4s")), pd.Timedelta("5s"), "count", until=hto_rt.later(end_, pd.Timedelta("4s")))
         j = hto_rt.bar_panel(hto_rt.pair(x, p, lambda a_, b_: hto_rt.asof(a_, b_)), pd.Timedelta("5s"), "mean", until=end_)
@@ -744,14 +750,17 @@ let%expect_test "bars over a panel, or over a stream made from one, run to a mom
         l = hto_rt.bar_panel(hto_rt.each(hto_rt.each(p, lambda s_: s_.shift(freq=pd.Timedelta("2s"))), lambda s_: s_.shift(freq=pd.Timedelta("3s"))), pd.Timedelta("5s"), "sum", until=hto_rt.later(end_, pd.Timedelta("5s")))
         n = hto_rt.bar_panel(hto_rt.each(hto_rt.each(p, lambda s_: s_.shift(freq=pd.Timedelta("2s"))), lambda s_: s_.shift(freq=-pd.Timedelta("2s"))), pd.Timedelta("5s"), "sum", until=end_)
         o = hto_rt.bar_panel(hto_rt.bar_panel(p, pd.Timedelta("5s"), "sum", until=end_, stamp="at_start"), pd.Timedelta("1min"), "count", until=hto_rt.bar_end(end_, pd.Timedelta("5s"), stamp="at_start"))
+        del p
+        r = hto_rt.bar(x.shift(freq=pd.Timedelta("2s")), pd.Timedelta("5s"), "sum", until=hto_rt.later(end_, pd.Timedelta("2s")))
+        s = hto_rt.bar(hto_rt.bar(x.shift(freq=-pd.Timedelta("3s")), pd.Timedelta("5s"), "sum", until=hto_rt.later(end_, -pd.Timedelta("3s")), stamp="at_start"), pd.Timedelta("1min"), "count", until=hto_rt.bar_end(hto_rt.later(end_, -pd.Timedelta("3s")), pd.Timedelta("5s"), stamp="at_start"))
         return {
-            "features": {"a": a, "b": b, "d": d, "e": e, "f": f, "g": g, "h": h, "i": i, "j": j, "k": k, "l": l},
-            "labels": {"c": c, "n": n, "o": o},
+            "features": {"a": a, "b": b, "d": d, "e": e, "f": f, "g": g, "h": h, "i": i, "j": j, "k": k, "l": l, "r": r},
+            "labels": {"c": c, "n": n, "o": o, "s": s},
         }
     |}]
 
-let%expect_test "a program with no bar over a panel does not work out the end of the sample" =
-  body (bars ^ "feature a = across(p, u, rank)\nfeature b = bar(x, 5s, sum)");
+let%expect_test "a program with no bar does not work out the end of the sample" =
+  body (bars ^ "feature a = across(p, u, rank)\nfeature b = rolling(x, 5s, trailing, sum)");
   [%expect {|
     def run(p, q, x, u):
         p = hto_rt.as_panel("p", p, bar=pd.Timedelta("1s"))
@@ -760,7 +769,7 @@ let%expect_test "a program with no bar over a panel does not work out the end of
         u = hto_rt.as_universe("u", u, bar=pd.Timedelta("1s"))
         a = hto_rt.across(p, u, "rank")
         del p, u
-        b = hto_rt.bar(x, pd.Timedelta("5s"), "sum")
+        b = hto_rt.rolling_sum(x.rolling(pd.Timedelta("5s"), closed="right"))
         return {
             "features": {"a": a, "b": b},
             "labels": {},
@@ -923,7 +932,7 @@ let%expect_test "bars of a minmax of a stream made from a panel run to the panel
         p = hto_rt.as_panel("p", p, bar=None)
         s = hto_rt.as_stream("s", s, bar=None)
         a = hto_rt.bar(hto_rt.minmax(hto_rt.across(hto_rt.bar_panel(p, pd.Timedelta("5s"), "sum", until=end_), hto_rt.present(hto_rt.bar_panel(p, pd.Timedelta("5s"), "count", until=end_)), "mean"), "expanding"), pd.Timedelta("10s"), "last", until=hto_rt.bar_end(end_, pd.Timedelta("5s")))
-        b = hto_rt.bar(hto_rt.minmax(s, "expanding"), pd.Timedelta("10s"), "last")
+        b = hto_rt.bar(hto_rt.minmax(s, "expanding"), pd.Timedelta("10s"), "last", until=end_)
         c = hto_rt.bar(hto_rt.minmax(hto_rt.across(hto_rt.bar_panel(p, pd.Timedelta("5s"), "sum", until=end_), hto_rt.present(hto_rt.bar_panel(p, pd.Timedelta("5s"), "count", until=end_)), "mean").shift(freq=-pd.Timedelta("5s")), "full_sample"), pd.Timedelta("10s"), "last", until=hto_rt.later(hto_rt.bar_end(end_, pd.Timedelta("5s")), -pd.Timedelta("5s")))
         return {
             "features": {},

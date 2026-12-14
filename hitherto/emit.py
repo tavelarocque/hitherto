@@ -126,7 +126,6 @@ class Env:
         self.known = {}  # names bound to a duration fixed in the program
         self.kinds = {}  # every other name
         self.bounds = {}  # how far each stream and panel can reach
-        self.from_panel = {}  # whether a name's rows come, in part, from a panel
         self.uses_end = False  # whether the end of the sample has been used
 
 
@@ -234,28 +233,6 @@ def bound_of(env, node):
     if f == "across" and len(args) >= 1:
         return bound_of(env, args[0])
     return []
-
-
-def from_panel(env, node):
-    """Whether any row of an expression comes from a panel."""
-    if node.kind in ("number", "duration"):
-        return False
-    if node.kind == "var":
-        return env.from_panel.get(node.text, False)
-    if node.kind == "neg":
-        return from_panel(env, node.children[0])
-    if node.kind == "binop":
-        return from_panel(env, node.children[0]) or from_panel(env, node.children[1])
-    f, args = node.text, node.children
-    if f in ("shift", "lead", "rolling", "zscore", "minmax", "ewm", "bar", "across", "abs", "log", "exp", "sqrt", "sign") and len(args) >= 1:
-        return from_panel(env, args[0])
-    if f in ("gt", "ge", "lt", "le", "eq", "ne", "paired") and len(args) >= 2:
-        return from_panel(env, args[0]) or from_panel(env, args[1])
-    if f in ("clip", "where") and len(args) == 3:
-        return from_panel(env, args[0]) or from_panel(env, args[1]) or from_panel(env, args[2])
-    if f in ("asof", "as_of", "fill") and len(args) >= 2:
-        return from_panel(env, args[0])
-    return False
 
 
 def reach_text(reach):
@@ -399,8 +376,12 @@ def call(env, node):
             return window(True) + aggregate(how)
 
         return over(env, args[0], body)
-    # A panel has its own `bar`, and a stream made from a panel is told
-    # how far its bars run.
+    # A panel has its own `bar`, and a stream is told how far its bars
+    # run: to its reach, worked out from the end of the sample, and not to
+    # its own last row. Where a stream stops is its own future. With bars
+    # to its last row, `asof(c, bar(s, 1s, count))` read a stale count
+    # wherever s would never trade again, and 0 wherever it would
+    # (docs/53).
     if f == "bar" and len(args) >= 3:
         stamp = ', stamp="at_start"' if len(args) == 4 and word(args[3]) == "at_start" else ""
         width = timedelta(duration_value(known, args[1]))
@@ -409,7 +390,7 @@ def call(env, node):
             return 'hto_rt.bar_panel(%s, %s, "%s", until=%s%s)' % (
                 expr_at(env, 0, args[0]), width, word(args[2]), bound_text(bound_of(env, args[0])), stamp)
         until = ""
-        if from_panel(env, args[0]):
+        if bound_of(env, args[0]):
             env.uses_end = True
             until = ", until=" + bound_text(bound_of(env, args[0]))
         return 'hto_rt.bar(%s, %s, "%s"%s%s)' % (expr_at(env, 0, args[0]), width, word(args[2]), until, stamp)
@@ -531,12 +512,11 @@ def program(source, checked):
     env = Env()
     params, series_params, checks, body, freeable, features, labels = [], [], [], [], [], [], []
 
-    def bind(name, value, reach, panel):
+    def bind(name, value, reach):
         if value[0] == "duration":
             return
         env.kinds[name] = value[0]
         env.bounds[name] = reach
-        env.from_panel[name] = panel
 
     for decl, value in checked:
         name = decl["name"]
@@ -551,7 +531,7 @@ def program(source, checked):
             if value[0] in (PANEL, UNIVERSE):
                 freeable.append(name)
             # An input stream or panel reaches the end of the sample.
-            bind(name, value, [("sample",)] if value[0] in (STREAM, PANEL) else [], value[0] == PANEL)
+            bind(name, value, [("sample",)] if value[0] in (STREAM, PANEL) else [])
             continue
         node = decl["body"]
         if decl["word"] == "let" and value[0] == "duration":
@@ -569,7 +549,7 @@ def program(source, checked):
             features.append(name)
         elif decl["word"] == "label":
             labels.append(name)
-        bind(name, value, bound_of(env, node), from_panel(env, node))
+        bind(name, value, bound_of(env, node))
 
     def outputs(names):
         return "{" + ", ".join('"%s": %s' % (n, py_name(n)) for n in names) + "}"

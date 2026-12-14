@@ -377,20 +377,30 @@ import hitherto
 prog = hitherto.compile_file(%r, backend="stream")
 eng = prog.stream()
 base = 1767623400_000_000_000
-for i in range(10):
-    eng.push("mid", base + i * 1_000_000_000 + 250_000_000, 100.0 + i * 0.1)
-    eng.push("flow", base + i * 1_000_000_000 + 300_000_000, float(i - 4))
-eng.advance(base + 11_000_000_000)
-latest = eng.latest()
-eng.flush()
-drained = eng.drain()
-assert len(drained["momentum"]) == 11 and len(drained["imbalance"]) == 10
-assert "momentum" in latest and "imbalance" in latest
-print("zero-dep OK:", len(drained["imbalance"]), "bars")
+def ten_seconds(advance):
+    eng = prog.stream()
+    for i in range(10):
+        eng.push("mid", base + i * 1_000_000_000 + 250_000_000, 100.0 + i * 0.1)
+        eng.push("flow", base + i * 1_000_000_000 + 300_000_000, float(i - 4))
+    if advance:
+        eng.advance(base + 11_000_000_000)
+    latest = eng.latest()
+    eng.flush()
+    assert "momentum" in latest and "imbalance" in latest
+    return eng.drain()
+# The last row is at 9.3 s, so the bars run to 10 s, as in pandas: ten of
+# flow, and momentum one more from the shifted return.
+plain = ten_seconds(False)
+assert len(plain["momentum"]) == 11 and len(plain["imbalance"]) == 10
+# `advance` says time has passed to 11 s with nothing new, so the bar at
+# 11 s is known to be empty and every bar runs on to it (docs/53).
+moved = ten_seconds(True)
+assert len(moved["momentum"]) == 12 and len(moved["imbalance"]) == 11
+print("zero-dep OK:", len(plain["imbalance"]), "bars,", len(moved["imbalance"]), "after advance")
 """ % (ROOT, os.path.join(ROOT, "examples", "pipeline_fill.hto"))
     p = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True)
     assert p.returncode == 0, "zero-dep child failed:\n%s\n%s" % (p.stdout, p.stderr)
-    assert "zero-dep OK: 10 bars" in p.stdout
+    assert "zero-dep OK: 10 bars, 11 after advance" in p.stdout
 
 
 def main():

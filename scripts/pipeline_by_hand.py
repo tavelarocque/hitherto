@@ -15,6 +15,9 @@ hand-written version often differs:
     it has enough of them: one value for a mean or a sum, two for a
     standard deviation. Hence the explicit `min_periods`.
   * An empty bar is missing, including for `sum`.
+  * Every stream's bars run to the bar that holds the end of the sample,
+    the last row of either input, and not to that stream's own last row
+    (docs/53).
 
 `by_hand` is examples/pipeline.hto. `by_hand_carry` is
 examples/pipeline_carry.hto, which differs in one line: a second with no
@@ -29,6 +32,7 @@ scripts/diff_itch.py compares each with its compiled program on real data.
 """
 
 import numpy as np
+import pandas as pd
 
 
 def spread(returns, rows, at_least):
@@ -48,15 +52,23 @@ def spread(returns, rows, at_least):
     return spread.mask(window.max() == window.min(), 0.0)
 
 
+def seconds(bars, end, fill_value=np.nan):
+    """`bars` on every whole second from its first to `end`."""
+    return bars.reindex(pd.date_range(bars.index[0], end, freq="1s"), fill_value=fill_value)
+
+
 def by_hand(mid, flow, carry=False, fill=False, enough=False):
     # A row at time u belongs to the one-second bar that ends at the first
-    # whole second at or after u. `asfreq` then adds the seconds nothing fell in.
-    mid_1s = mid.groupby(mid.index.ceil("1s")).last().asfreq("1s")
+    # whole second at or after u. Each stream's bars then run on, through
+    # the seconds nothing fell in, to the second that holds the last row
+    # of either input.
+    end = max(mid.index[-1], flow.index[-1]).ceil("1s")
+    mid_1s = seconds(mid.groupby(mid.index.ceil("1s")).last(), end)
     if carry:
         mid_1s = mid_1s.ffill()
     flow_1s = flow.groupby(flow.index.ceil("1s")).sum()
-    # The seconds `asfreq` adds are the ones with no trade: missing, or zero flow.
-    flow_1s = flow_1s.asfreq("1s", fill_value=0.0) if fill else flow_1s.asfreq("1s")
+    # The seconds added are the ones with no trade: missing, or zero flow.
+    flow_1s = seconds(flow_1s, end, 0.0) if fill else seconds(flow_1s, end)
 
     ret_1s = mid_1s / mid_1s.shift(1) - 1
     if enough:

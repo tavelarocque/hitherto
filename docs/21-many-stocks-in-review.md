@@ -165,6 +165,8 @@ It has run on one real day of 200 stocks. All 2,301 were not tried, and the chec
 
 A plain stream's bars still run to that stream's own last row, as they have since day 11. Bringing streams under the reach rule would remove that limit and would change numbers from days 11 to 16.
 
+*Note added at milestone 53: streams are under the reach rule now. The old rule leaked through `asof`, and on the real days no count of rows moved. `docs/53-where-a-stream-stops.md` has both.*
+
 The end of the sample is taken as known. It is one number, the same for every stock, and live it is simply now.
 
 ## What can be said, and what cannot

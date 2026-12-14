@@ -44,9 +44,22 @@ The features add about 20 s a day, and that cost follows the feature rows, not t
 
 The raw file for 18 October 2019 has NASDAQ's other file name, `S101819-v50.txt.gz`. The script looks for both names. The message count it reads from that file, 302,347,067, is the count `itch-trades` recorded when it wrote the tape.
 
+## An invented day
+
+On the exported symbols the real days never meet four of the rules: no locked or crossed quote at an execution in the regular session, no regular-session execution outside state `T`, no over-executed record and no halt flag. I counted them on all eight days and there are none. So the check also writes a day of its own, in raw ITCH 5.0, before it runs any real one. It needs no exchange data.
+
+The day has three symbols. Each trades by a random walk from 9:30 to 10:30, with ordinary, hidden and non-printable executions, and with one order filling two resting ones at the same nanosecond. Each also trades before the open and after the close. CCC has no trading state until 9:45. At 9:40 AAA meets each rare case once: a locked quote, then a crossed one, then one side of the book empty, an over-execution, an execution against an order that never rested, an execution during a NASDAQ operational halt, an execution in state `H`, and a broken trade.
+
+The day goes two ways:
+
+- through itchbook's own `itch-trades`, compiled from its source, to a tape, and then `export_itch.streams`, as the real exports were made;
+- through the C++ program above.
+
+The two must give the same rows to the bit, and the features must be what pandas gives. Before comparing, the check counts every rule on the tape and fails if any count is zero, so a change to the writer cannot quietly stop testing a rule. On the current day: 52,317 messages; 34 records outside the regular session; one each of orphan, over-executed, operational halt, state `H`, locked quote, crossed quote and one side empty; 996 with no state yet; 498 non-printable and 997 hidden executions; 1,446 records sharing a timestamp. All three symbols match: 9,717 mid rows, 8,225 flow rows and 19,796 feature rows. It takes about 7 s.
+
 ## Planted bugs
 
-`scripts/planted_bugs.py` has six new bugs in this script, all caught. With them the full run (`planted_bugs.py --jobs 8`, 83 minutes) has 707 bugs, and all 707 ran and were caught. They are run against it on 30 December 2019 with `--no-timing`. Each run holds about 7 GB, so these runs take turns, as the panel checks do.
+`scripts/planted_bugs.py` has twelve bugs in this script, all caught. With them the full run (`planted_bugs.py --jobs 8`) has 713 bugs, and all 713 ran and were caught, in 79 minutes. They are run against it on 30 December 2019 with `--no-timing`, which runs the invented day first. Each run holds about 7 GB, so these runs take turns, as the panel checks do. They and the panel bugs now have a queue of their own, which one worker empties while the others run the rest. With the turn-takers left at the end of the one queue, every worker came to wait for its turn at once, and a full run was stopped after two hours with 19 bugs still queued (694 caught, none missed).
 
 | Bug | Caught because |
 | --- | --- |
@@ -56,8 +69,14 @@ The raw file for 18 October 2019 has NASDAQ's other file name, `S101819-v50.txt.
 | midnight is taken in Chicago | every timestamp is an hour off |
 | the engines are not flushed at the end of the day | the last rows of each feature are missing |
 | the mid is half the sum of two prices in dollars | the last bit of many mid values differs |
+| a locked quote gives a mid | on the invented day, AAA gains a mid row |
+| records outside trading state `T` are kept | on the invented day, CCC has 3,556 mid rows instead of 2,681 |
+| over-executed records are kept | on the invented day, AAA gains a mid and a flow row |
+| executions against an unknown order are kept | on the invented day, AAA gains a mid row |
+| records under an operational halt are kept | on the invented day, AAA gains a mid and a flow row |
+| hidden executions give no mid | every symbol loses mid rows |
 
-Three more were written and dropped: a locked or crossed quote giving a mid, records outside trading state `T` kept, and over-executed records kept. I counted the records those rules affect on the exported symbols on all eight days, and there are none. No exported symbol had a locked or crossed NASDAQ quote at an execution in the regular session, a regular-session execution outside state `T`, an over-executed record or a halt flag. A bug in those rules cannot change any row this check compares. The same rules in `export_itch.py` are tested by the invented tape in `scripts/diff_itch.py`, which trips every one of them. Their copies in this script are not tested.
+The last six are caught by the invented day alone. The first three of them were tried before the invented day existed and were missed, since no real day meets their rules. The midnight bug is caught by the real day only: on the invented day the same midnight goes into both routes, so a wrong one shifts both alike.
 
 ## Limits
 
@@ -65,4 +84,4 @@ Three more were written and dropped: a locked or crossed quote giving a mid, rec
 - Only exported symbols are compared, 1,609 symbol-days in all. The other symbols of each day (about 7,300 of the 7,500) are run and counted, but there is nothing to compare them with.
 - The comparison of the inputs checks the C++ copy of the export rules against `export_itch.py`. Both read the same `TapeBuilder` records, so a mistake in itchbook's book or tape builder would be in both and would not be seen. itchbook checks those against an independent Python book (its M2 milestone).
 - The times are single runs on one machine, and the 30 December repeats spread by about 15%.
-- Three of the export rules never come up on these days, as above.
+- Four of the rules never come up on the real days, as above. They are met on the invented day only, once each.

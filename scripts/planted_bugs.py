@@ -3410,10 +3410,10 @@ PANEL_FILES = {rel for _, rel, _, _ in PANEL_BUGS}
 
 # Bugs in the check that runs a raw ITCH day through the C++20 live engine,
 # which applies export_itch.py's rules again as records arrive. They are run
-# against that check on one day, when the raw file, itchbook and the exports
-# are at hand. Three more rules (a locked or crossed quote, trading state T,
-# an over-executed record) are copied there too, but no exported symbol meets
-# them on any of the eight days, so a bug in them cannot be seen (docs/52).
+# against that check on one real day, when the raw file, itchbook and the
+# exports are at hand; it runs its invented ITCH day first. The rules that no
+# exported symbol meets on a real day (a locked quote, a state other than T,
+# a flagged record) are met on the invented day (docs/52).
 ITCH_DAY_BUGS = [
     (
         "live from ITCH, rows outside the regular session are kept",
@@ -3436,8 +3436,8 @@ ITCH_DAY_BUGS = [
     (
         "live from ITCH, midnight is taken in Chicago",
         "scripts/check_itch_day_live.py",
-        '    midnight = pd.Timestamp(day, tz="America/New_York").value',
-        '    midnight = pd.Timestamp(day, tz="America/Chicago").value',
+        '    midnight = pd.Timestamp(day, tz="America/New_York").value\n    out = os.path.join(tmp, "captured_%s.bin" % day)',
+        '    midnight = pd.Timestamp(day, tz="America/Chicago").value\n    out = os.path.join(tmp, "captured_%s.bin" % day)',
     ),
     (
         "live from ITCH, the engines are not flushed at the end of the day",
@@ -3450,6 +3450,42 @@ ITCH_DAY_BUGS = [
         "scripts/check_itch_day_live.py",
         "static_cast<double>(s.mid_sum) / 20000.0",
         "0.5 * (static_cast<double>(s.mid_sum) * 1e-4)",
+    ),
+    (
+        "live from ITCH, a locked quote gives a mid",
+        "scripts/check_itch_day_live.py",
+        "r.bid_px < r.ask_px) {",
+        "r.bid_px <= r.ask_px) {",
+    ),
+    (
+        "live from ITCH, records outside trading state T are kept",
+        "scripts/check_itch_day_live.py",
+        "    if (r.tstate != 'T') return;\n",
+        "",
+    ),
+    (
+        "live from ITCH, over-executed records are kept",
+        "scripts/check_itch_day_live.py",
+        "(tape::kOverExecute | tape::kOrphan | tape::kOperationalHalt)",
+        "(tape::kOrphan | tape::kOperationalHalt)",
+    ),
+    (
+        "live from ITCH, executions against an unknown order are kept",
+        "scripts/check_itch_day_live.py",
+        "(tape::kOverExecute | tape::kOrphan | tape::kOperationalHalt)",
+        "(tape::kOverExecute | tape::kOperationalHalt)",
+    ),
+    (
+        "live from ITCH, records under an operational halt are kept",
+        "scripts/check_itch_day_live.py",
+        "(tape::kOverExecute | tape::kOrphan | tape::kOperationalHalt)",
+        "(tape::kOverExecute | tape::kOrphan)",
+    ),
+    (
+        "live from ITCH, hidden executions give no mid",
+        "scripts/check_itch_day_live.py",
+        "if (r.type != 'E' && r.type != 'C' && r.type != 'P') return;",
+        "if (r.type != 'E' && r.type != 'C') return;",
     ),
 ]
 ITCH_DAY_FILES = {rel for _, rel, _, _ in ITCH_DAY_BUGS}
@@ -4678,18 +4714,27 @@ def main():
                 for bug in BASELINE_BUGS
             ]
 
-        todo = queue.Queue()
+        # The bugs whose checks take turns (ONE_AT_A_TIME) have a queue of
+        # their own, which the first worker empties before it joins the
+        # others. Left in the one queue, they came last and every worker
+        # ended up waiting for its turn at once, with the bugs after them
+        # still queued.
+        todo, heavy = queue.Queue(), queue.Queue()
         for index, bug in enumerate(bugs):
-            todo.put((index, bug))
+            (heavy if bug[1] in PANEL_FILES | ITCH_DAY_FILES else todo).put((index, bug))
         results = {}  # index -> (caught, line)
         lock = threading.Lock()
         printed = [0]
 
-        def worker(work):
+        def worker(work, queues):
             while True:
-                try:
-                    index, bug = todo.get_nowait()
-                except queue.Empty:
+                for source in queues:
+                    try:
+                        index, bug = source.get_nowait()
+                        break
+                    except queue.Empty:
+                        continue
+                else:
                     return
                 outcome = try_bug(work, bug)
                 with lock:
@@ -4699,7 +4744,8 @@ def main():
                         print(results[printed[0]][1], flush=True)
                         printed[0] += 1
 
-        threads = [threading.Thread(target=worker, args=(work,)) for work in works]
+        threads = [threading.Thread(target=worker, args=(works[0], (heavy, todo)))]
+        threads += [threading.Thread(target=worker, args=(work, (todo,))) for work in works[1:]]
         for t in threads:
             t.start()
         for t in threads:

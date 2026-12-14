@@ -142,3 +142,7 @@ The end of the sample is taken as known, and the changed-future test holds it fi
 Programs whose streams end at very different moments now have more rows: bars of a quiet stream run to the end of the sample. That is the price of not knowing, at 3 s, whether a stream has stopped for good.
 
 The argument that rows do not leak is still on paper, now with one more case in it that the first draft got wrong.
+
+## Version 0.13.0
+
+Version 0.13.0 covers this and docs/51 and 52: every bar runs to the reach of what it bars in both compilers and all six backends, so a program whose streams end at different moments gets more rows than under 0.12.0; the fix to the Python live engine's panel pairs; `check_a_stream_that_stops`; the eight real days; the raw ITCH day live and the invented one; and 711 planted bugs.

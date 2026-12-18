@@ -382,12 +382,17 @@ def main():
     if missed:
         ok = False
 
-    wrong = audit_cases(robot)
-    for w in wrong:
-        print("   " + w)
-    print("6. audit_lerobot on written datasets: %d cases wrong" % len(wrong))
-    if wrong:
-        ok = False
+    try:
+        import pyarrow  # noqa: F401  (pandas needs it to write the small datasets)
+    except ImportError:
+        print("6. audit_lerobot: skipped, pyarrow is not installed")
+    else:
+        wrong = audit_cases(robot)
+        for w in wrong:
+            print("   " + w)
+        print("6. audit_lerobot on written datasets: %d cases wrong" % len(wrong))
+        if wrong:
+            ok = False
 
     print("ALL GOOD" if ok else "FAILED")
     return 0 if ok else 1

@@ -197,6 +197,10 @@ A label is allowed to read the future, so the training rows beside a test fold r
 
 On the 200 stocks of 30 January 2020, a gradient-boosted model of `many_stocks.hto`'s features scores an out-of-sample IC of +0.051 under shuffled k-fold and +0.033 under `PurgedSplit` walk-forward, with R² +0.0016 against −0.0119. The walkthrough is [docs/40](docs/40-purged-cv.md).
 
+## Robots: latency is a lag
+
+A robot dataset stamps each frame with when it happened; a policy on the robot gets it later. Declared as an input's lag (`input cam_x : Stream[event, lag 40ms]`), that delay is held to the same rule as market data, so a feature that reads the camera at its exposure time is refused, and so is putting the joints on the camera's clock with the next reading after each image. `hitherto.robot.check_delta_timestamps` checks the frame offsets a LeRobot loader asks for against each input's latency and gives the offsets that are safe, and `audit_lerobot` reports a dataset's timing. On 51 simulated teleoperation datasets every timestamp turned out to be `frame_index / fps`: the delay has to be measured elsewhere and declared. The walkthrough is [docs/54](docs/54-robots-latency-is-a-lag.md).
+
 ## Try it
 
 ```
@@ -562,6 +566,7 @@ LICENSE               MIT
 | `51-eight-real-days.md` | Seven more real days of 200 stocks, exported from the tapes already on disk, every real-day check (`diff_panel`, the beta checks, the C++, Rust and OCaml live engines with and without late rows) run on all eight, the hindsight-list measurement of docs/22 on all eight, and the three single-stock days exported again, where the hand-written spread had fallen behind the runtime |
 | `52-a-raw-itch-day-live.md` | A whole raw NASDAQ ITCH day through itchbook's parser and book into a C++20 live engine for every symbol, with no tape or Parquet in between, on all eight days: the inputs identical to the exports and the features identical to pandas for every exported symbol, the time it takes, an invented ITCH day that meets every export rule the real days never bring up, and twelve planted bugs |
 | `53-where-a-stream-stops.md` | A leak the compiler accepted: a plain stream's bars ran to its own last row, so `asof(c, bar(s, 1s, count))` read a stale count wherever s would never trade again. Every bar now runs to a moment worked out from the end of the sample, in all six backends and the reference; the changed-future test no longer holds each stream's end fixed; an older gap where Rust and C++ ran the bars of a shifted panel two bars short of pandas; and a bug the rule exposed in the Python live engine, which let a pair hold back for a push on a stock new to one side, and version 0.13.0 |
+| `54-robots-latency-is-a-lag.md` | A robot policy's inputs declared with their delays, two refused robot programs, the changed-future test with latency, `hitherto.robot.check_delta_timestamps` for LeRobot frame offsets and `audit_lerobot` for a dataset's timing, run on 51 simulated teleoperation datasets |
 
 ## Licence
 

@@ -41,5 +41,5 @@ feature joint_vel = joint_seen - shift(joint_seen, 100ms)
 feature last_cmd  = cmd_10
 feature cmd_moved = rolling(cmd_10, 300ms, trailing, sum)
 
-# What to imitate: the command the operator sends over the next tick.
+# What to imitate: the next tick's command (the operator's, in the demos).
 label next_cmd = lead(cmd_10, 100ms)

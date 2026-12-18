@@ -187,6 +187,9 @@ def check_delta_timestamps(delta_timestamps, fps, latency=None, labels=LABEL_KEY
     fps = float(fps)
     if not (fps > 0 and math.isfinite(fps)):
         raise ValueError("fps must be a positive number, not %r" % (fps,))
+    if isinstance(latency, (int, float)) and not isinstance(latency, bool):
+        raise TypeError("latency must be a dict from feature key to a duration, not %r. LeRobot's own "
+                        "check_delta_timestamps takes tolerance_s third; here pass it as tolerance_s=" % (latency,))
     latency = dict(latency or {})
     unknown = sorted(set(latency) - set(delta_timestamps))
     if unknown:

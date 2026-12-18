@@ -227,6 +227,24 @@ def delta_cases(robot):
                          % (fps, chunk, n_obs))
         except ValueError:
             pass
+    # LeRobot's positional order is (delta_timestamps, fps, tolerance_s): a number third must not pass as a latency.
+    try:
+        robot.check_delta_timestamps({"cam": [0.0]}, 10, 1e-4)
+        wrong.append("a number passed where the latency dict goes was accepted")
+    except TypeError:
+        pass
+    # The off-grid rule against LeRobot's own (lerobot.datasets.feature_utils.check_delta_timestamps):
+    # abs(ts * fps - round(ts * fps)) / fps <= tolerance_s.
+    import random
+    rng = random.Random(7)
+    for _ in range(2000):
+        fps = rng.choice([5, 10, 15, 30, 50])
+        ts = rng.randint(-10, 10) / fps + rng.uniform(-3e-4, 3e-4)
+        lerobot_ok = abs(ts * fps - round(ts * fps)) / fps <= 1e-4
+        ours = robot.check_delta_timestamps({"cam": [ts], "action": [0.0]}, fps, latency={"cam": 0})
+        if lerobot_ok == bool(ours.keys["cam"].off_grid):
+            wrong.append("off-grid rule differs from LeRobot's at %r s, %r fps" % (ts, fps))
+            break
     try:
         rep.raise_if_leaky()
         wrong.append("raise_if_leaky did not raise")

@@ -26,10 +26,17 @@ from hitherto import robot  # noqa: E402
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("datasets", nargs="+")
-    ap.add_argument("--latency", action="append", default=[], metavar="KEY=DURATION")
-    ap.add_argument("--chunk", type=int, default=None, metavar="N")
+    ap.add_argument("datasets", nargs="+", metavar="DATASET",
+                    help="a LeRobot dataset folder, one with meta/info.json")
+    ap.add_argument("--latency", action="append", default=[], metavar="KEY=DURATION",
+                    help="how late an input arrives, such as observation.images.front=40ms; "
+                         "repeat for each input. An input not given is taken as on time")
+    ap.add_argument("--chunk", type=int, default=None, metavar="N",
+                    help="the number of actions ACT predicts from each frame; "
+                         "with it, the loader ACT would build is checked")
     args = ap.parse_args(argv)
+    if args.latency and args.chunk is None:
+        ap.error("--latency needs --chunk, the chunk size of the loader to check")
     latency = {}
     for item in args.latency:
         key, sep, value = item.partition("=")

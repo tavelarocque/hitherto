@@ -20,7 +20,8 @@ checked for market data:
      order, and gives the same rows as pandas.
   4. hitherto.robot.check_delta_timestamps on worked cases (ACT's default
      loader at 10 fps with a 40 ms camera, action history as an input, a
-     latency of exactly one frame, offsets off the frame grid), and on
+     latency of exactly one frame, offsets off the frame grid, a zero
+     fps, chunk or observation count refused), and on
      20,000 random cases against the rule itself: every offset it accepts
      or suggests is at most minus the latency, it refuses exactly the
      offsets that are not, and a suggestion moves back no further than it
@@ -219,6 +220,13 @@ def delta_cases(robot):
         wrong.append("a latency for a key that is not asked for was accepted")
     except ValueError:
         pass
+    for fps, chunk, n_obs in ((0, 5, 1), (10, 0, 1), (10, 5, 0)):
+        try:
+            robot.act_delta_timestamps(fps, ["cam"], chunk, n_obs_steps=n_obs)
+            wrong.append("act_delta_timestamps(fps=%r, chunk_size=%r, n_obs_steps=%r) was accepted"
+                         % (fps, chunk, n_obs))
+        except ValueError:
+            pass
     try:
         rep.raise_if_leaky()
         wrong.append("raise_if_leaky did not raise")

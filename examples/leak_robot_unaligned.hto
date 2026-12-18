@@ -1,0 +1,11 @@
+# The camera read at the moment of exposure. A policy trained on this sees
+# each image 40 ms before a real robot would have it.
+input cam_x : Stream[event, lag 40ms]
+input cmd   : Stream[event, lag 0ms]
+
+let cam_10 = bar(cam_x, 100ms, last)
+let cmd_10 = bar(cmd, 100ms, last)
+
+feature seen_x   = cam_10
+feature last_cmd = cmd_10
+label next_cmd   = lead(cmd_10, 100ms)

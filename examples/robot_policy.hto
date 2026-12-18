@@ -1,0 +1,45 @@
+# The inputs of a robot policy that acts ten times a second.
+#
+#     htoc --check examples/robot_policy.hto
+#
+# Each input carries the delay before it reaches the policy as its lag. A
+# row stamped t is known at t plus that lag, the same rule as for market
+# data. Stamps are when something happened: the camera's exposure, the
+# encoder's reading. They are not when the policy got it.
+#
+#   cam_x   where a detector puts the object in the camera image, stamped
+#           at exposure. Readout, transport, decoding and the detector take
+#           about 40 ms before the policy has it.
+#   joint   a joint encoder at about 500 Hz, 2 ms over the bus.
+#   cmd     the command the policy itself sent. It is known the moment it
+#           goes out, so its lag is zero.
+input cam_x : Stream[event, lag 40ms]
+input joint : Stream[event, lag 2ms]
+input cmd   : Stream[event, lag 0ms]
+
+# One row per control tick of 100 ms, holding the last value in it.
+let cam_10   = bar(cam_x, 100ms, last)
+let joint_10 = bar(joint, 100ms, last)
+let cmd_10   = bar(cmd, 100ms, last)
+
+# The camera's tick at t holds an image whose detection arrives up to
+# 40 ms after t, so the policy at t sees the tick before it. Shifting by
+# one tick is the smallest whole-tick shift that covers the lag. The
+# encoder is only 2 ms late, but a tick is the smallest shift on this
+# grid, so it is read one tick back too.
+let cam_seen   = shift(cam_10, 100ms)
+let joint_seen = shift(joint_10, 100ms)
+
+feature seen_x    = cam_seen
+feature x_speed   = cam_seen - shift(cam_seen, 100ms)
+feature joint_pos = joint_seen
+feature joint_vel = joint_seen - shift(joint_seen, 100ms)
+
+# The policy's own recent commands are known with no delay. They say what
+# the robot was told to do while the last image was still on its way,
+# which a stale image cannot show.
+feature last_cmd  = cmd_10
+feature cmd_moved = rolling(cmd_10, 300ms, trailing, sum)
+
+# What to imitate: the command the operator sends over the next tick.
+label next_cmd = lead(cmd_10, 100ms)

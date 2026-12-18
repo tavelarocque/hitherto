@@ -1,0 +1,6 @@
+leak_robot_interp.hto:10:21: error: feature reads the future
+  feature `joint_pos` has lag `future`, and a feature needs a lag of zero or less
+  cause : input `cam_x` at 4:7 is declared with lag +40ms
+  hint  : shift `cam_x` back by 40ms or more
+  cause : asof(..., forward) at 7:22 reads the next row, however far ahead
+  hint  : use `backward`, which is the default here

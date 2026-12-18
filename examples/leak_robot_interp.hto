@@ -1,0 +1,10 @@
+# The joints put on the camera's clock by taking the next encoder reading
+# after each image, as interpolating between two readings does. The
+# reading after the image may come long after the policy has to act.
+input cam_x : Stream[event, lag 40ms]
+input joint : Stream[event, lag 2ms]
+
+let joint_at_image = asof(cam_x, joint, forward)
+let joint_10 = bar(joint_at_image, 100ms, last)
+
+feature joint_pos = shift(joint_10, 100ms)

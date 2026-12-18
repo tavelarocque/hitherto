@@ -1,0 +1,4 @@
+leak_robot_unaligned.hto:9:20: error: feature reads the future
+  feature `seen_x` has lag +40ms, and a feature needs a lag of zero or less
+  cause : input `cam_x` at 3:7 is declared with lag +40ms
+  hint  : shift `cam_x` back by 40ms or more

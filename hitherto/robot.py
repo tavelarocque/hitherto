@@ -220,7 +220,13 @@ def act_delta_timestamps(fps, input_keys, chunk_size, n_obs_steps=1, action_key=
     """The delta_timestamps LeRobot builds for ACT-style policies: each
     input at the current frame (and n_obs_steps - 1 before it), and
     chunk_size actions from the current frame on."""
-    frame = 1.0 / float(fps)
+    fps = float(fps)
+    if not (fps > 0 and math.isfinite(fps)):
+        raise ValueError("fps must be a positive number, not %r" % (fps,))
+    for name, value in (("chunk_size", chunk_size), ("n_obs_steps", n_obs_steps)):
+        if isinstance(value, bool) or not hasattr(value, "__index__") or value < 1:
+            raise ValueError("%s must be a whole number of 1 or more, not %r" % (name, value))
+    frame = 1.0 / fps
     obs = [round(-(n_obs_steps - 1 - i) * frame, 9) for i in range(n_obs_steps)]
     out = {key: list(obs) for key in input_keys}
     out[action_key] = [round(i * frame, 9) for i in range(chunk_size)]

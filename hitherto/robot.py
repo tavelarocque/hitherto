@@ -236,6 +236,8 @@ class AuditReport:
     path, fps, codebase_version
     episodes, frames        counts read from the data files
     input_keys, label_keys  features split as check_delta_timestamps splits them
+    other_keys              features that are neither (not observation.*, not
+                            a label), which nothing here checks
     clock_error_s           the largest gap between a frame's `timestamp` and
                             frame_index / fps, over every frame
     synthetic_clock         True when that gap is within the tolerance: the
@@ -259,6 +261,8 @@ class AuditReport:
             "inputs : %s" % (", ".join(self.input_keys) or "none"),
             "labels : %s" % (", ".join(self.label_keys) or "none"),
         ]
+        if self.other_keys:
+            lines.append("other  : %s (neither an input nor a label; not checked)" % ", ".join(self.other_keys))
         if self.synthetic_clock:
             lines.append("clock  : every timestamp is frame_index / fps (largest gap %.1e s). The dataset records where"
                          " a frame sits in its episode, not when it was captured or reached the policy, so its latency"
@@ -295,6 +299,7 @@ def audit_lerobot(path, latency=None, chunk_size=None, labels=LABEL_KEYS, tolera
     keys = [k for k in features if k not in bookkeeping]
     label_keys = [k for k in keys if k in labels]
     input_keys = [k for k in keys if k.startswith("observation.")]
+    other_keys = [k for k in keys if k not in label_keys and k not in input_keys]
     files = sorted(glob.glob(os.path.join(path, "data", "**", "*.parquet"), recursive=True))
     if not files:
         raise ValueError("no parquet files under %s" % os.path.join(path, "data"))
@@ -319,6 +324,6 @@ def audit_lerobot(path, latency=None, chunk_size=None, labels=LABEL_KEYS, tolera
     return AuditReport(
         path=path, fps=fps, codebase_version=info.get("codebase_version", "?"),
         episodes=int(df["episode_index"].nunique()), frames=int(len(df)),
-        input_keys=input_keys, label_keys=label_keys, clock_error_s=clock_error,
+        input_keys=input_keys, label_keys=label_keys, other_keys=other_keys, clock_error_s=clock_error,
         synthetic_clock=clock_error <= tolerance_s, uneven_steps=uneven, loader=loader,
     )

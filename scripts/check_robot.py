@@ -331,6 +331,24 @@ def audit_cases(robot):
             wrong.append("the dropped frame was not counted")
         if b.loader is None or b.loader.ok or b.loader.aligned["observation.images.front"] != [-0.1]:
             wrong.append("ACT's loader with a 40 ms camera was not refused with [-0.1] suggested")
+        # Episode starts: with one frame back, the first sample of each episode is clamped onto
+        # its own, unarrived frame; with 150 ms at 10 fps (two frames back), the first two.
+        c = robot.audit_lerobot(plain, latency={"observation.images.front": "40ms"}, chunk_size=10)
+        if (c.first_usable_frame, c.start_leaks) != (1, 2):
+            wrong.append("40 ms at 10 fps: first usable frame %d, %d start samples, want 1 and 2"
+                         % (c.first_usable_frame, c.start_leaks))
+        d = robot.audit_lerobot(plain, latency={"observation.images.front": "150ms"}, chunk_size=10)
+        if (d.first_usable_frame, d.start_leaks) != (2, 4):
+            wrong.append("150 ms at 10 fps: first usable frame %d, %d start samples, want 2 and 4"
+                         % (d.first_usable_frame, d.start_leaks))
+        short = os.path.join(tmp, "short")
+        write_lerobot(short, [[(0, 0.0)], [(i, i / 10) for i in range(5)]])
+        e = robot.audit_lerobot(short, latency={"observation.images.front": "150ms"}, chunk_size=3)
+        if e.start_leaks != 3:
+            wrong.append("a one-frame episode counted %d start samples with its neighbour, want 3" % e.start_leaks)
+        f = robot.audit_lerobot(plain, chunk_size=10)
+        if f.start_leaks or f.first_usable_frame:
+            wrong.append("inputs on time still counted %d start samples" % f.start_leaks)
         try:
             robot.audit_lerobot(plain, latency={"observation.camera": "40ms"}, chunk_size=10)
             wrong.append("a latency for a key the dataset does not have was accepted")

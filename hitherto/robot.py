@@ -258,6 +258,15 @@ class AuditReport:
                             repeated frames)
     loader                  the check of ACT's loader for this dataset with
                             the given latency (a TimestampReport), or None
+    first_usable_frame      with a loader: the first frame of an episode at
+                            which every input's aligned offset lands inside the
+                            episode. LeRobot clamps an index before the first
+                            frame to the first frame (and sets <key>_is_pad),
+                            so a sample earlier than this is given a frame the
+                            policy would not have had yet
+    start_leaks             with a loader: how many samples that is, over all
+                            episodes, unless the training code drops samples
+                            whose input is padding
     """
 
     def __init__(self, **fields):
@@ -284,6 +293,14 @@ class AuditReport:
         if self.loader is not None:
             lines.append("ACT loader with the declared latency:")
             lines.extend("  " + line for line in self.loader.text().rstrip("\n").split("\n"))
+            if self.start_leaks:
+                lines.append("starts : with the aligned offsets, %d of %d samples (%.1f%%) sit within %d frame%s of their"
+                             " episode's start. LeRobot clamps their input to the first frame and sets <key>_is_pad, so"
+                             " they are given a frame that has not arrived. Drop samples whose input is padding, or"
+                             " sample from frame %d of each episode."
+                             % (self.start_leaks, self.frames, 100.0 * self.start_leaks / max(self.frames, 1),
+                                self.first_usable_frame, "" if self.first_usable_frame == 1 else "s",
+                                self.first_usable_frame))
         return "\n".join(lines) + "\n"
 
 
@@ -330,9 +347,19 @@ def audit_lerobot(path, latency=None, chunk_size=None, labels=LABEL_KEYS, tolera
             raise ValueError("latency is given for keys that are not inputs of this dataset: %s" % ", ".join(unknown))
         delta = act_delta_timestamps(fps, input_keys, chunk_size)
         loader = check_delta_timestamps(delta, fps, latency=latency, labels=labels, tolerance_s=tolerance_s)
+    first_usable = start_leaks = 0
+    if loader is not None:
+        # The nearest frame each input may read, in frames back; a sample this close to its
+        # episode's start has that frame clamped to frame 0, which has not arrived yet.
+        backs = [round(-max(r.aligned) * fps) for r in loader.keys.values() if r.role == "input"]
+        first_usable = max([b for b in backs if b > 0], default=0)
+        if first_usable:
+            lengths = df.groupby("episode_index").size().to_numpy()
+            start_leaks = int(np.minimum(lengths, first_usable).sum())
     return AuditReport(
         path=path, fps=fps, codebase_version=info.get("codebase_version", "?"),
         episodes=int(df["episode_index"].nunique()), frames=int(len(df)),
         input_keys=input_keys, label_keys=label_keys, other_keys=other_keys, clock_error_s=clock_error,
         synthetic_clock=clock_error <= tolerance_s, uneven_steps=uneven, loader=loader,
+        first_usable_frame=first_usable, start_leaks=start_leaks,
     )

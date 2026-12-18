@@ -33,7 +33,7 @@ runs the program again, and requires every training row the split kept
 to come out identical.
 """
 
-from . import checker, ir, parser
+from . import ir, parser
 
 UNBOUNDED = float("inf")
 

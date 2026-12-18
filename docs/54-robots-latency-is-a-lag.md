@@ -96,7 +96,7 @@ It reports the episodes, frames and fps, which features are inputs and which lab
 
 Run read-only on every dataset folder in quest-teleop on Dec 17 (54 folders, of which 3 hold a session log but no data files): 51 datasets, 972 episodes, 74,583 frames at 10 fps. In every one, every timestamp is exactly `frame_index / fps` (largest gap 7.6e-7 s, the float32 the column is stored in), and no frame is anything but one frame after the one before.
 
-That is what a LeRobot dataset records: where a frame sits in its episode, not when anything was captured or reached anyone. The latency has to be measured somewhere else and declared. quest-teleop measures it: each recording writes `teleop_frame_log.csv` beside the dataset, with the age of the operator's controller pose when it was used and the real time of each step. Over the 47 such logs (74,172 frames):
+That is what a LeRobot dataset records: where a frame sits in its episode, not when anything was captured or reached anyone. The latency has to be measured somewhere else and declared. quest-teleop measures it: each recording writes `teleop_frame_log.csv` beside the dataset, with the age of the operator's controller pose when it was used and the real time of each step. Over the 47 such logs (74,172 frames, 49,812 of them with a controller pose in use, which is what the first two rows are measured over):
 
 | Measure | Median | 95th percentile | 99th percentile | Largest |
 | --- | ---: | ---: | ---: | ---: |

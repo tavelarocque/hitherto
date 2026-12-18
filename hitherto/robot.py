@@ -225,3 +225,100 @@ def act_delta_timestamps(fps, input_keys, chunk_size, n_obs_steps=1, action_key=
     out = {key: list(obs) for key in input_keys}
     out[action_key] = [round(i * frame, 9) for i in range(chunk_size)]
     return out
+
+
+# ------------------------------------------------------------- dataset audit
+
+
+class AuditReport:
+    """What audit_lerobot found in one dataset.
+
+    path, fps, codebase_version
+    episodes, frames        counts read from the data files
+    input_keys, label_keys  features split as check_delta_timestamps splits them
+    clock_error_s           the largest gap between a frame's `timestamp` and
+                            frame_index / fps, over every frame
+    synthetic_clock         True when that gap is within the tolerance: the
+                            timestamps say where a frame sits in the episode,
+                            not when anything was captured or arrived, so the
+                            dataset alone cannot show its latency
+    uneven_steps            frames whose step from the previous frame of the
+                            same episode is not one frame (dropped or
+                            repeated frames)
+    loader                  the check of ACT's loader for this dataset with
+                            the given latency (a TimestampReport), or None
+    """
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+    def text(self):
+        lines = [
+            "%s: %d episodes, %d frames at %g fps (LeRobot %s)"
+            % (self.path, self.episodes, self.frames, self.fps, self.codebase_version),
+            "inputs : %s" % (", ".join(self.input_keys) or "none"),
+            "labels : %s" % (", ".join(self.label_keys) or "none"),
+        ]
+        if self.synthetic_clock:
+            lines.append("clock  : every timestamp is frame_index / fps (largest gap %.1e s). The dataset records where"
+                         " a frame sits in its episode, not when it was captured or reached the policy, so its latency"
+                         " has to be measured elsewhere and declared." % self.clock_error_s)
+        else:
+            lines.append("clock  : timestamps differ from frame_index / fps by up to %s: they carry real timing"
+                         % _ms(self.clock_error_s))
+        lines.append("steps  : %d frames are not one frame after the frame before them in their episode"
+                     % self.uneven_steps)
+        if self.loader is not None:
+            lines.append("ACT loader with the declared latency:")
+            lines.extend("  " + line for line in self.loader.text().rstrip("\n").split("\n"))
+        return "\n".join(lines) + "\n"
+
+
+def audit_lerobot(path, latency=None, chunk_size=None, labels=LABEL_KEYS, tolerance_s=1e-4):
+    """Read a LeRobot dataset folder (meta/info.json and the parquet files
+    under data/) and report its timing. Nothing in the folder is changed.
+    With `latency` (as for check_delta_timestamps) and `chunk_size`, also
+    checks the loader ACT would build for it: each input at the current
+    frame and chunk_size actions from it. Needs pandas and pyarrow."""
+    import glob
+    import json
+    import os
+
+    import numpy as np
+    import pandas as pd
+
+    with open(os.path.join(path, "meta", "info.json")) as f:
+        info = json.load(f)
+    fps = float(info["fps"])
+    features = info.get("features", {})
+    bookkeeping = {"timestamp", "frame_index", "episode_index", "index", "task_index"}
+    keys = [k for k in features if k not in bookkeeping]
+    label_keys = [k for k in keys if k in labels]
+    input_keys = [k for k in keys if k.startswith("observation.")]
+    files = sorted(glob.glob(os.path.join(path, "data", "**", "*.parquet"), recursive=True))
+    if not files:
+        raise ValueError("no parquet files under %s" % os.path.join(path, "data"))
+    df = pd.concat([pd.read_parquet(f, columns=["episode_index", "frame_index", "timestamp"]) for f in files],
+                   ignore_index=True).sort_values(["episode_index", "frame_index"], kind="stable")
+    ts = df["timestamp"].to_numpy(dtype="float64")
+    fi = df["frame_index"].to_numpy(dtype="int64")
+    ep = df["episode_index"].to_numpy(dtype="int64")
+    clock_error = float(np.max(np.abs(ts - fi / fps))) if len(df) else 0.0
+    same_episode = ep[1:] == ep[:-1]
+    steps = np.diff(ts)[same_episode]
+    uneven = int(np.sum(np.abs(steps - 1.0 / fps) > tolerance_s))
+    loader = None
+    if latency is not None or chunk_size is not None:
+        if chunk_size is None:
+            raise ValueError("give chunk_size with latency to check ACT's loader")
+        unknown = sorted(set(latency or {}) - set(input_keys))
+        if unknown:
+            raise ValueError("latency is given for keys that are not inputs of this dataset: %s" % ", ".join(unknown))
+        delta = act_delta_timestamps(fps, input_keys, chunk_size)
+        loader = check_delta_timestamps(delta, fps, latency=latency, labels=labels, tolerance_s=tolerance_s)
+    return AuditReport(
+        path=path, fps=fps, codebase_version=info.get("codebase_version", "?"),
+        episodes=int(df["episode_index"].nunique()), frames=int(len(df)),
+        input_keys=input_keys, label_keys=label_keys, clock_error_s=clock_error,
+        synthetic_clock=clock_error <= tolerance_s, uneven_steps=uneven, loader=loader,
+    )

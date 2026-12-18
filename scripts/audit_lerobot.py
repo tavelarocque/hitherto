@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""Audit the timing of LeRobot datasets, read only.
+
+    python3 scripts/audit_lerobot.py DATASET [DATASET ...]
+        [--latency observation.images.front=40ms --latency observation.state=2ms]
+        [--chunk 20]
+
+For each dataset folder (one with meta/info.json): its episodes, frames and
+fps, which features are inputs and which are labels, whether its
+timestamps carry real timing or only frame_index / fps, and frames that
+are not one frame after the frame before them. With --latency and
+--chunk, also checks the loader ACT would build for it (each input at the
+current frame, CHUNK actions from it) against those latencies, and prints
+the offsets that would be safe. Nothing is written. See hitherto.robot.
+"""
+
+import argparse
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from hitherto import robot  # noqa: E402
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("datasets", nargs="+")
+    ap.add_argument("--latency", action="append", default=[], metavar="KEY=DURATION")
+    ap.add_argument("--chunk", type=int, default=None, metavar="N")
+    args = ap.parse_args(argv)
+    latency = {}
+    for item in args.latency:
+        key, sep, value = item.partition("=")
+        if not sep:
+            ap.error("--latency takes KEY=DURATION, such as observation.images.front=40ms")
+        latency[key] = value
+    leaky = 0
+    for path in args.datasets:
+        if not os.path.exists(os.path.join(path, "meta", "info.json")):
+            print("%s: not a LeRobot dataset (no meta/info.json)" % path)
+            continue
+        try:
+            report = robot.audit_lerobot(path, latency=latency or None, chunk_size=args.chunk)
+        except ValueError as problem:
+            print("%s: %s" % (path, problem))
+            continue
+        sys.stdout.write(report.text())
+        leaky += report.loader is not None and not report.loader.ok
+    return 1 if leaky else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

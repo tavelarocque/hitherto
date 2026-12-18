@@ -27,6 +27,10 @@ checked for market data:
      must.
   5. Planted bugs: five wrong versions of hitherto/robot.py, each of which
      must fail (4).
+  6. hitherto.robot.audit_lerobot on small LeRobot folders written here:
+     one whose timestamps are frame_index / fps, one with real, jittered
+     timestamps and a dropped frame. It must tell them apart, count the
+     dropped frame, and find ACT's loader leaky with a 40 ms camera.
 
 Run from the repository: python3 scripts/check_robot.py
 """
@@ -261,6 +265,54 @@ PLANTED = [
 ]
 
 
+def write_lerobot(folder, timestamps_by_episode, fps=10):
+    """A minimal LeRobot v3 folder: meta/info.json and one data file."""
+    import json
+    os.makedirs(os.path.join(folder, "meta"), exist_ok=True)
+    os.makedirs(os.path.join(folder, "data", "chunk-000"), exist_ok=True)
+    info = {"codebase_version": "v3.0", "fps": fps, "features": {
+        "observation.images.front": {"dtype": "video"}, "observation.state": {"dtype": "float32"},
+        "action": {"dtype": "float32"}, "timestamp": {}, "frame_index": {}, "episode_index": {}, "index": {}}}
+    with open(os.path.join(folder, "meta", "info.json"), "w") as f:
+        json.dump(info, f)
+    rows = []
+    for ep, stamps in enumerate(timestamps_by_episode):
+        for i, (frame, t) in enumerate(stamps):
+            rows.append({"episode_index": ep, "frame_index": frame, "timestamp": float(t)})
+    pd.DataFrame(rows).to_parquet(os.path.join(folder, "data", "chunk-000", "file-000.parquet"), index=False)
+
+
+def audit_cases(robot):
+    import tempfile
+    wrong = []
+    with tempfile.TemporaryDirectory() as tmp:
+        plain = os.path.join(tmp, "plain")
+        write_lerobot(plain, [[(i, i / 10) for i in range(30)], [(i, i / 10) for i in range(25)]])
+        a = robot.audit_lerobot(plain)
+        if not a.synthetic_clock or a.uneven_steps or a.episodes != 2 or a.frames != 55:
+            wrong.append("plain dataset: synthetic %s, uneven %d, %d episodes, %d frames"
+                         % (a.synthetic_clock, a.uneven_steps, a.episodes, a.frames))
+        if a.input_keys != ["observation.images.front", "observation.state"] or a.label_keys != ["action"]:
+            wrong.append("plain dataset: inputs %r, labels %r" % (a.input_keys, a.label_keys))
+        rng = np.random.default_rng(3)
+        real = [(i, i / 10 + rng.uniform(-0.004, 0.004)) for i in range(30) if i != 12]
+        jittered = os.path.join(tmp, "jittered")
+        write_lerobot(jittered, [[(k, t) for k, (_, t) in enumerate(real)]])
+        b = robot.audit_lerobot(jittered, latency={"observation.images.front": "40ms"}, chunk_size=10)
+        if b.synthetic_clock:
+            wrong.append("jittered dataset read as frame_index / fps")
+        if b.uneven_steps < 1:
+            wrong.append("the dropped frame was not counted")
+        if b.loader is None or b.loader.ok or b.loader.aligned["observation.images.front"] != [-0.1]:
+            wrong.append("ACT's loader with a 40 ms camera was not refused with [-0.1] suggested")
+        try:
+            robot.audit_lerobot(plain, latency={"observation.camera": "40ms"}, chunk_size=10)
+            wrong.append("a latency for a key the dataset does not have was accepted")
+        except ValueError:
+            pass
+    return wrong
+
+
 def main():
     path = os.path.join(ROOT, "examples", "robot_policy.hto")
     leak = os.path.join(ROOT, "examples", "leak_robot_unaligned.hto")
@@ -328,6 +380,13 @@ def main():
         missed += not caught
     print("5. planted bugs: %d of %d caught" % (len(PLANTED) - missed, len(PLANTED)))
     if missed:
+        ok = False
+
+    wrong = audit_cases(robot)
+    for w in wrong:
+        print("   " + w)
+    print("6. audit_lerobot on written datasets: %d cases wrong" % len(wrong))
+    if wrong:
         ok = False
 
     print("ALL GOOD" if ok else "FAILED")

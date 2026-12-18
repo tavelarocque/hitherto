@@ -130,7 +130,7 @@ def check_ir_optimizations():
 
 
 def check_rust_codegen_and_cli():
-    # All 6 leak programs must be refused identically before Rust codegen
+    # All 8 leak programs must be refused identically before Rust codegen
     for path in sorted(glob.glob(os.path.join(ROOT, "examples", "leak_*.hto"))):
         try:
             hitherto.compile_file(path, backend="rust")
@@ -914,7 +914,7 @@ def main():
         check_rust_paired(rustc, tmp)
     print(
         f"hitherto --ir & --backend rust verified ({rustc} -O): constant/algebraic/shift folding, "
-        "global CSE, DCE, 6 leak programs refused identically, pipeline_fill + many_stocks + "
+        "global CSE, DCE, 8 leak programs refused identically, pipeline_fill + many_stocks + "
         "own-rows rolling + paired (events, bars, centred, panel/stream, stream/panel, panel/panel, "
         "market_beta) bit-identical to pandas on trailing windows, CLI passed"
     )

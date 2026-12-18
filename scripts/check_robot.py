@@ -18,6 +18,15 @@ checked for market data:
      checker refuses.
   3. The streaming backend replays the same data, row by row in the order
      the rows become known, and gives the same rows as pandas.
+  4. hitherto.robot.check_delta_timestamps on worked cases (ACT's default
+     loader at 10 fps with a 40 ms camera, action history as an input, a
+     latency of exactly one frame, offsets off the frame grid), and on
+     20,000 random cases against the rule itself: every offset it accepts
+     or suggests is at most minus the latency, it refuses exactly the
+     offsets that are not, and a suggestion moves back no further than it
+     must.
+  5. Planted bugs: five wrong versions of hitherto/robot.py, each of which
+     must fail (4).
 
 Run from the repository: python3 scripts/check_robot.py
 """
@@ -147,6 +156,111 @@ def stream_parity(path, inputs):
     return compared, differ
 
 
+def load_robot(source=None):
+    """hitherto/robot.py as a module, or a changed copy of its source."""
+    import types
+    path = os.path.join(ROOT, "hitherto", "robot.py")
+    if source is None:
+        with open(path) as f:
+            source = f.read()
+    module = types.ModuleType("robot_under_test")
+    exec(compile(source, path, "exec"), module.__dict__)
+    return module
+
+
+def delta_cases(robot):
+    """Worked cases. Returns a list of what went wrong."""
+    wrong = []
+    lat = {"observation.images.front": "40ms", "observation.state": "2ms"}
+    act = robot.act_delta_timestamps(10, ["observation.images.front", "observation.state"], 20)
+    rep = robot.check_delta_timestamps(act, 10, latency=lat)
+    if rep.ok:
+        wrong.append("ACT's loader with a 40 ms camera was accepted")
+    if rep.aligned.get("observation.images.front") != [-0.1] or rep.aligned.get("observation.state") != [-0.1]:
+        wrong.append("ACT at 10 fps: aligned inputs %r, want [-0.1] each" % (rep.aligned,))
+    if rep.aligned.get("action") != act["action"]:
+        wrong.append("the action chunk was moved, and labels may read ahead")
+    if abs(rep.horizon_s - 1.9) > 1e-9:
+        wrong.append("horizon %r, want 1.9" % rep.horizon_s)
+    again = robot.check_delta_timestamps(rep.aligned, 10, latency=lat)
+    if not again.ok:
+        wrong.append("the suggested offsets are themselves refused")
+    # Two observation steps at 30 fps with a 50 ms camera: two frames back.
+    two = robot.check_delta_timestamps({"cam": [-1 / 30, 0.0], "action": [0.0]}, 30, latency={"cam": "50ms"})
+    if [round(o * 30) for o in two.aligned["cam"]] != [-3, -2]:
+        wrong.append("50 ms at 30 fps: aligned %r, want frames [-3, -2]" % two.aligned["cam"])
+    # A latency of exactly one frame: the frame one back has just arrived.
+    one = robot.check_delta_timestamps({"cam": [-0.1], "action": [0.0]}, 10, latency={"cam": "100ms"})
+    if not one.ok:
+        wrong.append("a latency of exactly one frame refused the frame one back")
+    # The policy's own past commands are an input known at once; the
+    # current one is not known before it is chosen.
+    hist = robot.check_delta_timestamps({"cam": [-0.1], "action": [0.0, 0.1], "past_action": [-0.2, -0.1]}, 10,
+                                        latency={"cam": "40ms", "past_action": 0})
+    if not hist.ok:
+        wrong.append("past commands at -0.2 and -0.1 s with no latency were refused")
+    cur = robot.check_delta_timestamps({"past_action": [0.0]}, 10, latency={"past_action": 0})
+    if not cur.ok:
+        wrong.append("an on-time input at offset 0 was refused")
+    # Off the grid.
+    off = robot.check_delta_timestamps({"cam": [-0.05], "action": [0.0]}, 10, latency={"cam": "10ms"})
+    if off.ok or not off.keys["cam"].off_grid:
+        wrong.append("an offset half a frame off the grid was accepted")
+    # No latency given: assumed on time, and said so.
+    assumed = robot.check_delta_timestamps({"cam": [0.0], "action": [0.0]}, 10)
+    if not assumed.ok or assumed.assumed != ["cam"]:
+        wrong.append("an input with no latency was not listed as assumed on time")
+    try:
+        robot.check_delta_timestamps({"cam": [0.0]}, 10, latency={"camera": "40ms"})
+        wrong.append("a latency for a key that is not asked for was accepted")
+    except ValueError:
+        pass
+    try:
+        rep.raise_if_leaky()
+        wrong.append("raise_if_leaky did not raise")
+    except robot.LeakyTimestamps:
+        pass
+    return wrong
+
+
+def delta_property(robot, n=20000, seed=0):
+    """Random cases against the rule. Returns the first counterexample or None."""
+    import random
+    rng = random.Random(seed)
+    for _ in range(n):
+        fps = rng.choice([5, 10, 15, 20, 30, 50, 100])
+        lat = rng.choice([0, 0.001, 0.002, 0.033, 0.04, 0.05, 0.1, 0.15, 0.2, 0.3])
+        if rng.random() < 0.3:
+            lat = rng.randint(0, 10) / fps  # whole frames, where rounding matters most
+        offsets = sorted({rng.randint(-5, 3) / fps for _ in range(rng.randint(1, 4))})
+        rep = robot.check_delta_timestamps({"obs": offsets, "action": [0.0]}, fps, latency={"obs": lat})
+        key = rep.keys["obs"]
+        aligned = rep.aligned["obs"]
+        should_refuse = any(o + lat > 1e-9 for o in offsets)
+        if bool(key.late) != should_refuse:
+            return ("refuses %r" % key.late, fps, lat, offsets)
+        if any(o + lat > 1e-9 for o in aligned):
+            return ("suggests an offset that has not arrived", fps, lat, offsets, aligned)
+        if should_refuse and max(aligned) + 1.0 / fps + lat <= 1e-9:
+            return ("moves back further than it must", fps, lat, offsets, aligned)
+        if not should_refuse and aligned != offsets:
+            return ("moves offsets that were fine", fps, lat, offsets, aligned)
+    return None
+
+
+PLANTED = [
+    ("the latency rounded down to a whole frame, not up",
+     "frames_back = math.ceil(lat * fps - tolerance_s * fps)", "frames_back = math.floor(lat * fps)"),
+    ("the latency ignored", "lat = _seconds(latency[key], \"latency[%r]\" % key) if declared else 0.0",
+     "lat = 0.0"),
+    ("actions treated as inputs", "if key in labels:", "if key in ():"),
+    ("the shift worked out from the earliest offset", "shift = math.ceil((max(offsets) - latest_ok)",
+     "shift = math.ceil((min(offsets) - latest_ok)"),
+    ("a frame exactly at the boundary counted as not arrived",
+     "frames_back = math.ceil(lat * fps - tolerance_s * fps)", "frames_back = math.floor(lat * fps) + 1"),
+]
+
+
 def main():
     path = os.path.join(ROOT, "examples", "robot_policy.hto")
     leak = os.path.join(ROOT, "examples", "leak_robot_unaligned.hto")
@@ -183,6 +297,37 @@ def main():
         compared, differ = compared + c, differ + d
     print("3. streaming backend against pandas: %d feature rows, %d differ" % (compared, differ))
     if differ or not compared:
+        ok = False
+
+    robot = load_robot()
+    wrong = delta_cases(robot)
+    counter = delta_property(robot)
+    for w in wrong:
+        print("   " + w)
+    if counter:
+        print("   counterexample: %r" % (counter,))
+    print("4. check_delta_timestamps: %d worked cases wrong, 20000 random cases %s"
+          % (len(wrong), "pass" if counter is None else "FAIL"))
+    if wrong or counter:
+        ok = False
+
+    with open(os.path.join(ROOT, "hitherto", "robot.py")) as f:
+        source = f.read()
+    missed = 0
+    for name, old, new in PLANTED:
+        if source.count(old) != 1:
+            print("   planted bug %r: its line is not in hitherto/robot.py once" % name)
+            missed += 1
+            continue
+        try:
+            bugged = load_robot(source.replace(old, new))
+            caught = bool(delta_cases(bugged)) or delta_property(bugged, n=4000) is not None
+        except Exception:  # a bug that breaks the module outright is caught too
+            caught = True
+        print("   %-55s %s" % (name, "caught" if caught else "MISSED"))
+        missed += not caught
+    print("5. planted bugs: %d of %d caught" % (len(PLANTED) - missed, len(PLANTED)))
+    if missed:
         ok = False
 
     print("ALL GOOD" if ok else "FAILED")

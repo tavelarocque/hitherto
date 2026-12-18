@@ -38,6 +38,7 @@ from .api import (  # noqa: A004
     load_config,
     reach,
 )
+from . import robot  # noqa: E402  (hitherto.robot: frame offsets against sensor latency)
 from .native import runtime_dir
 from .version import VERSION as __version__
 

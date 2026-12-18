@@ -126,7 +126,7 @@ def refusal(path, backend):
 
 def check_leaks_and_cli():
     leaks = sorted(glob.glob(os.path.join(ROOT, "examples", "leak_*.hto")))
-    assert len(leaks) == 6, f"expected 6 leak programs, found {len(leaks)}"
+    assert len(leaks) == 8, f"expected 8 leak programs, found {len(leaks)}"
     for path in leaks:
         e_cpp, e_pd = refusal(path, "cpp"), refusal(path, "pandas")
         assert e_cpp == e_pd, (e_cpp, e_pd)
@@ -1094,7 +1094,7 @@ def main():
         check_paired(cxx, tmp)
     print(
         f"hitherto --backend cpp verified ({cxx} -std=c++20 -O3 -ffp-contract=off -Wall -Wextra -Werror): "
-        "6 leak programs refused identically, pipeline_fill batch + online StreamEngine bit-identical, "
+        "8 leak programs refused identically, pipeline_fill batch + online StreamEngine bit-identical, "
         "changed-future zero-leak verified natively, many_stocks panel/universe parity, "
         "own-rows rolling + paired (batch & StreamEngine on events/bars, centred, panel/stream, "
         "stream/panel, panel/panel, market_beta) bit-identical on trailing windows, "

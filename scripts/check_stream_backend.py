@@ -2,7 +2,7 @@
 """Verify the live streaming online backend (`--backend stream`).
 
 Checks:
-  1. All 6 leak programs (`examples/leak_*.hto`) are refused with identical
+  1. All 8 leak programs (`examples/leak_*.hto`) are refused with identical
      `CompileError` messages before code generation runs.
   2. All accepted example programs compile to valid Python ASTs on
      `backend="stream"` and via CLI `python3 -m hitherto --backend stream`.
@@ -87,7 +87,7 @@ def _compare_outputs(label, pd_out, st_out, tol=1e-11):
 
 def check_leaks():
     leak_files = sorted(glob.glob(os.path.join(ROOT, "examples", "leak_*.hto")))
-    assert len(leak_files) == 6, "expected 6 leak examples"
+    assert len(leak_files) == 8, "expected 8 leak examples"
     for path in leak_files:
         try:
             hitherto.compile_file(path, backend="pandas")

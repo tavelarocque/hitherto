@@ -16,8 +16,8 @@ checked for market data:
      when the data has the camera's true 40 ms delay: its row read at the
      exposure time is not yet known. So the test can see the leak the
      checker refuses.
-  3. The streaming backend replays the same data, row by row in the order
-     the rows become known, and gives the same rows as pandas.
+  3. The streaming backend replays the same data, row by row in time
+     order, and gives the same rows as pandas.
   4. hitherto.robot.check_delta_timestamps on worked cases (ACT's default
      loader at 10 fps with a 40 ms camera, action history as an input, a
      latency of exactly one frame, offsets off the frame grid), and on
@@ -139,8 +139,8 @@ def changed_future(program, inputs, cuts, seed=0, lags=None):
 
 
 def stream_parity(path, inputs):
-    """Rows of the streaming backend, pushed in the order they become known,
-    against pandas. Returns (rows compared, rows that differ)."""
+    """Rows of the streaming backend, replayed in time order, against
+    pandas. Returns (rows compared, rows that differ)."""
     batch = hitherto.compile_file(path).run(**inputs)["features"]
     program = hitherto.compile_file(path, backend="stream")
     got = program.stream().replay(**inputs)

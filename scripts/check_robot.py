@@ -395,6 +395,27 @@ def audit_cases(robot):
         f = robot.audit_lerobot(plain, chunk_size=10)
         if f.start_leaks or f.first_usable_frame:
             wrong.append("inputs on time still counted %d start samples" % f.start_leaks)
+        # The command line writes the usable positions: two episodes of 30 and 25 frames, one
+        # frame back, so every position except 0 and 30.
+        import contextlib
+        import importlib.util
+        import io
+        spec = importlib.util.spec_from_file_location("audit_cli", os.path.join(ROOT, "scripts", "audit_lerobot.py"))
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        out = os.path.join(tmp, "keep.txt")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.main([plain, "--latency", "observation.images.front=40ms", "--chunk", "10", "--indices", out])
+        with open(out) as f:
+            kept = [int(line) for line in f]
+        if kept != [i for i in range(55) if i not in (0, 30)]:
+            wrong.append("audit_lerobot.py --indices wrote %d positions, first %r" % (len(kept), kept[:3]))
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                cli.main([plain, plain, "--chunk", "10", "--indices", out])
+            wrong.append("--indices with two datasets was accepted")
+        except SystemExit:
+            pass
         try:
             robot.audit_lerobot(plain, latency={"observation.camera": "40ms"}, chunk_size=10)
             wrong.append("a latency for a key the dataset does not have was accepted")

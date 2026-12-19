@@ -326,6 +326,11 @@ class AuditReport:
         if self.loader is not None:
             lines.append("ACT loader with the declared latency:")
             lines.extend("  " + line for line in self.loader.text().rstrip("\n").split("\n"))
+            if self.first_usable_frame:
+                lines.append("usable : %d of %d samples, skipping the first %d frame%s of each episode"
+                             " (hitherto.robot.usable_indices)"
+                             % (self.frames - self.start_leaks, self.frames, self.first_usable_frame,
+                                "" if self.first_usable_frame == 1 else "s"))
             if self.start_leaks:
                 lines.append("starts : with the aligned offsets, %d of %d samples (%.1f%%) sit within %d frame%s of their"
                              " episode's start. LeRobot clamps their input to the first frame and sets <key>_is_pad, so"

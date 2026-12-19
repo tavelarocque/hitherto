@@ -314,6 +314,27 @@ def delta_cases(robot):
                 or (smaller and sum(a > max(smaller) for a in ages) <= (1 - q) * len(ages) + 1e-9)):
             wrong.append("latency_from_ages is not the smallest age covering %r of %r" % (q, sorted(ages)))
             break
+    # scripts/frame_log_latency.py on a written log: a blank age is skipped, a negative one is
+    # left out and counted, and the quantiles come from latency_from_ages.
+    import contextlib
+    import importlib.util
+    import io
+    import tempfile
+    spec = importlib.util.spec_from_file_location("frame_log_cli",
+                                                  os.path.join(ROOT, "scripts", "frame_log_latency.py"))
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    with tempfile.TemporaryDirectory() as tmp:
+        log = os.path.join(tmp, "log.csv")
+        with open(log, "w") as f:
+            f.write("episode_index,frame_index,pose_age_ms\n0,0,\n0,1,10\n0,2,20\n0,3,-5\n0,4,30\n0,5,400\n")
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            code = cli.main([log, "--column", "pose_age_ms", "--quantile", "0.75", "--fps", "10"])
+        text = printed.getvalue()
+        if code != 0 or "4 with an age" not in text or "left out 1 negative age" not in text \
+                or "declare 30 ms: 3 of 4 frames" not in text or "1 frame back at 10 fps" not in text:
+            wrong.append("frame_log_latency.py printed:\n" + text)
     try:
         rep.raise_if_leaky()
         wrong.append("raise_if_leaky did not raise")

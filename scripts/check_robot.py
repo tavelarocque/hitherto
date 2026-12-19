@@ -21,12 +21,13 @@ checked for market data:
   4. hitherto.robot.check_delta_timestamps on worked cases (ACT's default
      loader at 10 fps with a 40 ms camera, action history as an input, a
      latency of exactly one frame, offsets off the frame grid, a zero
-     fps, chunk or observation count refused), and on
+     fps, chunk or observation count refused, the first usable frame and
+     usable_indices against LeRobot's clamp, latency_from_ages), and on
      20,000 random cases against the rule itself: every offset it accepts
      or suggests is at most minus the latency, it refuses exactly the
      offsets that are not, and a suggestion moves back no further than it
      must.
-  5. Planted bugs: six wrong versions of hitherto/robot.py, each of which
+  5. Planted bugs: seven wrong versions of hitherto/robot.py, each of which
      must fail (4).
   6. hitherto.robot.audit_lerobot on small LeRobot folders written here:
      one whose timestamps are frame_index / fps, one with real, jittered
@@ -289,6 +290,30 @@ def delta_cases(robot):
             wrong.append("usable_indices differs from LeRobot's clamp: fps %r, latency %r, offsets %r, lengths %r"
                          % (fps, lat, r.aligned["cam"], lengths))
             break
+    # A declared latency from measured ages: the smallest age covering the quantile.
+    ms = [i / 1000 for i in range(1, 101)]
+    lr = robot.latency_from_ages(ms, 0.99)
+    if (abs(lr.latency_s - 0.099) > 1e-12, lr.exceed, lr.count) != (False, 1, 100) or lr.frames(10) != 1:
+        wrong.append("ages 1..100 ms at 99%%: declared %r, %d later of %d" % (lr.latency_s, lr.exceed, lr.count))
+    if robot.latency_from_ages(ms, 1.0).latency_s != 0.1 or robot.latency_from_ages([0.1, float("nan")], 0.5).count != 1:
+        wrong.append("latency_from_ages at 100% or with a missing age")
+    for bad in (([], 0.99), ([0.01], 0), ([0.01], 1.5), ([-0.01], 0.99), ([float("inf")], 0.99)):
+        try:
+            robot.latency_from_ages(*bad)
+            wrong.append("latency_from_ages%r was accepted" % (bad,))
+        except ValueError:
+            pass
+    rng3 = random.Random(5)
+    for _ in range(500):
+        ages = [round(rng3.expovariate(1 / 0.02), rng3.choice([3, 6])) for _ in range(rng3.randint(1, 60))]
+        q = rng3.choice([0.5, 0.9, 0.95, 0.99, 1.0])
+        lr = robot.latency_from_ages(ages, q)
+        later = sum(a > lr.latency_s for a in ages)
+        smaller = [a for a in ages if a < lr.latency_s]
+        if (lr.latency_s not in ages or later != lr.exceed or later > (1 - q) * len(ages) + 1e-9
+                or (smaller and sum(a > max(smaller) for a in ages) <= (1 - q) * len(ages) + 1e-9)):
+            wrong.append("latency_from_ages is not the smallest age covering %r of %r" % (q, sorted(ages)))
+            break
     try:
         rep.raise_if_leaky()
         wrong.append("raise_if_leaky did not raise")
@@ -332,6 +357,9 @@ PLANTED = [
      "shift = math.ceil((min(offsets) - latest_ok)"),
     ("a frame exactly at the boundary counted as not arrived",
      "frames_back = math.ceil(lat * fps - tolerance_s * fps)", "frames_back = math.floor(lat * fps) + 1"),
+    ("the declared latency taken one sample low",
+     "latency = values[max(math.ceil(quantile * n - 1e-9), 1) - 1]",
+     "latency = values[max(math.ceil(quantile * n - 1e-9), 1) - 2]"),
     ("the first usable frame from the deepest offset",
      "round(-r.latest_ok_s * fps) for r in keys.values()", "round(-min(r.aligned) * fps) for r in keys.values()"),
 ]

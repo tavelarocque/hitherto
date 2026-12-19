@@ -32,6 +32,7 @@ library.
 `audit_lerobot` reads a LeRobot dataset folder and reports its timing.
 """
 
+import bisect
 import math
 
 # Keys a loader may ask for ahead of the sample's frame: what the policy is
@@ -264,6 +265,64 @@ def usable_indices(episode_lengths, first_usable_frame):
         out.extend(range(start + min(int(first), int(n)), start + int(n)))
         start += int(n)
     return out
+
+
+class LatencyReport:
+    """The result of latency_from_ages.
+
+    quantile    the share of frames the declared latency covers
+    latency_s   the latency to declare, in seconds: the smallest measured age
+                at or below which at least `quantile` of the frames lie
+    count       how many ages were measured (missing ones are not counted)
+    exceed      how many of them are later than latency_s; a policy trained
+                with it sees those frames earlier than it would have them
+    median_s, worst_s
+                the median and the largest age, in seconds
+    """
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+    def frames(self, fps):
+        """Whole frames back an input with this latency is read at `fps`."""
+        fps = float(fps)
+        if not (fps > 0 and math.isfinite(fps)):
+            raise ValueError("fps must be a positive number, not %r" % (fps,))
+        return math.ceil(self.latency_s * fps - 1e-4 * fps)
+
+    def text(self):
+        within = self.count - self.exceed
+        return ("declare %s: %d of %d frames (%.2f%%) arrive within it, %d later; median %s, worst %s\n"
+                % (_ms(self.latency_s), within, self.count, 100.0 * within / self.count, self.exceed,
+                   _ms(self.median_s), _ms(self.worst_s)))
+
+
+def latency_from_ages(ages, quantile=0.99):
+    """The latency to declare for an input from how old its data was when
+    it was used, measured frame by frame (seconds; NaN for frames with
+    nothing measured). A declared latency is one number while the measured
+    age varies, so this takes the smallest age that covers `quantile` of
+    the frames and says how many it does not cover. Rounding the other way
+    would declare a latency some frames are later than without saying so."""
+    if isinstance(quantile, bool) or not isinstance(quantile, (int, float)) or not 0 < quantile <= 1:
+        raise ValueError("quantile must be a number above 0 and at most 1, not %r" % (quantile,))
+    values = []
+    for a in ages:
+        a = float(a)
+        if math.isnan(a):
+            continue
+        if a < 0 or math.isinf(a):
+            raise ValueError("an age must be a finite number of seconds, 0 or more, not %r" % (a,))
+        values.append(a)
+    if not values:
+        raise ValueError("no ages were measured")
+    values.sort()
+    n = len(values)
+    latency = values[max(math.ceil(quantile * n - 1e-9), 1) - 1]
+    exceed = n - bisect.bisect_right(values, latency)
+    median = values[(n - 1) // 2] if n % 2 else 0.5 * (values[n // 2 - 1] + values[n // 2])
+    return LatencyReport(quantile=float(quantile), latency_s=latency, count=n, exceed=exceed,
+                         median_s=median, worst_s=values[-1])
 
 
 # ------------------------------------------------------------- dataset audit

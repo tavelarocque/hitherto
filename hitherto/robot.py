@@ -126,6 +126,12 @@ class TimestampReport:
                 looks ahead): the horizon to purge for (hitherto.PurgedSplit)
     lookback_s  the furthest any key reads back, in seconds
     assumed     input keys whose latency was not given and was taken as zero
+    first_usable_frame
+                the first frame of an episode at which every input's latest
+                arrived frame lies inside the episode. LeRobot clamps a frame
+                index before the episode's first frame to the first frame, so
+                a sample earlier than this reads frame 0 before it has arrived.
+                0 when every input is on time. See usable_indices.
     """
 
     def __init__(self, fps, keys):
@@ -137,6 +143,8 @@ class TimestampReport:
         self.horizon_s = max([0.0] + label_offsets)
         self.lookback_s = max([0.0] + [-o for o in all_offsets])
         self.assumed = sorted(k for k, r in keys.items() if r.role == "input" and not r.declared)
+        self.first_usable_frame = max([round(-r.latest_ok_s * fps) for r in keys.values()
+                                       if r.role == "input"] + [0])
 
     @property
     def ok(self):
@@ -236,6 +244,28 @@ def act_delta_timestamps(fps, input_keys, chunk_size, n_obs_steps=1, action_key=
     return out
 
 
+def usable_indices(episode_lengths, first_usable_frame):
+    """The positions of the samples a policy can be trained on without an
+    episode start leaking: every frame of every episode except the first
+    `first_usable_frame` (TimestampReport.first_usable_frame).
+
+    `episode_lengths` are the frame counts of the episodes in the order the
+    dataset holds them; the positions count from 0 across all of them, as a
+    LeRobotDataset loaded with every episode numbers its samples. Pass the
+    result to torch.utils.data.Subset, or to a sampler, to skip the samples
+    whose input LeRobot would clamp onto a frame that has not arrived."""
+    first = first_usable_frame
+    if isinstance(first, bool) or not hasattr(first, "__index__") or first < 0:
+        raise ValueError("first_usable_frame must be a whole number of 0 or more, not %r" % (first,))
+    out, start = [], 0
+    for n in episode_lengths:
+        if isinstance(n, bool) or not hasattr(n, "__index__") or n < 0:
+            raise ValueError("episode lengths must be whole numbers of 0 or more, not %r" % (n,))
+        out.extend(range(start + min(int(first), int(n)), start + int(n)))
+        start += int(n)
+    return out
+
+
 # ------------------------------------------------------------- dataset audit
 
 
@@ -267,6 +297,9 @@ class AuditReport:
     start_leaks             with a loader: how many samples that is, over all
                             episodes, unless the training code drops samples
                             whose input is padding
+    episode_lengths         frames per episode, in episode order; with
+                            first_usable_frame, usable_indices gives the
+                            samples to train on
     """
 
     def __init__(self, **fields):
@@ -347,19 +380,17 @@ def audit_lerobot(path, latency=None, chunk_size=None, labels=LABEL_KEYS, tolera
             raise ValueError("latency is given for keys that are not inputs of this dataset: %s" % ", ".join(unknown))
         delta = act_delta_timestamps(fps, input_keys, chunk_size)
         loader = check_delta_timestamps(delta, fps, latency=latency, labels=labels, tolerance_s=tolerance_s)
+    lengths = [int(n) for n in df.groupby("episode_index", sort=True).size()]
     first_usable = start_leaks = 0
     if loader is not None:
-        # The nearest frame each input may read, in frames back; a sample this close to its
-        # episode's start has that frame clamped to frame 0, which has not arrived yet.
-        backs = [round(-max(r.aligned) * fps) for r in loader.keys.values() if r.role == "input"]
-        first_usable = max([b for b in backs if b > 0], default=0)
-        if first_usable:
-            lengths = df.groupby("episode_index").size().to_numpy()
-            start_leaks = int(np.minimum(lengths, first_usable).sum())
+        # A sample closer to its episode's start than its inputs' latest arrived frame has
+        # that frame clamped to frame 0, which has not arrived yet.
+        first_usable = loader.first_usable_frame
+        start_leaks = int(sum(min(n, first_usable) for n in lengths))
     return AuditReport(
         path=path, fps=fps, codebase_version=info.get("codebase_version", "?"),
         episodes=int(df["episode_index"].nunique()), frames=int(len(df)),
         input_keys=input_keys, label_keys=label_keys, other_keys=other_keys, clock_error_s=clock_error,
         synthetic_clock=clock_error <= tolerance_s, uneven_steps=uneven, loader=loader,
-        first_usable_frame=first_usable, start_leaks=start_leaks,
+        first_usable_frame=first_usable, start_leaks=start_leaks, episode_lengths=lengths,
     )

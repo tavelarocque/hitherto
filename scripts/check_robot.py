@@ -26,7 +26,7 @@ checked for market data:
      or suggests is at most minus the latency, it refuses exactly the
      offsets that are not, and a suggestion moves back no further than it
      must.
-  5. Planted bugs: five wrong versions of hitherto/robot.py, each of which
+  5. Planted bugs: six wrong versions of hitherto/robot.py, each of which
      must fail (4).
   6. hitherto.robot.audit_lerobot on small LeRobot folders written here:
      one whose timestamps are frame_index / fps, one with real, jittered
@@ -36,7 +36,9 @@ checked for market data:
 Run from the repository: python3 scripts/check_robot.py
 """
 
+import math
 import os
+import random
 import sys
 
 import numpy as np
@@ -235,7 +237,6 @@ def delta_cases(robot):
         pass
     # The off-grid rule against LeRobot's own (lerobot.datasets.feature_utils.check_delta_timestamps):
     # abs(ts * fps - round(ts * fps)) / fps <= tolerance_s.
-    import random
     rng = random.Random(7)
     for _ in range(2000):
         fps = rng.choice([5, 10, 15, 30, 50])
@@ -244,6 +245,49 @@ def delta_cases(robot):
         ours = robot.check_delta_timestamps({"cam": [ts], "action": [0.0]}, fps, latency={"cam": 0})
         if lerobot_ok == bool(ours.keys["cam"].off_grid):
             wrong.append("off-grid rule differs from LeRobot's at %r s, %r fps" % (ts, fps))
+            break
+    # Episode starts: the first frame a sample may start from, and the positions to train on.
+    for lat_text, want in (("40ms", 1), ("150ms", 2), ("0ms", 0)):
+        r = robot.check_delta_timestamps(act, 10, latency={"observation.images.front": lat_text,
+                                                           "observation.state": "0ms"})
+        if r.first_usable_frame != want:
+            wrong.append("first usable frame %d with a %s camera at 10 fps, want %d"
+                         % (r.first_usable_frame, lat_text, want))
+    early = robot.check_delta_timestamps({"cam": [-0.2], "action": [0.0]}, 10, latency={"cam": "40ms"})
+    if early.first_usable_frame != 1:
+        wrong.append("an offset already two frames back with a 40 ms camera gave first usable frame %d, want 1"
+                     % early.first_usable_frame)
+    if robot.usable_indices([3, 1, 4], 1) != [1, 2, 5, 6, 7] or robot.usable_indices([2, 2], 0) != [0, 1, 2, 3]:
+        wrong.append("usable_indices on worked cases: %r" % (robot.usable_indices([3, 1, 4], 1),))
+    for bad in (([3], -1), ([3.5], 1), ([3], 1.5)):
+        try:
+            robot.usable_indices(*bad)
+            wrong.append("usable_indices%r was accepted" % (bad,))
+        except ValueError:
+            pass
+    # Against LeRobot's own clamp (dataset_reader._get_query_indices):
+    #   max(ep_start, min(ep_end - 1, abs_idx + delta)) for delta in delta_idx
+    # A sample is safe when every input frame it is given has arrived by its own frame.
+    rng2 = random.Random(11)
+    for _ in range(300):
+        fps = rng2.choice([5, 10, 30])
+        lat = rng2.choice([0, 0.002, 0.04, 0.05, 0.1, 0.15, 0.3])
+        steps = rng2.randint(1, 3)
+        dt = {"cam": [-(steps - 1 - i) / fps for i in range(steps)], "action": [0.0, 1 / fps]}
+        r = robot.check_delta_timestamps(dt, fps, latency={"cam": lat})
+        idx = [round(o * fps) for o in r.aligned["cam"]]
+        fb = math.ceil(lat * fps - 1e-4 * fps)
+        lengths = [rng2.randint(0, 6) for _ in range(rng2.randint(1, 4))]
+        want, start = [], 0
+        for n in lengths:
+            for p in range(n):
+                got = [max(start, min(start + n - 1, start + p + d)) - start for d in idx]
+                if all(q <= p - fb for q in got):
+                    want.append(start + p)
+            start += n
+        if robot.usable_indices(lengths, r.first_usable_frame) != want:
+            wrong.append("usable_indices differs from LeRobot's clamp: fps %r, latency %r, offsets %r, lengths %r"
+                         % (fps, lat, r.aligned["cam"], lengths))
             break
     try:
         rep.raise_if_leaky()
@@ -288,6 +332,8 @@ PLANTED = [
      "shift = math.ceil((min(offsets) - latest_ok)"),
     ("a frame exactly at the boundary counted as not arrived",
      "frames_back = math.ceil(lat * fps - tolerance_s * fps)", "frames_back = math.floor(lat * fps) + 1"),
+    ("the first usable frame from the deepest offset",
+     "round(-r.latest_ok_s * fps) for r in keys.values()", "round(-min(r.aligned) * fps) for r in keys.values()"),
 ]
 
 

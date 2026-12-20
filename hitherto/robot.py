@@ -29,6 +29,11 @@ library.
     report.aligned      # the same dict with each input moved back to frames it can have
     report.horizon_s    # 1.9: how far the labels look ahead
 
+`policy_delta_timestamps` builds the dict LeRobot's training script builds
+for one of its policies (act, diffusion, smolvla, pi0 and the rest of
+POLICY_TYPES) from the policy's config and the dataset's feature keys, so
+a trained policy's config.json can be checked before training.
+
 `audit_lerobot` reads a LeRobot dataset folder and reports its timing.
 """
 
@@ -244,6 +249,181 @@ def act_delta_timestamps(fps, input_keys, chunk_size, n_obs_steps=1, action_key=
     out[action_key] = [round(i * frame, 9) for i in range(chunk_size)]
     return out
 
+
+
+# The frame indices each of LeRobot's policies asks its training loader for,
+# from the observation_delta_indices, action_delta_indices and
+# reward_delta_indices properties (and, for pi05, the image_ and
+# state_observation_delta_indices ones) of each config class in lerobot
+# 0.7.1, lerobot/policies/<type>/configuration_<type>.py. The defaults are
+# the dataclass defaults there. None means the policy asks for nothing, and
+# the loader then gives an observation key the sample's own frame.
+LEROBOT_VERSION = "0.7.1"
+
+# Policies that read future camera frames or states as prediction targets
+# (world models and the like), or whose indices depend on a model file.
+# Their future observations are labels, which the input check cannot tell
+# apart from a leak, so they are not modelled here: pass the indices to
+# policy_delta_timestamps yourself and choose the labels.
+_NOT_MODELLED = {
+    "cosmos3_nano": "reads future camera frames as prediction targets",
+    "cosmos3_edge": "reads future camera frames as prediction targets",
+    "fastwam": "reads future video frames as prediction targets",
+    "flux3": "reads future camera frames as prediction targets",
+    "lawam": "reads future video frames as prediction targets",
+    "lingbot_va": "reads future video frames as prediction targets",
+    "lingbot_vla_v2": "reads a future camera frame when align_params is set",
+    "longwam": "reads future video frames as prediction targets",
+    "praxis": "reads a window of future observations",
+    "vla_jepa": "reads future video frames when its world model is on",
+    "groot": "takes its action horizon from the model files",
+    "fineart_vla": "has no delta indices of its own in lerobot 0.7.1",
+    "gaussian_actor": "is an online RL actor with no delta indices",
+}
+
+
+def _whole(config, name, default):
+    value = config.get(name, default)
+    if isinstance(value, bool) or not hasattr(value, "__index__") or value < 1:
+        raise ValueError("config[%r] must be a whole number of 1 or more, not %r" % (name, value))
+    return int(value)
+
+
+def _flag(config, name):
+    value = config.get(name, False)
+    if not isinstance(value, bool):
+        raise ValueError("config[%r] must be true or false, not %r" % (name, value))
+    return value
+
+
+def _chunk(default):
+    # observation None, action range(chunk_size): act, pi0, pi0_fast, xvla,
+    # wall_x, wall_oss_05, dm05, eo1, nat_vla, molmoact2.
+    return lambda c: {"action": list(range(_whole(c, "chunk_size", default)))}
+
+
+def _current_and_chunk(default):
+    # observation [0], action range(chunk_size): smolvla, evo1.
+    return lambda c: {"observation": [0], "action": list(range(_whole(c, "chunk_size", default)))}
+
+
+def _history_and_horizon(n_obs, horizon):
+    # diffusion, multi_task_dit: observation range(1 - n_obs_steps, 1),
+    # action range(1 - n_obs_steps, 1 - n_obs_steps + horizon).
+    def f(c):
+        n, h = _whole(c, "n_obs_steps", n_obs), _whole(c, "horizon", horizon)
+        return {"observation": list(range(1 - n, 1)), "action": list(range(1 - n, 1 - n + h))}
+    return f
+
+
+def _vqbet(c):
+    n = _whole(c, "n_obs_steps", 5)
+    tokens, size = _whole(c, "n_action_pred_token", 3), _whole(c, "action_chunk_size", 5)
+    return {"observation": list(range(1 - n, 1)), "action": list(range(1 - n, tokens + size - 1))}
+
+
+def _tdmpc(c):
+    # Observations 0..horizon: the later ones are the targets of its latent
+    # dynamics model, which the check reports as reading ahead.
+    h = _whole(c, "horizon", 5)
+    return {"observation": list(range(h + 1)), "action": list(range(h)), "reward": list(range(h))}
+
+
+def _g05(c):
+    n = _whole(c, "n_obs_steps", 1)
+    return {"observation": list(range(-(n - 1), 1)), "action": list(range(_whole(c, "chunk_size", 16)))}
+
+
+def _pi05(c):
+    out = {"action": list(range(_whole(c, "chunk_size", 50)))}
+    frames, stride = _whole(c, "memory_frames", 6), _whole(c, "memory_stride", 30)
+    memory = list(range(-(frames - 1) * stride, 1, stride))
+    if _flag(c, "use_visual_memory"):
+        out["image"] = list(memory)
+    if _flag(c, "use_proprioceptive_memory"):
+        out["state"] = list(memory)
+    return out
+
+
+_POLICIES = {
+    "act": _chunk(100), "pi0": _chunk(50), "pi0_fast": _chunk(50), "xvla": _chunk(32),
+    "wall_x": _chunk(32), "wall_oss_05": _chunk(32), "dm05": _chunk(50), "eo1": _chunk(16),
+    "nat_vla": _chunk(32), "molmoact2": _chunk(30),
+    "smolvla": _current_and_chunk(50), "evo1": _current_and_chunk(50),
+    "diffusion": _history_and_horizon(2, 64), "multi_task_dit": _history_and_horizon(2, 32),
+    "vqbet": _vqbet, "tdmpc": _tdmpc, "g05": _g05, "pi05": _pi05,
+}
+POLICY_TYPES = tuple(sorted(_POLICIES))
+
+
+def policy_delta_indices(policy_type=None, config=None):
+    """The frame indices LeRobot's policy of type `policy_type` asks the
+    loader for, given its config (a dict such as a trained policy's
+    config.json; missing fields take LeRobot's defaults). If policy_type is
+    None it is read from config["type"]. Returns a dict with keys
+    observation, image, state, action and reward, each a list of whole
+    frame offsets or None (image and state override observation for camera
+    and state keys, as pi05's memory does)."""
+    config = dict(config or {})
+    if policy_type is None:
+        policy_type = config.get("type")
+    if policy_type in _NOT_MODELLED:
+        raise ValueError("policy type %r %s; pass its indices to policy_delta_timestamps yourself"
+                         % (policy_type, _NOT_MODELLED[policy_type]))
+    if policy_type not in _POLICIES:
+        raise ValueError("unknown policy type %r; modelled: %s" % (policy_type, ", ".join(POLICY_TYPES)))
+    out = dict.fromkeys(("observation", "image", "state", "action", "reward"))
+    out.update(_POLICIES[policy_type](config))
+    return out
+
+
+def policy_delta_timestamps(policy_type, fps, features, config=None, rename_map=None,
+                            current_frame=True, indices=None):
+    """The delta_timestamps LeRobot builds for a policy on a dataset with
+    these feature keys (lerobot/datasets/factory.py, resolve_delta_timestamps):
+    reward and action keys get the reward and action indices, camera keys
+    (observation.image...) the image indices, observation.state the state
+    indices, and any other observation.* key the observation indices, each
+    divided by fps. rename_map maps a dataset key to the policy's name for it.
+
+    With current_frame (the default), an observation key the policy asks
+    nothing for is listed at [0.0]: the loader gives it the sample's own
+    frame, and check_delta_timestamps can only judge offsets it is shown.
+    Pass current_frame=False for exactly the dict LeRobot builds.
+
+    `indices` is a dict as policy_delta_indices returns, for a policy that
+    is not modelled; policy_type and config are then not read."""
+    fps = float(fps)
+    if not (fps > 0 and math.isfinite(fps)):
+        raise ValueError("fps must be a positive number, not %r" % (fps,))
+    if indices is None:
+        indices = policy_delta_indices(policy_type, config)
+    else:
+        unknown = sorted(set(indices) - {"observation", "image", "state", "action", "reward"})
+        if unknown:
+            raise ValueError("indices has keys LeRobot does not use: %s" % ", ".join(unknown))
+        indices = dict(dict.fromkeys(("observation", "image", "state", "action", "reward")), **indices)
+    obs = indices["observation"]
+    image = indices["image"] if indices["image"] is not None else obs
+    state = indices["state"] if indices["state"] is not None else obs
+    out = {}
+    for key in features:
+        name = (rename_map or {}).get(key, key)
+        if name == "next.reward" and indices["reward"] is not None:
+            out[key] = [i / fps for i in indices["reward"]]
+        if name == "action" and indices["action"] is not None:
+            out[key] = [i / fps for i in indices["action"]]
+        if name.startswith("observation.image"):
+            chosen = image
+        elif name == "observation.state":
+            chosen = state
+        else:
+            chosen = obs if name.startswith("observation.") else None
+        if chosen is not None:
+            out[key] = [i / fps for i in chosen]
+        elif current_frame and name.startswith("observation."):
+            out[key] = [0.0]
+    return out
 
 def usable_indices(episode_lengths, first_usable_frame):
     """The positions of the samples a policy can be trained on without an

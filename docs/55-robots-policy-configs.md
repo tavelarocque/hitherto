@@ -94,3 +94,5 @@ Thirteen of the 31 types are refused by name, with the reason. Nine read future 
 4. Five planted bugs, all caught: diffusion's actions starting at the current frame, an observation key that asks for nothing left out, `pi05`'s memory without its stride, camera keys given the observation indices rather than the image ones, and `vqbet`'s actions one token short.
 
 When this was written, the indices were also checked against LeRobot's own code, run from the 0.7.1 wheel's source: every property of the 18 config classes on 201 configs per type (18,090 values), and 5,400 random datasets through `resolve_delta_timestamps` itself. None differ, and every type LeRobot registers is either modelled or refused by name. That check needs LeRobot's source, so CI does not repeat it; a newer LeRobot needs it run again before `LEROBOT_VERSION` is moved.
+
+docs/56 takes the change into the data: a copy of the dataset aligned for latency, which stock LeRobot trains on unchanged, and how to check one.

@@ -263,6 +263,8 @@ def worked_cases(robot):
         rep = robot.audit_aligned(src, dst, latency={"observation.state": "200ms", VIDEOS[0]: 0.15})
         if not rep.ok or rep.needed != {"observation.state": 2, VIDEOS[0]: 2, VIDEOS[1]: 0}:
             wrong.append("latency of exactly d frames: ok %r, needed %r" % (rep.ok, rep.needed))
+        if rep.assumed != [VIDEOS[1]] or "assumed on time (no latency given): " + VIDEOS[1] not in rep.text():
+            wrong.append("the input with no latency is not listed as assumed on time: %r" % rep.assumed)
         rep = robot.audit_aligned(src, dst, latency={"observation.state": "201ms"})
         if rep.ok or rep.late != ["observation.state"] or rep.needed["observation.state"] != 3:
             wrong.append("latency needing d + 1 frames: late %r, needed %r" % (rep.late, rep.needed))

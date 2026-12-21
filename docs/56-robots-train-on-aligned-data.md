@@ -39,7 +39,7 @@ note   : image stats are not checked (they need the decoded frames)
 OK
 ```
 
-With `--latency observation.images.front=350ms` the same copy is refused: that camera needs 4 frames at 10 fps and has 3, so the report says `LATE` and the script exits 1.
+With `--latency observation.images.front=350ms` the same copy is refused: that camera needs 4 frames at 10 fps and has 3, so the report says `LATE` and the script exits 1. An input given no latency is taken as on time and listed on an `assumed on time` line, so a missing number is visible rather than silently zero, as in docs/54.
 
 How it reads the copy. For each episode and each column it finds the one shift s at which the copy's values equal the source's, k against k + s, exactly; random sensor data matches at one shift only. A video key is not decoded. LeRobot decodes it at the row's `timestamp` plus the episode's `from_timestamp`, so its shift is read from those two. A column whose values match at no single shift (scrambled, or rebuilt wrongly) is reported, and so is one constant enough to match at several, whose shift cannot be seen. All labels must move together.
 

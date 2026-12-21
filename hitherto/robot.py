@@ -670,6 +670,7 @@ class AlignedReport:
     needed      {input: frames} the whole frames its declared latency needs
                 (0 when no latency is given)
     late        inputs whose separation is less than needed
+    assumed     inputs with no latency given, taken as on time
     problems    metadata the copy gets wrong, one line each
     notes       things worth knowing that are not wrong
     """
@@ -695,6 +696,8 @@ class AlignedReport:
             state = "covers" if sep >= need else "LATE"
             lines.append("input %s is %d frame%s older than the action; its latency needs %d: %s"
                          % (key, sep, "" if sep == 1 else "s", need, state))
+        if self.assumed:
+            lines.append("assumed on time (no latency given): " + ", ".join(self.assumed))
         for p in self.problems:
             lines.append("problem: " + p)
         for n in self.notes:
@@ -871,12 +874,14 @@ def audit_aligned(src, aligned, latency=None, labels=LABEL_KEYS, tolerance_s=1e-
         problems.append("the labels moved by different amounts: %s"
                         % ", ".join("%s %+d" % (c, shifts[c]) for c in sorted(label_cols)))
     action = "action" if "action" in shifts else (sorted(label_cols)[0] if label_cols else None)
-    separation, needed, late = {}, {}, []
+    separation, needed, late, assumed = {}, {}, [], []
     for c in sorted(shifts):
         if not c.startswith("observation.") or shifts[c] is None or action is None or shifts[action] is None:
             continue
         separation[c] = shifts[action] - shifts[c]
         lat = _seconds(latency[c], "latency[%r]" % c) if c in latency else 0.0
+        if c not in latency:
+            assumed.append(c)
         needed[c] = max(0, math.ceil(lat * fps - tolerance_s * fps))
         if separation[c] < needed[c]:
             late.append(c)
@@ -952,7 +957,7 @@ def audit_aligned(src, aligned, latency=None, labels=LABEL_KEYS, tolerance_s=1e-
 
     return AlignedReport(fps=fps, episodes=len(dst_by_ep), source_frames=len(src_frames), aligned_frames=n,
                          shifts=shifts, constant=sorted(constant), separation=separation, needed=needed,
-                         late=late, problems=problems, notes=notes)
+                         late=late, assumed=assumed, problems=problems, notes=notes)
 
 
 def _range_text(values):

@@ -101,6 +101,8 @@ jobs:
         run: python scripts/check_robot.py
       - name: LeRobot policies' frame offsets and check_policy_config.py
         run: python scripts/check_robot_policies.py
+      - name: Latency-aligned dataset copies and audit_aligned.py
+        run: python scripts/check_robot_aligned.py
       - name: live top and across in the Python streaming backend
         run: python scripts/check_stream_live.py
       - name: late rows in live mode, against a model of the buffer

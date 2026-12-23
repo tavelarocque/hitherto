@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """The Lean model of an operator and the Rust operator give the same answers.
 
-proofs/HithertoSoundness.lean proves things about `asofLoop`, a model of the
-loop in runtime/hto_rt.rs. Nothing in the proof reads the Rust, so a slip in
+proofs/HithertoSoundness.lean proves things about `asofLoop`, `trailLoop` and
+`centreLoop`, models of the loops of backward asof and of trailing and centred
+rolling in runtime/hto_rt.rs. Nothing in the proof reads the Rust, so a slip in
 copying the loop would leave a true theorem about the wrong program. This runs
 both on the same random cases: the definitions out of the proof file itself,
 through `lean --run`, and the runtime through rustc.
 
 It is a test and not a proof: it covers the cases it draws. Half of them have
 stamps out of order, where the theorems say nothing but the two loops should
-still agree. A value is its row's number, so handing over the wrong row shows
-even where two rows carry the same stamp.
+still agree. In an asof a value is its row's number, so handing over the wrong
+row shows even where two rows carry the same stamp. In a window the value of
+row i is 2^i, so a sum says exactly which rows were in it.
 
     python3 scripts/check_lean_model.py [--require] [cases] [seed]
 
@@ -31,18 +33,29 @@ LEAN = """
 def ints (s : String) : List Int :=
   ((s.splitOn ",").filter (fun x => !x.isEmpty)).map (fun x => x.trimAscii.toString.toInt!)
 
-def numbered : Int -> List Int -> Hitherto.Rows Int
+def numbered (f : Nat -> Int) : Nat -> List Int -> Hitherto.Rows Int
   | _, [] => []
-  | n, t :: ts => (t, n) :: numbered (n + 1) ts
+  | n, t :: ts => (t, f n) :: numbered f (n + 1) ts
 
 def say (r : List (Option Int)) : String :=
   ",".intercalate (r.map (fun | some v => toString v | none => "-"))
+
+def answer (r : List (Option Int)) : String := "= " ++ say r
+
+def total (win : Hitherto.Rows Int) : Option Int := some (win.foldl (fun a r => a + r.2) 0)
 
 partial def main : IO Unit := do
   let line <- (<- IO.getStdin).getLine
   if line.isEmpty then return
   match line.trimAscii.toString.splitOn "|" with
-  | [clock, rows] => IO.println (say (Hitherto.asofLoop (ints clock) (numbered 0 (ints rows)) none))
+  | ["asof", _, clock, rows] =>
+    IO.println (answer (Hitherto.asofLoop (ints clock) (numbered (fun n => n) 0 (ints rows)) none))
+  | ["trailing", w, _, rows] =>
+    IO.println (answer ((Hitherto.trailLoop w.toInt! (numbered (fun n => 2 ^ n) 0 (ints rows)) []).map total))
+  | ["centred", w, _, rows] =>
+    let w := w.toInt!
+    let b := numbered (fun n => 2 ^ n) 0 (ints rows)
+    IO.println (answer ((Hitherto.centreLoop (w / 2 + w % 2) (w / 2) (ints rows) [] b).map total))
   | _ => throw (IO.userError s!"bad case {line}")
   main
 """
@@ -51,22 +64,46 @@ RUST = """#[allow(dead_code)]
 mod hto_rt;
 use hto_rt::Stream;
 use std::io::BufRead;
-fn stream(a: &str) -> Stream {
+fn stream(a: &str, f: fn(usize) -> f64) -> Stream {
     let ts: Vec<i64> = a.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect();
-    let val = (0..ts.len()).map(|i| i as f64).collect();
+    let val = (0..ts.len()).map(f).collect();
     Stream::from_vecs(ts, val)
 }
 fn main() {
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
-        let (clock, rows) = line.split_once('|').unwrap();
-        let out = hto_rt::asof(&stream(clock), &stream(rows), "backward");
+        let a: Vec<&str> = line.split('|').collect();
+        let val = if a[0] == "asof" {
+            hto_rt::asof(&stream(a[2], |i| i as f64), &stream(a[3], |i| i as f64), "backward").val
+        } else {
+            // The runtime adds a trailing sum up in blocks and not with the loop
+            // that was modelled. So a window is read off by its first row, its
+            // last and its count, which go through that loop, and the sum is
+            // held to them where the stamps are in order.
+            let (s, w) = (stream(a[3], |i| (1u64 << i) as f64), a[1].parse().unwrap());
+            let get = |how: &str| hto_rt::rolling(&s, w, a[0], how, None).val;
+            let (first, last, count) = (get("first"), get("last"), get("count"));
+            let sum = if s.ts.windows(2).all(|x| x[0] < x[1]) { Some(get("sum")) } else { None };
+            (0..s.len())
+                .map(|i| {
+                    let total = 2.0 * last[i] - first[i];
+                    assert_eq!(total, ((1u64 << count[i] as u32) - 1) as f64 * first[i], "the window has a gap");
+                    if let Some(sum) = &sum {
+                        assert_eq!(sum[i], total, "the sum of a window, against its rows: {}", line);
+                    }
+                    total
+                })
+                .collect()
+        };
         let said: Vec<String> =
-            out.val.iter().map(|v| if v.is_nan() { "-".to_string() } else { format!("{}", v) }).collect();
-        println!("{}", said.join(","));
+            val.iter().map(|v| if v.is_nan() { "-".to_string() } else { format!("{}", v) }).collect();
+        println!("= {}", said.join(","));
     }
 }
 """
+
+
+KINDS = ("asof", "trailing", "centred")
 
 
 def find(name, *places):
@@ -76,16 +113,21 @@ def find(name, *places):
     return path
 
 
-def draw(rng, ordered):
+def draw(rng, ordered, strict=False):
     """Stamps close enough together that ties and equal stamps are common."""
     span = rng.choice([3, 10, 40])
     ts = [rng.randint(-span, span) for _ in range(rng.randint(0, 12))]
+    if strict and ordered:
+        ts = list(set(ts))
     return sorted(ts) if ordered else ts
 
 
-def python_latest(clock, rows):
-    """What the theorem says the loop computes, written a third time."""
-    return [max((i for i, u in enumerate(rows) if u <= t), default=None) for t in clock]
+def by_definition(kind, w, clock, rows):
+    """What the theorems say the loops compute, written a third time."""
+    if kind == "asof":
+        return [max((i for i, u in enumerate(rows) if u <= t), default=None) for t in clock]
+    ahead = 0 if kind == "trailing" else w // 2
+    return [sum(2**i for i, u in enumerate(rows) if t + ahead - w < u <= t + ahead) for t in rows]
 
 
 def main():
@@ -96,8 +138,12 @@ def main():
     if not (lean and rustc):
         print("skipped: this machine has no " + " and no ".join(n for n, p in (("lean", lean), ("rustc", rustc)) if not p))
         return 1 if "--require" in sys.argv else 0
-    drawn = [(draw(rng, i % 2 == 0), draw(rng, i % 2 == 0)) for i in range(cases)]
-    given = "".join("%s|%s\n" % (",".join(map(str, a)), ",".join(map(str, b))) for a, b in drawn)
+    drawn = []
+    for kind in KINDS:
+        for i in range(cases):
+            clock = draw(rng, i % 2 == 0) if kind == "asof" else []
+            drawn.append((kind, rng.randint(1, 12), clock, draw(rng, i % 2 == 0, kind != "asof")))
+    given = "".join("%s|%d|%s|%s\n" % (k, w, ",".join(map(str, a)), ",".join(map(str, b))) for k, w, a, b in drawn)
     with tempfile.TemporaryDirectory() as tmp:
         with open(os.path.join(ROOT, "proofs", "HithertoSoundness.lean"), encoding="utf-8") as f:
             proof = f.read()
@@ -111,30 +157,33 @@ def main():
         for name, cmd in (("lean", [lean, "--run", "Model.lean"]), ("rust", [os.path.join(tmp, "rs")])):
             r = subprocess.run(cmd, cwd=tmp, input=given, capture_output=True, text=True)
             if r.returncode != 0:
-                print("%s failed:\n%s" % (name, (r.stdout + r.stderr)[-2000:]))
+                print("%s failed:\n%s" % (name, (r.stderr or r.stdout)[:2000]))
                 return 1
-            said[name] = r.stdout.split("\n")[:-1]
-    if not len(said["lean"]) == len(said["rust"]) == cases:
-        print("wanted %d answers, lean gave %d and rust %d" % (cases, len(said["lean"]), len(said["rust"])))
+            # Lean prints its warnings about the file here as well.
+            said[name] = [line[2:] for line in r.stdout.split("\n") if line.startswith("= ")]
+    if not len(said["lean"]) == len(said["rust"]) == len(drawn):
+        print("wanted %d answers, lean gave %d and rust %d" % (len(drawn), len(said["lean"]), len(said["rust"])))
         return 1
     leaks = 0
-    for i, (clock, rows) in enumerate(drawn):
+    for i, (kind, w, clock, rows) in enumerate(drawn):
         ml, rs = said["lean"][i], said["rust"][i]
+        case = "case %d, %s, width %d, clock %s, rows %s" % (i, kind, w, clock, rows)
         if ml != rs:
-            print("case %d, clock %s, rows %s: lean says %s, rust says %s" % (i, clock, rows, ml, rs))
+            print("%s: lean says %s, rust says %s" % (case, ml, rs))
             return 1
-        want = ",".join("-" if v is None else str(v) for v in python_latest(clock, rows))
-        if i % 2 == 0 and ml != want:
-            print("case %d, clock %s, rows %s: both say %s, and the latest rows are %s" % (i, clock, rows, ml, want))
+        want = ",".join("-" if v is None else str(v) for v in by_definition(kind, w, clock, rows))
+        if i % cases % 2 == 0 and ml != want:
+            print("%s: both say %s, and by definition it is %s" % (case, ml, want))
             return 1
-        got = [None if v == "-" else int(v) for v in ml.split(",")] if clock else []
-        leaks += any(v is not None and rows[v] > t for t, v in zip(clock, got))
+        if kind == "asof" and clock:
+            leaks += any(v != "-" and rows[int(v)] > t for t, v in zip(clock, ml.split(",")))
     if not leaks:
         print("no case out of order read the future, so the cases are too tame to test the loops there")
         return 1
     print(
-        "the Lean model of backward asof and runtime/hto_rt.rs agree on %d cases, %d of them in order; "
-        "out of order, both read the future in %d" % (cases, (cases + 1) // 2, leaks)
+        "the Lean models of backward asof, trailing rolling and centred rolling agree with runtime/hto_rt.rs on "
+        "%d cases each, %d of them in order; out of order, both asofs read the future in %d"
+        % (cases, (cases + 1) // 2, leaks)
     )
     return 0
 

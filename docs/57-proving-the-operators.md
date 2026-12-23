@@ -21,10 +21,20 @@ The first of these was a fault in the runtimes and not only a remark about the m
 
 Every generated Rust and C++20 `run` now checks its inputs first: strictly increasing stamps, stamps on the declared bar grid, and as many values as stamps. Rust panics and C++20 throws `std::invalid_argument`, each naming the input. The live engines already refused a row that came too late. `scripts/check_input_order.py` hands the same inputs to pandas, Rust and C++20, 3 good and 8 bad, and there are nine new planted bugs, all caught. A `Bitemporal` input is not checked here.
 
-## Is the model the same loop?
+## `rolling`
 
-A slip in copying the loop into Lean would leave a true theorem about the wrong program. `scripts/check_lean_model.py` takes the definitions out of the proof file, runs them with `lean --run`, and runs `runtime/hto_rt.rs` on the same random cases. The two agree on 4,000 cases. Half have their stamps in order, and there both also match a third version written in Python from the statement of the theorem. The other half are out of order, where the theorem says nothing, and the two loops still agree, including in the 802 cases where both read the future. Three bugs put into the Rust loop and two put into the model are each reported.
+A window is two positions in the rows, `left` and `right`, that only move forward. What Lean models is which rows lie between them. What is done with those rows is any function at all, called `agg`, so floating point never enters.
 
-That is a test, on the cases it draws, and the proof covers all of them. Together they say the Rust loop very likely computes `latest`, and not that it is proved to.
+- **Trailing.** `trailLoop_correct`: when stamps strictly increase, the row at `t` gets the rows in `(t - w, t]` and no others. So a trailing window keeps its input's lag (`sound_trailing`).
+- **Centred.** `centreLoop_correct`: the row at `t` gets the rows in `(t - lo, t + hi]`, where `hi` is half the width rounded down. The checker adds half rounded up, which is the same or one nanosecond more, so it is on the safe side (`sound_centred`).
+- **Centred on a bar grid.** There the checker adds less: only the whole bars that fit in half the width. `reach_semRollingBar` proves that is enough, because between bars there are no rows to see.
 
-This is a proof about a model of the loop. Nothing here reads the Rust, so a slip in copying the loop into Lean, or a fault in the Rust compiler, is outside it.
+Trailing sum, mean and std do not go through this loop. They are added up in blocks, by `rolling_own_rows`, and that is tested and not modelled. The queue that trailing `min` and `max` keep, and the count kept beside it, are not modelled either.
+
+## Are the models the same loops?
+
+A slip in copying a loop into Lean would leave a true theorem about the wrong program. `scripts/check_lean_model.py` takes the definitions out of the proof file, runs them with `lean --run`, and runs `runtime/hto_rt.rs` on the same random cases, 4,000 for each of the three operators. They agree on all of them. Half the cases have their stamps in order, and there both also match a third version written in Python from the statement of the theorem. The other half are out of order, where the theorems say nothing, and the loops still agree, including where both versions of `asof` read the future. In a window the value of row `i` is `2^i`, so that a total says exactly which rows were in it. For stamps in order the trailing sums that are added up in blocks are held to the same totals. Bugs put into the Rust loops and into the models are each reported.
+
+That is a test, on the cases it draws, while the proofs cover all inputs in order. Together they say the Rust loops very likely compute what was proved, and not that they are proved to.
+
+The proofs are about models of the loops. Nothing in them reads the Rust, and a fault in the Rust compiler is outside them too.

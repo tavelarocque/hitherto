@@ -632,4 +632,304 @@ theorem sound_semAsof {T : Int} {l1 l2 : Lag} {V : Type} (grid : List Int)
     StreamAgree T (lagMax l1 l2) (semAsof grid a1 b1) (semAsof grid a2 b2) :=
   sound_asof_backward (semAsof grid) (causal_semAsof grid) ha hb
 
+-- ---------------------------------------------------------------------------
+-- The `rolling` loops of runtime/hto_rt.rs, as algorithms
+--
+-- What is modelled is which rows a window holds. What is then done with them is
+-- any function `agg`, so no floating point enters. Trailing sum, mean and std
+-- are added up in blocks by `rolling_own_rows`, which is not modelled here.
+-- ---------------------------------------------------------------------------
+
+/-- Rows whose stamps strictly increase, as every input's must. -/
+def StrictRows {V : Type} (b : Rows V) : Prop := b.Pairwise (fun x y => x.1 < y.1)
+
+/-- The rows stamped after `lo` and at or before `hi`, which is a window `(lo, hi]`. -/
+def window {V : Type} (lo hi : Int) (b : Rows V) : Rows V :=
+  b.filter (fun r => decide (lo < r.1) && decide (r.1 <= hi))
+
+/-- The rows stamped after `lo`. -/
+def after {V : Type} (lo : Int) (b : Rows V) : Rows V := b.filter (fun r => decide (lo < r.1))
+
+/-- The inner `while`: drop rows from the left while they are at or before `lo`. -/
+def dropOld {V : Type} (lo : Int) (b : Rows V) : Rows V := b.dropWhile (fun r => decide (r.1 <= lo))
+
+/-- Trailing `rolling`: take in the next row, then drop from the left. The list is
+    the rows between the runtime's `left` and `i`. -/
+def trailLoop {V : Type} (w : Int) : Rows V -> Rows V -> List (Rows V)
+  | [], _ => []
+  | r :: rest, win =>
+    dropOld (r.1 - w) (win ++ [r]) :: trailLoop w rest (dropOld (r.1 - w) (win ++ [r]))
+
+/-- Centred `rolling`, window `(t - lo, t + hi]`: `right` moves over the rows ahead,
+    then `left` drops. The list is the rows between `left` and `right`. -/
+def centreLoop {V : Type} (lo hi : Int) : List Int -> Rows V -> Rows V -> List (Rows V)
+  | [], _, _ => []
+  | t :: ts, win, ahead =>
+    let took := win ++ ahead.takeWhile (fun r => decide (r.1 <= t + hi))
+    dropOld (t - lo) took ::
+      centreLoop lo hi ts (dropOld (t - lo) took) (ahead.dropWhile (fun r => decide (r.1 <= t + hi)))
+
+theorem sorted_of_strict {V : Type} {b : Rows V} (h : StrictRows b) : SortedRows b :=
+  h.imp (fun h => Int.le_of_lt h)
+
+theorem dropOld_eq_after {V : Type} {lo : Int} : forall {b : Rows V}, SortedRows b ->
+    dropOld lo b = after lo b := by
+  intro b
+  induction b with
+  | nil => intro _; rfl
+  | cons r rest ih =>
+    intro hs
+    have hs' := List.pairwise_cons.mp hs
+    by_cases h : r.1 <= lo
+    · have h2 : ¬ lo < r.1 := by omega
+      have := ih hs'.2
+      simp only [dropOld, after] at this ⊢
+      simp [List.dropWhile, h, h2, this]
+    · have hall : after lo (r :: rest) = r :: rest := by
+        unfold after
+        rw [List.filter_eq_self]
+        intro q hq
+        cases List.mem_cons.mp hq with
+        | inl e => subst e; simp; omega
+        | inr m => have := hs'.1 q m; simp; omega
+      rw [hall]
+      simp [dropOld, List.dropWhile, h]
+
+theorem after_after {V : Type} {c d : Int} (h : c <= d) (b : Rows V) :
+    after d (after c b) = after d b := by
+  unfold after
+  rw [List.filter_filter]
+  apply List.filter_congr
+  intro r _
+  by_cases h1 : d < r.1
+  · have : c < r.1 := by omega
+    simp [h1, this]
+  · simp [h1]
+
+theorem after_append {V : Type} (c : Int) (a b : Rows V) :
+    after c (a ++ b) = after c a ++ after c b := by simp [after]
+
+theorem sorted_after {V : Type} {c : Int} {b : Rows V} (h : SortedRows b) :
+    SortedRows (after c b) := List.Pairwise.filter _ h
+
+/-- What the trailing loop has when rows `seen` are behind it and `rest` ahead. -/
+theorem trailLoop_spec {V : Type} (w : Int) : forall (rest seen win : Rows V),
+    StrictRows (seen ++ rest) -> SortedRows (win ++ rest) ->
+    (∀ r ∈ rest, after (r.1 - w) win = after (r.1 - w) seen) ->
+    trailLoop w rest win = rest.map (fun r => window (r.1 - w) r.1 (seen ++ rest)) := by
+  intro rest
+  induction rest with
+  | nil => intros; rfl
+  | cons r rest ih =>
+    intro seen win hs hw hinv
+    have hw1 : SortedRows (win ++ [r]) := by
+      have : SortedRows ((win ++ [r]) ++ rest) := by simpa using hw
+      exact (List.pairwise_append.mp this).1
+    have e1 : dropOld (r.1 - w) (win ++ [r]) = after (r.1 - w) (seen ++ [r]) := by
+      rw [dropOld_eq_after hw1, after_append, after_append, hinv r (by simp)]
+    have hs2 := List.pairwise_append.mp hs
+    have hr := List.pairwise_cons.mp hs2.2.1
+    have e2 : window (r.1 - w) r.1 (seen ++ r :: rest) = after (r.1 - w) (seen ++ [r]) := by
+      unfold window after
+      rw [show seen ++ r :: rest = (seen ++ [r]) ++ rest by simp, List.filter_append]
+      have : rest.filter (fun q => decide (r.1 - w < q.1) && decide (q.1 <= r.1)) = [] := by
+        rw [List.filter_eq_nil_iff]
+        intro q hq
+        have := hr.1 q hq
+        simp; omega
+      rw [this, List.append_nil]
+      apply List.filter_congr
+      intro q hq
+      have : q.1 <= r.1 := by
+        cases List.mem_append.mp hq with
+        | inl m => have := hs2.2.2 q m r (by simp); omega
+        | inr m => simp at m; subst m; omega
+      simp [this]
+    simp only [trailLoop, List.map_cons]
+    rw [e2, e1]
+    congr 1
+    have key := ih (seen ++ [r]) (after (r.1 - w) (seen ++ [r])) (by simpa using hs) ?_ ?_
+    · simpa using key
+    · have : SortedRows (seen ++ [r] ++ rest) := by simpa using sorted_of_strict hs
+      have p := List.pairwise_append.mp this
+      exact List.pairwise_append.mpr ⟨sorted_after p.1, p.2.1,
+        fun a ha b hb => p.2.2 a (List.mem_filter.mp ha).1 b hb⟩
+    · intro q hq
+      have := hr.1 q hq
+      exact after_after (by omega) _
+
+/-- Trailing `rolling` looks at the rows in `(t - w, t]` and no others. -/
+theorem trailLoop_correct {V : Type} (w : Int) (b : Rows V) (hb : StrictRows b) :
+    trailLoop w b [] = b.map (fun r => window (r.1 - w) r.1 b) := by
+  have := trailLoop_spec w b [] [] (by simpa using hb) (by simpa using sorted_of_strict hb) (by simp)
+  simpa using this
+
+theorem takeWhile_eq_upTo {V : Type} {t : Int} : forall {b : Rows V}, SortedRows b ->
+    b.takeWhile (fun r => decide (r.1 <= t)) = upTo t b := by
+  intro b
+  induction b with
+  | nil => intro _; rfl
+  | cons r rest ih =>
+    intro hs
+    have hs' := List.pairwise_cons.mp hs
+    by_cases h : r.1 <= t
+    · have := ih hs'.2
+      simp only [upTo] at this ⊢
+      simp [List.takeWhile, h, this]
+    · have hn : upTo t (r :: rest) = [] := by
+        unfold upTo
+        rw [List.filter_eq_nil_iff]
+        intro q hq
+        cases List.mem_cons.mp hq with
+        | inl e => subst e; simp; omega
+        | inr m => have := hs'.1 q m; simp; omega
+      rw [hn]
+      simp [List.takeWhile, h]
+
+theorem upTo_append_after {V : Type} {t : Int} {b : Rows V} (hs : SortedRows b) :
+    upTo t b ++ after t b = b := by
+  rw [← takeWhile_eq_upTo hs, ← dropOld_eq_after hs]
+  exact List.takeWhile_append_dropWhile
+
+theorem window_eq {V : Type} (lo hi : Int) (b : Rows V) : window lo hi b = after lo (upTo hi b) := by
+  unfold window after upTo
+  rw [List.filter_filter]
+
+/-- `seen` is every row that `right` has passed and `ahead` every row it has not. -/
+theorem centreLoop_spec {V : Type} (lo hi : Int) : forall (ts : List Int) (seen win ahead : Rows V),
+    ts.Pairwise (· <= ·) -> SortedRows (seen ++ ahead) -> SortedRows (win ++ ahead) ->
+    (∀ t ∈ ts, after (t - lo) win = after (t - lo) seen) ->
+    (∀ t ∈ ts, upTo (t + hi) seen = seen) ->
+    centreLoop lo hi ts win ahead
+      = ts.map (fun t => window (t - lo) (t + hi) (seen ++ ahead)) := by
+  intro ts
+  induction ts with
+  | nil => intros; rfl
+  | cons t ts ih =>
+    intro seen win ahead hts hs hw hinv hup
+    have ht := List.pairwise_cons.mp hts
+    have ps := List.pairwise_append.mp hs
+    have pw := List.pairwise_append.mp hw
+    have eT := takeWhile_eq_upTo (t := t + hi) ps.2.1
+    have eD : ahead.dropWhile (fun r => decide (r.1 <= t + hi)) = after (t + hi) ahead :=
+      dropOld_eq_after ps.2.1
+    have hw1 : SortedRows (win ++ upTo (t + hi) ahead) :=
+      List.pairwise_append.mpr ⟨pw.1, List.Pairwise.filter _ pw.2.1,
+        fun a ha b hb => pw.2.2 a ha b (List.mem_filter.mp hb).1⟩
+    have e1 : dropOld (t - lo) (win ++ upTo (t + hi) ahead)
+        = after (t - lo) (seen ++ upTo (t + hi) ahead) := by
+      rw [dropOld_eq_after hw1, after_append, after_append, hinv t (by simp)]
+    have e2 : window (t - lo) (t + hi) (seen ++ ahead)
+        = after (t - lo) (seen ++ upTo (t + hi) ahead) := by
+      rw [window_eq]
+      congr 1
+      have := hup t (by simp)
+      simp only [upTo, List.filter_append] at this ⊢
+      rw [this]
+    simp only [centreLoop, List.map_cons]
+    rw [eT, eD, e2, e1]
+    congr 1
+    have split : (seen ++ upTo (t + hi) ahead) ++ after (t + hi) ahead = seen ++ ahead := by
+      rw [List.append_assoc, upTo_append_after ps.2.1]
+    have key := ih (seen ++ upTo (t + hi) ahead) (after (t - lo) (seen ++ upTo (t + hi) ahead))
+      (after (t + hi) ahead) ht.2 (by rw [split]; exact hs) ?_ ?_ ?_
+    · rw [key, split]
+    · have p := List.pairwise_append.mp (by rw [split]; exact hs :
+        SortedRows ((seen ++ upTo (t + hi) ahead) ++ after (t + hi) ahead))
+      exact List.pairwise_append.mpr ⟨sorted_after p.1, p.2.1,
+        fun a ha b hb => p.2.2 a (List.mem_filter.mp ha).1 b hb⟩
+    · intro t' h'
+      have := ht.1 t' h'
+      exact after_after (by omega) _
+    · intro t' h'
+      have h1 := ht.1 t' h'
+      have h2 := hup t' (by simp [h'])
+      simp only [upTo, List.filter_append] at h2 ⊢
+      rw [h2, List.filter_filter]
+      congr 1
+      apply List.filter_congr
+      intro r _
+      by_cases h3 : r.1 <= t + hi
+      · have : r.1 <= t' + hi := by omega
+        simp [h3, this]
+      · simp [h3]
+
+/-- Centred `rolling` looks at the rows in `(t - lo, t + hi]` and no others. -/
+theorem centreLoop_correct {V : Type} (lo hi : Int) (ts : List Int) (b : Rows V)
+    (hts : ts.Pairwise (· <= ·)) (hb : SortedRows b) :
+    centreLoop lo hi ts [] b = ts.map (fun t => window (t - lo) (t + hi) b) := by
+  have := centreLoop_spec lo hi ts [] [] b hts (by simpa using hb) (by simpa using hb)
+    (by simp) (by simp [upTo])
+  simpa using this
+
+/-- `rolling` as a stream: a row wherever `s` has one, holding `agg` of the window
+    `(t - lo, t + hi]`. `agg` is any function of the rows in the window. -/
+def semRolling {V : Type} (grid : List Int) (lo hi : Int) (agg : Rows V -> Option V)
+    (s : Stream V) : Stream V :=
+  fun t => (s t).bind (fun _ => agg (window (t - lo) (t + hi) (rowsOf grid s)))
+
+/-- A window that ends `hi` after its row has a reach of `hi`, whatever is done with it. -/
+theorem reach_semRolling {V : Type} (grid : List Int) (lo hi : Int) (hhi : 0 <= hi)
+    (agg : Rows V -> Option V) : ReachBounded hi (semRolling grid lo hi agg) := by
+  intro s1 s2 t h
+  unfold semRolling
+  rw [h t (by omega), window_eq, window_eq, upTo_rowsOf grid h]
+
+/-- Trailing `rolling` keeps its input's lag, with nothing assumed about it. -/
+theorem sound_trailing {T : Int} {l : Lag} {V : Type} (grid : List Int) (w : Int)
+    (agg : Rows V -> Option V) {s1 s2 : Stream V} (hs : StreamAgree T l s1 s2) :
+    StreamAgree T l (semRolling grid w 0 agg s1) (semRolling grid w 0 agg s2) :=
+  sound_causal_prefix _ (reach_semRolling grid w 0 (Int.le_refl 0) agg) hs
+
+/-- Centred `rolling` adds the part of its window that lies ahead, or more. The
+    runtime looks ahead by half the width rounded down and the checker adds half
+    rounded up, so `reach` may be larger than `hi`. -/
+theorem sound_centred {T : Int} {l : Lag} {V : Type} (grid : List Int) (lo hi reach : Int)
+    (hhi : 0 <= hi) (hr : hi <= reach) (agg : Rows V -> Option V) {s1 s2 : Stream V}
+    (hs : StreamAgree T l s1 s2) :
+    StreamAgree T (lagAdd l reach) (semRolling grid lo hi agg s1) (semRolling grid lo hi agg s2) :=
+  sound_reach_bounded reach _
+    (fun a b t h => reach_semRolling grid lo hi hhi agg a b t (fun u hu => h u (by omega))) hs
+
+/-- Centred `rolling` on a bar grid: rows only at whole multiples of `g`. -/
+def semRollingBar {V : Type} (grid : List Int) (g lo hi : Int) (agg : Rows V -> Option V)
+    (s : Stream V) : Stream V :=
+  fun t => if g ∣ t then semRolling grid lo hi agg s t else none
+
+/-- On a bar grid the last row a centred window holds is a whole number of bars
+    ahead, so the reach is the whole bars that fit in `hi`, as the checker says. -/
+theorem reach_semRollingBar {V : Type} (grid : List Int) (g lo hi : Int) (hg : 0 < g)
+    (hhi : 0 <= hi) (hgrid : ∀ u ∈ grid, g ∣ u) (agg : Rows V -> Option V) :
+    ReachBounded (g * (hi / g)) (semRollingBar grid g lo hi agg) := by
+  intro s1 s2 t h
+  unfold semRollingBar
+  by_cases ht : g ∣ t
+  · have hk : 0 <= g * (hi / g) := Int.mul_nonneg (by omega) (Int.ediv_nonneg hhi (by omega))
+    have hle : g * (hi / g) <= hi := Int.mul_ediv_self_le (by omega)
+    have cut : forall s : Stream V,
+        window (t - lo) (t + hi) (rowsOf grid s)
+          = window (t - lo) (t + g * (hi / g)) (rowsOf grid s) := by
+      intro s
+      unfold window
+      apply List.filter_congr
+      intro r hr
+      simp only [rowsOf, List.mem_filterMap, Option.map_eq_some_iff] at hr
+      obtain ⟨u, hu, v, _, rfl⟩ := hr
+      obtain ⟨a, ha⟩ := hgrid u hu
+      obtain ⟨b, hb⟩ := ht
+      have : (u <= t + hi) ↔ (u <= t + g * (hi / g)) := by
+        constructor
+        · intro h1
+          have h2 : (a - b) * g <= hi := by
+            rw [Int.sub_mul, Int.mul_comm a g, Int.mul_comm b g]; omega
+          have h3 : a - b <= hi / g := (Int.le_ediv_iff_mul_le hg).mpr h2
+          have h4 := Int.mul_le_mul_of_nonneg_left h3 (Int.le_of_lt hg)
+          rw [Int.mul_sub] at h4
+          omega
+        · intro h1; omega
+      simp [this]
+    simp only [ht, ↓reduceIte, semRolling]
+    rw [h t (by omega), cut s1, cut s2, window_eq, window_eq, upTo_rowsOf grid h]
+  · simp [ht]
+
 end Hitherto

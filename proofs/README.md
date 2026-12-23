@@ -4,7 +4,9 @@
 
 - **`expr_sound`**: Every well-typed expression respects its inferred availability lag across `binop`, `shift`, `lead`, bounded-reach operators (`rolling` trailing/centred, `bar` at_end/at_start, `zscore(expanding)`, `minmax(expanding)`, `ewm`), backward `asof`, `fill`, and `full_sample` (`Lag.future`).
 - **Panel and universe lemmas**: `sound_present`, `sound_top`, `sound_move_universe`, `sound_across_stream`, and `sound_across_panel`.
-- **The backward `asof` loop**: `asofLoop` models the two-pointer loop in `runtime/hto_rt.rs`. `asofLoop_correct` says that on a sorted clock and sorted rows it returns, at each tick, the value of the last row stamped at or before that tick. `causal_semAsof` proves the condition `sound_asof_backward` had assumed. This is about the algorithm, not the compiled Rust. The other operators' reaches are still assumed.
+- **The backward `asof` loop**: `asofLoop` models the two-pointer loop in `runtime/hto_rt.rs`. `asofLoop_correct` says that on a sorted clock and sorted rows it returns, at each tick, the value of the last row stamped at or before that tick. `causal_semAsof` proves the condition `sound_asof_backward` had assumed. This is about the algorithm, not the compiled Rust.
+- **The `rolling` loops**: `trailLoop_correct` and `centreLoop_correct` say which rows a window holds, `(t - w, t]` and `(t - lo, t + hi]`, and `sound_trailing`, `sound_centred` and `reach_semRollingBar` prove the reach the checker gives each. What is done with the rows is any function, so nothing is said about rounding.
+- The reaches of `bar`, `zscore`, `minmax` and `ewm` are still assumed.
 - **`feature_noninterference`**: For any expression typed with `lag <= 0` (a valid Hitherto `feature`), two input environments that agree on all data available by cut time `T` produce identical outputs at every `t <= T`.
 
 ## Checking the proof locally

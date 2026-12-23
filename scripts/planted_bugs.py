@@ -2635,20 +2635,20 @@ BUGS = [
     (
         'Rust takes an input off its bar grid',
         'runtime/hto_rt.rs',
-        '    if width > 0 {\n        if let Some(t)',
-        '    if width < 0 {\n        if let Some(t)',
+        '    if width > 0 {\n        if let Some(t) = ts.iter()',
+        '    if width < 0 {\n        if let Some(t) = ts.iter()',
     ),
     (
         'Rust programs do not check their inputs',
         'hitherto/emit_rust.py',
-        '        if node.kind in ("stream", "panel", "universe"):\n            lines.append(\n                \'    hto_rt::check',
+        '        if node.kind in ("stream", "panel", "universe", "bitemporal"):\n            lines.append(\n                \'    hto_rt::check',
         "        if node.kind in ():\n            lines.append(\n                '    hto_rt::check",
     ),
     (
         'Rust programs do not check a universe',
         'hitherto/emit_rust.py',
-        '        if node.kind in ("stream", "panel", "universe"):\n            lines.append(\n                \'    hto_rt::check',
-        '        if node.kind in ("stream", "panel"):\n            lines.append(\n                \'    hto_rt::check',
+        '        if node.kind in ("stream", "panel", "universe", "bitemporal"):\n            lines.append(\n                \'    hto_rt::check',
+        '        if node.kind in ("stream", "panel", "bitemporal"):\n            lines.append(\n                \'    hto_rt::check',
     ),
     (
         'C++20 takes a timestamp twice in an input',
@@ -2659,8 +2659,8 @@ BUGS = [
     (
         'C++20 takes an input off its bar grid',
         'runtime/hto_rt.hpp',
-        '      if (t % width != 0) {\n        throw',
-        '      if (t % width > width) {\n        throw',
+        '    for (const std::int64_t t : ts) {\n      if (t % width != 0) {\n        throw',
+        '    for (const std::int64_t t : ts) {\n      if (t % width > width) {\n        throw',
     ),
     (
         'C++20 takes a stream with fewer values than timestamps',
@@ -2671,8 +2671,20 @@ BUGS = [
     (
         'C++20 programs do not check a panel',
         'hitherto/emit_cpp.py',
-        '        if node.kind in ("stream", "panel", "universe"):\n            lines.append(\'  hto_rt::check',
-        '        if node.kind in ("stream", "universe"):\n            lines.append(\'  hto_rt::check',
+        '        if node.kind in ("stream", "panel", "universe", "bitemporal"):\n            lines.append(\'  hto_rt::check',
+        '        if node.kind in ("stream", "universe", "bitemporal"):\n            lines.append(\'  hto_rt::check',
+    ),
+    (
+        'C++20 takes a Bitemporal with fewer values than event times',
+        'runtime/hto_rt.hpp',
+        '  if (b.known_ts.size() != n || b.val.size() != n) {',
+        '  if (b.known_ts.size() != n || b.val.size() > n) {',
+    ),
+    (
+        'Rust takes a Bitemporal off its bar grid',
+        'runtime/hto_rt.rs',
+        'b.event_ts.iter().find(|&&t| t.rem_euclid(width) != 0)',
+        'b.event_ts.iter().find(|&&t| t.rem_euclid(width) > width)',
     ),
     # --- every operator in Rust and C++20, where/clip mixes, names, same-source nodes ---
     (

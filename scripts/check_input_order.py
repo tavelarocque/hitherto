@@ -29,14 +29,16 @@ input value : Stream[event, lag 0ms]
 input grid : Stream[bar 1us, lag 0ms]
 input many : Panel[event, lag 0ms]
 input who : Universe[bar 1us, lag 0ms]
+input gdp : Bitemporal[bar 1us]
 feature held = asof(clock, value)
+feature known = as_of(clock, gdp)
 feature on_grid = shift(grid, 1us)
 feature each = many + 1
 feature group = across(shift(bar(many, 1us, last), 1us), who, demean)
 """
 
 ORDER = "must have strictly increasing timestamps"
-GOOD = {"clock": [1, 5], "value": [5], "grid": [1000, 2000], "many": [1, 2], "who": [1000, 2000]}
+GOOD = {"clock": [1, 5], "value": [5], "grid": [1000, 2000], "many": [1, 2], "who": [1000, 2000], "gdp": [2000, 1000]}
 # Case, input changed, its stamps, and what each refusal has to say.
 CASES = [
     ("good inputs", None, None, None),
@@ -50,6 +52,7 @@ CASES = [
     ("a panel symbol out of order", "many", [2, 1], "input `many["),
     ("a universe out of order", "who", [2000, 1000], "input `who["),
     ("a universe off its grid", "who", [1000, 1500], "input `who["),
+    ("event times off their grid", "gdp", [1000, 1500], "input `gdp` "),
 ]
 
 
@@ -62,6 +65,7 @@ def python_says(run, inputs):
             stream(inputs["clock"]), stream(inputs["value"]), stream(inputs["grid"]),
             {"A": stream([1, 2]), "B": stream(inputs["many"])},
             {"A": stream([1000]).index, "B": stream(inputs["who"]).index},
+            pd.DataFrame({"event_ts": stream(inputs["gdp"]).index, "known_ts": stream(inputs["gdp"]).index, "value": 1.0}),
         )
     except ValueError as e:
         return str(e)
@@ -69,14 +73,16 @@ def python_says(run, inputs):
 
 
 RUST = """mod gen;
-use gen::hto_rt::{Panel, Stream, Universe};
+use gen::hto_rt::{Bitemporal, Panel, Stream, Universe};
 fn ts(a: &str) -> Vec<i64> { a.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap()).collect() }
 fn st(t: Vec<i64>) -> Stream { let n = t.len(); Stream::from_vecs(t, (0..n).map(|i| i as f64).collect()) }
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let many: Panel = [("A".to_string(), st(vec![1, 2])), ("B".to_string(), st(ts(&a[4])))].into_iter().collect();
     let who: Universe = [("A".to_string(), vec![1000]), ("B".to_string(), ts(&a[5]))].into_iter().collect();
-    gen::run(&st(ts(&a[1])), &st(ts(&a[2])), &st(ts(&a[3])), &many, &who);
+    let e = ts(&a[6]);
+    let gdp = Bitemporal { known_ts: e.clone(), val: vec![1.0; e.len()], event_ts: e };
+    gen::run(&st(ts(&a[1])), &st(ts(&a[2])), &st(ts(&a[3])), &many, &who, &gdp);
 }
 """
 
@@ -95,19 +101,24 @@ static hto_rt::Stream st(std::vector<std::int64_t> t) {
 int main(int, char** a) {
   const hto_rt::Panel many{{"A", st({1, 2})}, {"B", st(ts(a[4]))}};
   const hto_rt::Universe who{{"A", {1000}}, {"B", ts(a[5])}};
-  try { hitherto_gen::run(st(ts(a[1])), st(ts(a[2])), st(ts(a[3])), many, who); }
+  const auto e = ts(a[6]);
+  const hto_rt::Bitemporal gdp{e, e, std::vector<double>(e.size(), 1.0)};
+  try { hitherto_gen::run(st(ts(a[1])), st(ts(a[2])), st(ts(a[3])), many, who, gdp); }
   catch (const std::invalid_argument& e) { std::fprintf(stderr, "%s\\n", e.what()); return 101; }
   // Unequal lengths would be read past the end, so they are refused too.
-  try { hitherto_gen::run({{1, 2}, {0.0}}, st({}), st({}), many, who); }
-  catch (const std::invalid_argument&) { return 0; }
-  std::fprintf(stderr, "a stream with 2 timestamps and 1 value was taken\\n");
-  return 1;
+  int taken = 0;
+  try { hitherto_gen::run({{1, 2}, {0.0}}, st({}), st({}), many, who, gdp); ++taken; }
+  catch (const std::invalid_argument&) {}
+  try { hitherto_gen::run(st({1}), st({}), st({}), many, who, {{1000, 2000}, {1000, 2000}, {0.0}}); ++taken; }
+  catch (const std::invalid_argument&) {}
+  if (taken) std::fprintf(stderr, "%d inputs with fewer values than timestamps were taken\\n", taken);
+  return taken;
 }
 """
 
 
 def binary_says(exe, inputs):
-    args = [",".join(str(t) for t in inputs[k]) for k in ("clock", "value", "grid", "many", "who")]
+    args = [",".join(str(t) for t in inputs[k]) for k in ("clock", "value", "grid", "many", "who", "gdp")]
     r = subprocess.run([exe] + args, capture_output=True, text=True)
     if r.returncode == 0:
         return None

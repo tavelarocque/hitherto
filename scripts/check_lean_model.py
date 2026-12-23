@@ -2,14 +2,14 @@
 """The Lean model of an operator and the Rust operator give the same answers.
 
 proofs/HithertoSoundness.lean proves things about `asofLoop`, `trailLoop` and
-`centreLoop`, `queueLoop`, `barLoop`, `alignLoop`, `seekLoop` and `scanLoop`,
-models of the loops of backward asof, of trailing and centred rolling, of the
-queue of trailing min and max, of bar, of the join inside paired, of the walk
-of across and top, and of expanding zscore and minmax and ewm in
-runtime/hto_rt.rs. Nothing in the proof reads the Rust, so a slip in copying
-the loop would leave a true theorem about the wrong program. This runs both on
-the same random cases: the definitions out of the proof file itself, through
-`lean --run`, and the runtime through rustc.
+`centreLoop`, `queueLoop`, `barLoop`, `alignLoop`, `seekLoop`, `replayLoop` and
+`scanLoop`, models of the loops of backward asof, of trailing and centred
+rolling, of the queue of trailing min and max, of bar, of the join inside
+paired, of the walk of across and top, of as_of, and of expanding zscore and
+minmax and ewm in runtime/hto_rt.rs. Nothing in the proof reads the Rust, so a
+slip in copying the loop would leave a true theorem about the wrong program.
+This runs both on the same random cases: the definitions out of the proof file
+itself, through `lean --run`, and the runtime through rustc.
 
 It is a test and not a proof: it covers the cases it draws. Half of them have
 stamps out of order, where the theorems say nothing but the two loops should
@@ -80,6 +80,12 @@ partial def main : IO Unit := do
       let best := ((vals.filterMap id).mergeSort (fun a b => a >= b)).take n.toNat!
       s!"{q.1}:{mem.length}:{mem.sum}:{best.sum}")
     IO.println ("= " ++ ",".intercalate out)
+  | ["as_of", _, clock, revs] =>
+    -- The runtime puts the revisions in order of publishing, and so does this.
+    let revs := (((revs.splitOn ",").filter (fun x => !x.isEmpty)).map (fun x => x.splitOn ":")).zipIdx.map
+      (fun r => ((r.1[0]!).toInt!, ((r.1[1]!).toInt!, (r.2 : Int))))
+    let revs := revs.mergeSort (fun a b => a.1 <= b.1)
+    IO.println (answer (Hitherto.replayLoop Hitherto.learn Hitherto.latest (ints clock) revs []))
   | ["align", _, left, right] =>
     let side := fun (v : Option Int) => match v with | some v => toString v | none => "-"
     let out := Hitherto.alignLoop (numbered (fun n => n) 0 (ints left)) (numbered (fun n => n) 0 (ints right))
@@ -153,6 +159,19 @@ fn main() {
             println!("= {}", said.join(","));
             continue;
         }
+        if a[0] == "as_of" {
+            let mut bt = hto_rt::Bitemporal { event_ts: vec![], known_ts: vec![], val: vec![] };
+            for (i, r) in a[3].split(',').filter(|x| !x.is_empty()).enumerate() {
+                let (known, event) = r.split_once(':').unwrap();
+                bt.known_ts.push(known.parse().unwrap());
+                bt.event_ts.push(event.parse().unwrap());
+                bt.val.push(i as f64);
+            }
+            let out = hto_rt::as_of(&stream(a[2], |_| 0.0), &bt);
+            let said: Vec<String> = out.val.iter().map(|v| if v.is_nan() { "-".to_string() } else { v.to_string() }).collect();
+            println!("= {}", said.join(","));
+            continue;
+        }
         if a[0] == "align" {
             let (ts, x, y) = hto_rt::align_for_check(&stream(a[2], |i| i as f64), &stream(a[3], |i| i as f64));
             let side = |v: f64| if v.is_nan() { "-".to_string() } else { v.to_string() };
@@ -210,8 +229,8 @@ fn main() {
 
 
 ONE_PASS = ("zscore", "minmax", "ewm mean", "ewm std")
-KINDS = ("asof", "trailing", "centred", "min", "max", "bar", "align", "panel") + ONE_PASS
-IN_ORDER = ("min", "max", "bar", "align", "panel") + ONE_PASS  # their odd cases are in order too, with equal stamps
+KINDS = ("asof", "trailing", "centred", "min", "max", "bar", "align", "panel", "as_of") + ONE_PASS
+IN_ORDER = ("min", "max", "bar", "align", "panel", "as_of") + ONE_PASS  # their odd cases are in order too, with equal stamps
 
 # The join inside `paired` is private to the runtime. The copy gets a way in.
 DOOR = """
@@ -252,6 +271,9 @@ def by_definition(kind, w, clock, rows):
     if kind in ("min", "max"):
         held = [[v for v, u in zip(clock, rows) if v != "x" and t - w < u <= t] for t in rows]
         return [(min if kind == "min" else max)(vs, default=None) for vs in held]
+    if kind == "as_of":
+        seen = [[(e, k, i) for i, (k, e) in enumerate(r.split(":") for r in rows) if int(k) <= t and int(e) <= t] for t in clock]
+        return [max(((int(e), int(k), i) for e, k, i in s), default=(0, 0, None))[2] for s in seen]
     if kind == "panel":
         vals = [{t: 2 ** (12 * k + i) for i, t in enumerate(ts)} for k, ts in enumerate(clock)]
         out = []
@@ -283,6 +305,10 @@ def main():
             rows = draw(rng, i % 2 == 0 or kind in IN_ORDER, kind != "asof" and i % 2 == 0)
             if kind == "bar":
                 clock = [max(rows, default=0) + rng.choice([0, 0, 1, 7, 30])]
+            elif kind == "as_of":
+                # Revisions in no order: published when, and about when.
+                clock, about = rows, draw(rng, False)
+                rows = ["%d:%d" % (e + rng.randint(-2, 9), e) for e in about]
             elif kind == "panel":
                 # Three symbols, each with its rows and the bars at which it is a member.
                 clock = [draw(rng, True, True) for _ in range(3)]
@@ -337,7 +363,7 @@ def main():
         print("no case out of order read the future, so the cases are too tame to test the loops there")
         return 1
     print(
-        "the Lean models of backward asof, trailing and centred rolling, the min and max queue, bar, the join of paired, the walk of across and top, expanding zscore and "
+        "the Lean models of backward asof, trailing and centred rolling, the min and max queue, bar, the join of paired, the walk of across and top, as_of, expanding zscore and "
         "minmax and ewm agree with runtime/hto_rt.rs on %d cases each, %d of them in order (only asof and the two "
         "rolling windows get others); out of order, both asofs read the future in %d"
         % (cases, (cases + 1) // 2, leaks)

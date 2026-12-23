@@ -728,7 +728,7 @@ def program(source, checked):
     lines.append("pub fn run(%s) -> Output {" % params)
     for name, nid in ir_prog.inputs:
         node = nodes_by_id[nid]
-        if node.kind in ("stream", "panel", "universe"):
+        if node.kind in ("stream", "panel", "universe", "bitemporal"):
             lines.append(
                 '    hto_rt::check_%s("%s", %s, %d_i64);' % (node.kind, name, _rs_ident(name), node.grid or 0)
             )

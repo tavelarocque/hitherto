@@ -73,6 +73,20 @@ pub fn check_universe(name: &str, u: &Universe, width: i64) {
     }
 }
 
+/// Revisions may come in any order: `as_of` sorts them. Their event times are
+/// on the declared grid, and the three columns are of one length.
+pub fn check_bitemporal(name: &str, b: &Bitemporal, width: i64) {
+    let n = b.event_ts.len();
+    if b.known_ts.len() != n || b.val.len() != n {
+        panic!("input `{}` has {} event times, {} known times and {} values", name, n, b.known_ts.len(), b.val.len());
+    }
+    if width > 0 {
+        if let Some(t) = b.event_ts.iter().find(|&&t| t.rem_euclid(width) != 0) {
+            panic!("input `{}` has the event time {}, not a whole multiple of its {} ns bar", name, t, width);
+        }
+    }
+}
+
 #[inline]
 fn ceil_div_mul(ts: i64, step: i64) -> i64 {
     // Ceiling multiple of positive `step` at or above `ts`

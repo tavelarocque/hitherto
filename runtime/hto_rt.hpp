@@ -115,6 +115,25 @@ struct Bitemporal {
   std::vector<double> val;
 };
 
+// Revisions may come in any order: `as_of` sorts them. Their event times are on
+// the declared grid, and the three columns are of one length.
+inline void check_bitemporal(const std::string& name, const Bitemporal& b, std::int64_t width) {
+  const std::size_t n = b.event_ts.size();
+  if (b.known_ts.size() != n || b.val.size() != n) {
+    throw std::invalid_argument("input `" + name + "` has " + std::to_string(n) + " event times, " +
+                                std::to_string(b.known_ts.size()) + " known times and " +
+                                std::to_string(b.val.size()) + " values");
+  }
+  if (width > 0) {
+    for (const std::int64_t t : b.event_ts) {
+      if (t % width != 0) {
+        throw std::invalid_argument("input `" + name + "` has the event time " + std::to_string(t) +
+                                    ", not a whole multiple of its " + std::to_string(width) + " ns bar");
+      }
+    }
+  }
+}
+
 inline std::int64_t ceil_div_mul(std::int64_t ts, std::int64_t step) noexcept {
   std::int64_t r = ts % step;
   if (r < 0) r += step;

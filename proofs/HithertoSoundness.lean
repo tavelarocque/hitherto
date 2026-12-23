@@ -1790,6 +1790,205 @@ theorem pointwise_choose {V : Type} (syms : List Sym)
   simp only [semChoose, hp]
 
 -- ---------------------------------------------------------------------------
+-- `as_of` in runtime/hto_rt.rs
+--
+-- A revision is a row stamped with the moment it was published, holding the moment it
+-- is about and a value. They are in order of publishing, which the runtime sorts them
+-- into first. That sort is not modelled.
+-- ---------------------------------------------------------------------------
+
+abbrev Revisions (V : Type) := Rows (Int × V)
+
+/-- One pass over a clock and over rows that are let in as the clock reaches them. -/
+def replayLoop {R S W : Type} (step : S -> Int × R -> S) (emit : Int -> S -> W) :
+    List Int -> Rows R -> S -> List W
+  | [], _, _ => []
+  | t :: ts, b, s =>
+    let s := (b.takeWhile (fun r => decide (r.1 <= t))).foldl step s
+    emit t s :: replayLoop step emit ts (b.dropWhile (fun r => decide (r.1 <= t))) s
+
+theorem replayLoop_spec {R S W : Type} (step : S -> Int × R -> S) (emit : Int -> S -> W)
+    (init : S) : ∀ (ts : List Int) (seen ahead : Rows R), ts.Pairwise (· <= ·) ->
+    SortedRows ahead -> (∀ t ∈ ts, upTo t seen = seen) ->
+    replayLoop step emit ts ahead (seen.foldl step init)
+      = ts.map (fun t => emit t ((upTo t (seen ++ ahead)).foldl step init)) := by
+  intro ts
+  induction ts with
+  | nil => intros; rfl
+  | cons t ts ih =>
+    intro seen ahead hts ha hup
+    have ht := List.pairwise_cons.mp hts
+    have e : upTo t (seen ++ ahead) = seen ++ upTo t ahead := by
+      have := hup t (by simp)
+      simp only [upTo, List.filter_append] at this ⊢
+      rw [this]
+    have drop : ahead.dropWhile (fun r => decide (r.1 <= t)) = after t ahead := dropOld_eq_after ha
+    have key := ih (seen ++ upTo t ahead) (after t ahead) ht.2 (sorted_after ha) ?_
+    · simp only [replayLoop, List.map_cons]
+      rw [takeWhile_eq_upTo ha, drop, ← List.foldl_append, key, e, List.append_assoc,
+        upTo_append_after ha]
+    · intro t' h'
+      have h1 := ht.1 t' h'
+      have h2 := hup t' (by simp [h'])
+      simp only [upTo, List.filter_append] at h2 ⊢
+      rw [h2, List.filter_filter]
+      congr 1
+      apply List.filter_congr
+      intro r _
+      by_cases h3 : r.1 <= t
+      · have : r.1 <= t' := by omega
+        simp [h3, this]
+      · simp [h3]
+
+/-- The runtime's map from a moment to the last value published about it, in order. -/
+def upsert {V : Type} (e : Int) (v : V) : Rows V -> Rows V
+  | [] => [(e, v)]
+  | r :: rest =>
+    if e < r.1 then (e, v) :: r :: rest
+    else if e = r.1 then (e, v) :: rest
+    else r :: upsert e v rest
+
+def learn {V : Type} (s : Rows V) (r : Int × (Int × V)) : Rows V := upsert r.2.1 r.2.2 s
+
+/-- `as_of` at `t`, from the revisions published by `t`: the last value published about
+    the latest moment at or before `t`. -/
+def asOfAt {V : Type} (t : Int) (b : Revisions V) : Option V := latest t ((upTo t b).foldl learn [])
+
+/-- The runtime's loop gives `asOfAt` at every tick. -/
+theorem asOfLoop_correct {V : Type} (clock : List Int) (b : Revisions V)
+    (hc : clock.Pairwise (· <= ·)) (hb : SortedRows b) :
+    replayLoop learn latest clock b [] = clock.map (fun t => asOfAt t b) := by
+  simpa [asOfAt] using replayLoop_spec learn latest [] clock [] b hc hb (by simp [upTo])
+
+theorem valueAt_upsert {V : Type} (e : Int) (v : V) (e' : Int) : ∀ s : Rows V,
+    valueAt e' (upsert e v s) = if e' = e then some v else valueAt e' s := by
+  intro s
+  induction s with
+  | nil => by_cases h : e' = e <;> simp [upsert, valueAt, h, eq_comm]
+  | cons r rest ih =>
+    unfold upsert
+    by_cases h1 : e < r.1
+    · by_cases h : e' = e
+      · simp [h1, valueAt, h]
+      · have : ¬ e = e' := fun x => h x.symm
+        simp [h1, valueAt, h, this]
+    · by_cases h2 : e = r.1
+      · by_cases h : e' = e
+        · simp [h2, valueAt, h]
+        · have h3 : ¬ r.1 = e' := by omega
+          have h4 : ¬ e' = r.1 := by omega
+          simp [h2, valueAt, h3, h4]
+      · simp only [h1, h2, ↓reduceIte]
+        by_cases h : r.1 = e'
+        · have : ¬ e' = e := by omega
+          simp [valueAt, h, this]
+        · have : valueAt e' (r :: upsert e v rest) = valueAt e' (upsert e v rest) := by
+            simp [valueAt, h]
+          rw [this, ih]
+          simp [valueAt, h]
+
+theorem mem_upsert {V : Type} {e : Int} {v : V} {q : Int × V} : ∀ {s : Rows V},
+    q ∈ upsert e v s -> q = (e, v) ∨ q ∈ s := by
+  intro s
+  induction s with
+  | nil => intro h; simpa [upsert] using h
+  | cons r rest ih =>
+    intro h
+    unfold upsert at h
+    split at h
+    · cases List.mem_cons.mp h with
+      | inl x => exact Or.inl x
+      | inr x => exact Or.inr x
+    · split at h
+      · cases List.mem_cons.mp h with
+        | inl x => exact Or.inl x
+        | inr x => exact Or.inr (by simp [x])
+      · cases List.mem_cons.mp h with
+        | inl x => exact Or.inr (by simp [x])
+        | inr x => exact (ih x).imp id (fun y => by simp [y])
+
+/-- The map stays in order, so the last row `latest` finds is the latest moment. -/
+theorem strict_upsert {V : Type} (e : Int) (v : V) : ∀ s : Rows V, StrictRows s ->
+    StrictRows (upsert e v s) := by
+  intro s
+  induction s with
+  | nil => intro _; simp [upsert, StrictRows]
+  | cons r rest ih =>
+    intro hs
+    have h := List.pairwise_cons.mp hs
+    unfold upsert
+    split
+    · next h1 =>
+      refine List.pairwise_cons.mpr ⟨fun q hq => ?_, hs⟩
+      cases List.mem_cons.mp hq with
+      | inl x => subst x; exact h1
+      | inr x => have := h.1 q x; simp only; omega
+    · split
+      · next h2 => exact List.pairwise_cons.mpr ⟨fun q hq => by have := h.1 q hq; simp only; omega, h.2⟩
+      · next h1 h2 =>
+        refine List.pairwise_cons.mpr ⟨fun q hq => ?_, ih h.2⟩
+        cases mem_upsert hq with
+        | inl x => subst x; simp only; omega
+        | inr x => exact h.1 q x
+
+theorem strict_learned {V : Type} (b : Revisions V) : StrictRows (b.foldl learn []) := by
+  have gen : ∀ (b : Revisions V) (s : Rows V), StrictRows s -> StrictRows (b.foldl learn s) := by
+    intro b
+    induction b with
+    | nil => intro s h; exact h
+    | cons r rest ih => intro s h; exact ih _ (strict_upsert _ _ s h)
+  exact gen b [] List.Pairwise.nil
+
+/-- After the revisions `b`, the map holds for each moment the last value published about it. -/
+theorem learned {V : Type} (e : Int) : ∀ (b : Revisions V) (s : Rows V),
+    valueAt e (b.foldl learn s)
+      = ((b.filter (fun r => decide (r.2.1 = e))).getLast?.map (·.2.2)).or (valueAt e s) := by
+  intro b
+  induction b with
+  | nil => intro s; simp
+  | cons r rest ih =>
+    intro s
+    rw [List.foldl_cons, ih, learn, valueAt_upsert]
+    by_cases h : r.2.1 = e
+    · simp only [h, ↓reduceIte, decide_true, List.filter_cons, List.getLast?_cons]
+      cases (rest.filter (fun r => decide (r.2.1 = e))).getLast? <;> simp
+    · have : ¬ e = r.2.1 := fun x => h x.symm
+      simp [h, this]
+
+/-- `as_of` as a stream. -/
+def semAsOf {V : Type} (b : Revisions V) (c : Stream V) : Stream V :=
+  fun t => (c t).bind (fun _ => asOfAt t b)
+
+/-- The rule of the checker: the later of the clock's lag and zero. -/
+theorem sound_semAsOf {T : Int} {l : Lag} {V : Type} {c1 c2 : Stream V} {b1 b2 : Revisions V}
+    (hc : StreamAgree T l c1 c2) (hb : upTo T b1 = upTo T b2) :
+    StreamAgree T (lagMax l (Lag.finite 0)) (semAsOf b1 c1) (semAsOf b2 c2) := by
+  intro t hk
+  have h0 : KnownBy T (Lag.finite 0) t := knownBy_mono (lagLe_max_right l _) hk
+  have ht : t <= T := by simpa [KnownBy] using h0
+  have cut : ∀ b : Revisions V, upTo t b = upTo t (upTo T b) := by
+    intro b
+    unfold upTo
+    rw [List.filter_filter]
+    apply List.filter_congr
+    intro r _
+    by_cases h1 : r.1 <= t
+    · have : r.1 <= T := by omega
+      simp [h1, this]
+    · simp [h1]
+  unfold semAsOf asOfAt
+  rw [hc t (knownBy_mono (lagLe_max_left l _) hk), cut b1, cut b2, hb]
+
+/-- The rule it replaced, the clock's lag alone, is wrong. The clock was moved five later,
+    so its row at 12 is known by 7. A revision published at 12 is not, and shows there. -/
+theorem as_of_clock_lag_leaks : ∃ (c : Stream Nat) (b1 b2 : Revisions Nat),
+    upTo 7 b1 = upTo 7 b2 ∧
+    ¬ StreamAgree 7 (Lag.finite (-5)) (semAsOf b1 c) (semAsOf b2 c) := by
+  refine ⟨fun _ => some 0, [(1, (0, 100))], [(1, (0, 100)), (12, (0, 999))], by decide, ?_⟩
+  intro h
+  exact absurd (h 12 (by simp [KnownBy])) (by decide)
+
+-- ---------------------------------------------------------------------------
 -- Whole programs, with nothing assumed about an operator
 --
 -- `Expr` takes any function that comes with a proof of its reach. `Prog` has only
@@ -1888,6 +2087,8 @@ inductive Prog (V : Type) : Kind -> Type 1 where
   | each2    : Op2 V -> Prog V .panel -> Prog V .panel -> Prog V .panel
   | beside   : Op2 V -> Prog V .panel -> Prog V .stream -> Prog V .panel
   | besideL  : Op2 V -> Prog V .stream -> Prog V .panel -> Prog V .panel
+  | asOf     : Nat -> Prog V .stream -> Prog V .stream
+  | asOfEach : Nat -> Prog V .panel -> Prog V .panel
   | across   : (List (Sym × Option V) -> V) -> Prog V .panel -> Prog V .universe -> Prog V .stream
   | acrossP  : (List (Sym × Option V) -> Sym -> V) -> Prog V .panel -> Prog V .universe -> Prog V .panel
   | present  : Prog V .panel -> Prog V .universe
@@ -1906,22 +2107,25 @@ def Agree (T : Int) (l : Lag) {V : Type} : (k : Kind) -> Den V k -> Den V k -> P
   | .panel => PanelAgree T l
   | .universe => UniverseAgree T l
 
-/-- What a program computes. `grid` holds every stamp a row may have, `syms` every symbol. -/
-def run {V : Type} (grid : List Int) (syms : List Sym) (ρ : (k : Kind) -> Nat -> Den V k) :
-    {k : Kind} -> Prog V k -> Den V k
+/-- What a program computes. `grid` holds every stamp a row may have, `syms` every symbol,
+    and `β` the revisions of each `Bitemporal` input. -/
+def run {V : Type} (grid : List Int) (syms : List Sym) (ρ : (k : Kind) -> Nat -> Den V k)
+    (β : Nat -> Revisions V) : {k : Kind} -> Prog V k -> Den V k
   | _, .input k x => ρ k x
-  | _, .op1 op e => op.run grid (run grid syms ρ e)
-  | _, .each op e => fun s => op.run grid (run grid syms ρ e s)
-  | _, .op2 op a b => op.run grid (run grid syms ρ a) (run grid syms ρ b)
-  | _, .each2 op a b => fun s => op.run grid (run grid syms ρ a s) (run grid syms ρ b s)
-  | _, .beside op a b => fun s => op.run grid (run grid syms ρ a s) (run grid syms ρ b)
-  | _, .besideL op a b => fun s => op.run grid (run grid syms ρ a) (run grid syms ρ b s)
-  | _, .across agg p u => semAcrossStream syms agg (run grid syms ρ p) (run grid syms ρ u)
-  | _, .acrossP agg p u => semAcrossPanel syms agg (run grid syms ρ p) (run grid syms ρ u)
-  | _, .present p => semPresent (run grid syms ρ p)
-  | _, .choose pick p => semChoose syms pick (run grid syms ρ p)
-  | _, .moveU d u => semMoveUniverse d (run grid syms ρ u)
-  | _, .ever F p => F (run grid syms ρ p)
+  | _, .op1 op e => op.run grid (run grid syms ρ β e)
+  | _, .each op e => fun s => op.run grid (run grid syms ρ β e s)
+  | _, .op2 op a b => op.run grid (run grid syms ρ β a) (run grid syms ρ β b)
+  | _, .each2 op a b => fun s => op.run grid (run grid syms ρ β a s) (run grid syms ρ β b s)
+  | _, .beside op a b => fun s => op.run grid (run grid syms ρ β a s) (run grid syms ρ β b)
+  | _, .besideL op a b => fun s => op.run grid (run grid syms ρ β a) (run grid syms ρ β b s)
+  | _, .asOf x e => semAsOf (β x) (run grid syms ρ β e)
+  | _, .asOfEach x e => fun s => semAsOf (β x) (run grid syms ρ β e s)
+  | _, .across agg p u => semAcrossStream syms agg (run grid syms ρ β p) (run grid syms ρ β u)
+  | _, .acrossP agg p u => semAcrossPanel syms agg (run grid syms ρ β p) (run grid syms ρ β u)
+  | _, .present p => semPresent (run grid syms ρ β p)
+  | _, .choose pick p => semChoose syms pick (run grid syms ρ β p)
+  | _, .moveU d u => semMoveUniverse d (run grid syms ρ β u)
+  | _, .ever F p => F (run grid syms ρ β p)
 
 /-- The lag the checker works out. -/
 def lagOf {V : Type} (Γ : Kind -> Nat -> Lag) : {k : Kind} -> Prog V k -> Lag
@@ -1932,6 +2136,8 @@ def lagOf {V : Type} (Γ : Kind -> Nat -> Lag) : {k : Kind} -> Prog V k -> Lag
   | _, .each2 op a b => op.lag (lagOf Γ a) (lagOf Γ b)
   | _, .beside op a b => op.lag (lagOf Γ a) (lagOf Γ b)
   | _, .besideL op a b => op.lag (lagOf Γ a) (lagOf Γ b)
+  | _, .asOf _ e => lagMax (lagOf Γ e) (Lag.finite 0)
+  | _, .asOfEach _ e => lagMax (lagOf Γ e) (Lag.finite 0)
   | _, .across _ p u => lagMax (lagOf Γ p) (lagOf Γ u)
   | _, .acrossP _ p u => lagMax (lagOf Γ p) (lagOf Γ u)
   | _, .present p => lagOf Γ p
@@ -1940,9 +2146,10 @@ def lagOf {V : Type} (Γ : Kind -> Nat -> Lag) : {k : Kind} -> Prog V k -> Lag
   | _, .ever _ _ => Lag.future
 
 theorem run_sound {V : Type} {T : Int} {Γ : Kind -> Nat -> Lag}
-    {ρ1 ρ2 : (k : Kind) -> Nat -> Den V k} (grid : List Int) (syms : List Sym)
-    (henv : ∀ k x, Agree T (Γ k x) k (ρ1 k x) (ρ2 k x)) {k : Kind} (p : Prog V k) :
-    Agree T (lagOf Γ p) k (run grid syms ρ1 p) (run grid syms ρ2 p) := by
+    {ρ1 ρ2 : (k : Kind) -> Nat -> Den V k} {β1 β2 : Nat -> Revisions V} (grid : List Int) (syms : List Sym)
+    (henv : ∀ k x, Agree T (Γ k x) k (ρ1 k x) (ρ2 k x))
+    (hrev : ∀ x, upTo T (β1 x) = upTo T (β2 x)) {k : Kind} (p : Prog V k) :
+    Agree T (lagOf Γ p) k (run grid syms ρ1 β1 p) (run grid syms ρ2 β2 p) := by
   induction p with
   | input k x => exact henv k x
   | op1 op e ih => exact op.sound grid ih
@@ -1951,6 +2158,8 @@ theorem run_sound {V : Type} {T : Int} {Γ : Kind -> Nat -> Lag}
   | each2 op a b iha ihb => exact fun s => op.sound grid (iha s) (ihb s)
   | beside op a b iha ihb => exact fun s => op.sound grid (iha s) ihb
   | besideL op a b iha ihb => exact fun s => op.sound grid iha (ihb s)
+  | asOf x e ih => exact sound_semAsOf ih (hrev x)
+  | asOfEach x e ih => exact fun s => sound_semAsOf (ih s) (hrev x)
   | across agg p u ihp ihu => exact sound_across_stream _ (pointwise_acrossStream syms agg) ihp ihu
   | acrossP agg p u ihp ihu => exact sound_across_panel _ (pointwise_acrossPanel syms agg) ihp ihu
   | present p ih => exact sound_present ih
@@ -1961,19 +2170,21 @@ theorem run_sound {V : Type} {T : Int} {Γ : Kind -> Nat -> Lag}
 /-- A feature, a program that gives a stream with a lag of zero or less, is the same at
     every `t <= T` on any two samples that agree on what is known by `T`. -/
 theorem program_noninterference {V : Type} {T : Int} {Γ : Kind -> Nat -> Lag}
-    {ρ1 ρ2 : (k : Kind) -> Nat -> Den V k} (grid : List Int) (syms : List Sym)
+    {ρ1 ρ2 : (k : Kind) -> Nat -> Den V k} {β1 β2 : Nat -> Revisions V} (grid : List Int) (syms : List Sym)
     (p : Prog V .stream) (hfeat : lagLe (lagOf Γ p) (Lag.finite 0))
-    (henv : ∀ k x, Agree T (Γ k x) k (ρ1 k x) (ρ2 k x)) :
-    ∀ t : Int, t <= T -> run grid syms ρ1 p t = run grid syms ρ2 p t :=
-  fun t ht => run_sound grid syms henv p t (knownBy_zero hfeat ht)
+    (henv : ∀ k x, Agree T (Γ k x) k (ρ1 k x) (ρ2 k x))
+    (hrev : ∀ x, upTo T (β1 x) = upTo T (β2 x)) :
+    ∀ t : Int, t <= T -> run grid syms ρ1 β1 p t = run grid syms ρ2 β2 p t :=
+  fun t ht => run_sound grid syms henv hrev p t (knownBy_zero hfeat ht)
 
 /-- The same for a feature that is a panel. -/
 theorem panel_noninterference {V : Type} {T : Int} {Γ : Kind -> Nat -> Lag}
-    {ρ1 ρ2 : (k : Kind) -> Nat -> Den V k} (grid : List Int) (syms : List Sym)
+    {ρ1 ρ2 : (k : Kind) -> Nat -> Den V k} {β1 β2 : Nat -> Revisions V} (grid : List Int) (syms : List Sym)
     (p : Prog V .panel) (hfeat : lagLe (lagOf Γ p) (Lag.finite 0))
-    (henv : ∀ k x, Agree T (Γ k x) k (ρ1 k x) (ρ2 k x)) :
-    ∀ (s : Sym) (t : Int), t <= T -> run grid syms ρ1 p s t = run grid syms ρ2 p s t :=
-  fun s t ht => run_sound grid syms henv p s t (knownBy_zero hfeat ht)
+    (henv : ∀ k x, Agree T (Γ k x) k (ρ1 k x) (ρ2 k x))
+    (hrev : ∀ x, upTo T (β1 x) = upTo T (β2 x)) :
+    ∀ (s : Sym) (t : Int), t <= T -> run grid syms ρ1 β1 p s t = run grid syms ρ2 β2 p s t :=
+  fun s t ht => run_sound grid syms henv hrev p s t (knownBy_zero hfeat ht)
 
 /-- `across(bar(p, w, last), present(bar(p, w, last)), agg)` with an input of lag zero is a
     feature, and with the centred window of `rolling` before it, it is not. -/

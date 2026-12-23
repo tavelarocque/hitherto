@@ -1706,6 +1706,13 @@ inline Stream as_of(const Stream& clock, const Bitemporal& bt) {
   return out;
 }
 
+// The last event time of a Bitemporal: where the rows of its
+// `latest_revision` stop.
+inline std::optional<std::int64_t> last_event(const Bitemporal& bt) {
+  if (bt.event_ts.empty()) return std::nullopt;
+  return *std::max_element(bt.event_ts.begin(), bt.event_ts.end());
+}
+
 inline Stream latest_revision(const Bitemporal& bt) {
   std::map<std::int64_t, std::pair<std::int64_t, double>> by_event;
   for (std::size_t i = 0; i < bt.event_ts.size(); ++i) {
@@ -1855,7 +1862,10 @@ inline Stream where_stream(const Stream& cond, const Stream& a, const Stream& b)
 // stream among the three arguments, then the three are lined up on every
 // time any of them has, a missing value where one has no row. A panel is
 // taken symbol by symbol over the symbols of all its panels, an empty
-// stream standing in for a symbol a panel does not have.
+// stream standing in for a symbol a panel does not have. A stream beside a
+// panel is cut to start at the symbol's first row in any of the panels, as in
+// `pair_ps`: rows from before it would exist only because the symbol turns up
+// later.
 struct Arg {
   const Stream* s = nullptr;  // null for a number
   double num = kNaN;
@@ -1902,9 +1912,21 @@ inline Panel ternary_panel(const Arg (&args)[3], Stream (*f)(const Arg (&)[3])) 
   const Stream empty;
   Panel out;
   for (const std::string& k : keys) {
+    const Stream* first = &empty;
+    for (const Arg& a : args) {
+      if (!a.p) continue;
+      auto it = a.p->find(k);
+      if (it == a.p->end() || it->second.is_empty()) continue;
+      if (first->is_empty() || it->second.ts.front() < first->ts.front()) first = &it->second;
+    }
     Arg sym[3];
+    Stream cut[3];
     for (int i = 0; i < 3; ++i) {
       sym[i] = args[i];
+      if (args[i].s) {
+        cut[i] = since(*args[i].s, *first);
+        sym[i].s = &cut[i];
+      }
       if (args[i].p) {
         auto it = args[i].p->find(k);
         sym[i].p = nullptr;

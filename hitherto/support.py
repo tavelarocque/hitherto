@@ -10,7 +10,7 @@ through generating code.
 from . import checker, lexer, parser
 
 # backend -> the functions it does not compile yet
-NOT_YET = {}
+NOT_YET = {"polars": ("as_of", "latest_revision")}
 
 
 def _calls(node):

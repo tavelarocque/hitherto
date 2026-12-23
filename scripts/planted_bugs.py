@@ -2686,6 +2686,49 @@ BUGS = [
         'b.event_ts.iter().find(|&&t| t.rem_euclid(width) != 0)',
         'b.event_ts.iter().find(|&&t| t.rem_euclid(width) > width)',
     ),
+    # --- a stock that lists later, beside a stream in where and clip (docs/57) ---
+    (
+        'pandas `where` and `clip` give a symbol rows from before it lists',
+        'runtime/hto_rt.py',
+        '(s[s.index >= min(firsts)] if firsts else s.iloc[0:0]) if isinstance(a, pd.Series) else s',
+        's',
+    ),
+    (
+        'Polars `where` and `clip` give a symbol rows from before it lists',
+        'runtime/hto_rt_polars.py',
+        '(s.filter(pl.col("ts") >= min(firsts)) if firsts else _empty_stream()) if isinstance(a, pl.DataFrame) else s',
+        's',
+    ),
+    (
+        'Rust `where` and `clip` give a symbol rows from before it lists',
+        'runtime/hto_rt.rs',
+        'if let PArg::Ser(s) = a { since(s, first) } else',
+        'if let PArg::Ser(s) = a { let _ = first; (*s).clone() } else',
+    ),
+    (
+        'C++20 `where` and `clip` give a symbol rows from before it lists',
+        'runtime/hto_rt.hpp',
+        'cut[i] = since(*args[i].s, *first);',
+        'cut[i] = *args[i].s;',
+    ),
+    (
+        'C++20 cuts a stream at the latest first row of the panels, not the earliest',
+        'runtime/hto_rt.hpp',
+        'it->second.ts.front() < first->ts.front()) first',
+        'it->second.ts.front() > first->ts.front()) first',
+    ),
+    (
+        'pandas bars over latest_revision stop at the end of the sample',
+        'hitherto/emit.py',
+        'BITEMPORAL: ("revised", name)}',
+        'BITEMPORAL: ("sample",)}',
+    ),
+    (
+        'ewm divides by a weight that has gone to zero',
+        'runtime/hto_rt.py',
+        'denom = w - (w2 / w) if w > 0.0 else 0.0',
+        'denom = w - (w2 / w)',
+    ),
     # --- every operator in Rust and C++20, where/clip mixes, names, same-source nodes ---
     (
         'Rust centred window closed on the left',
@@ -4557,6 +4600,8 @@ raise SystemExit(0 if total != -1.3229999999999986 else 1)
 """
 
 # Every check is run for every bug, so the output shows which ones can see it.
+# OCaml has no Bitemporal to differ from.
+BITEMPORAL_CHECK = ("bitemporal", [sys.executable, "scripts/check_bitemporal.py"])
 CHECKS = [
     ("expect tests", ["dune", "test"]),
     ("lexer differential", [sys.executable, "scripts/diff_lexer.py", "1000", "0"]),
@@ -4564,7 +4609,8 @@ CHECKS = [
     ("checker differential", [sys.executable, "scripts/diff_check.py", "1000", "0"]),
     ("generated code", [sys.executable, "scripts/diff_emit.py", "300", "0"]),
     ("generator differential", [sys.executable, "scripts/diff_gen.py", "1000", "0"]),
-    ("bitemporal", [sys.executable, "scripts/check_bitemporal.py"]),  # OCaml has no Bitemporal to differ from
+    BITEMPORAL_CHECK,
+    ("random leaks", [sys.executable, "scripts/check_random_leaks.py", "300", "0"]),  # nor most of what this draws
 ]
 
 
@@ -4615,7 +4661,7 @@ def try_bug(work, bug):
         elif rel in BASELINE_FILES:
             checks = [BASELINE_CHECK]
         elif rel in GEN_FILES:
-            checks = [GEN_CHECK]
+            checks = [GEN_CHECK, BITEMPORAL_CHECK]
         elif rel in LEAK_FILES:
             checks = [LEAK_CHECK]
         elif rel in PACKAGE_FILES:

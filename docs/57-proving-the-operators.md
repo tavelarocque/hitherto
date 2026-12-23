@@ -91,6 +91,25 @@ The lag is now the later of the clock's and zero, and the program is refused, wi
 
 The loop is modelled too. It lets revisions in as the clock reaches them, keeps the last value published about each moment, and reads the latest moment at or before the tick. `asOfLoop_correct`, `learned` and `strict_learned` say so. The sort that puts revisions in order of publishing first is not modelled.
 
+## Random programs over everything, and a second leak
+
+Both leaks so far were in parts of the language that no random test reached. `scripts/diff_emit.py` draws random programs that both compilers take, and the OCaml compiler has no `Bitemporal`, `as_of`, `where`, `clip`, comparison, `ewm` or function. `scripts/check_random_leaks.py` draws from everything the Python compiler takes, with lags above and below zero on the inputs and a `shift` or a `lead` at any place. Each output is held to the lag the checker gave it, on data that agree up to a cut and differ after it.
+
+The fifth program it wrote found another leak, in the runtimes this time and not in the type system. `where` and `clip` with a stream beside a panel gave every symbol the stream's rows from the first one on, also from before the symbol had any row of its own. In this program a stock that first trades at 4 s changed the count at 1 s from 1 to 2:
+
+```
+input a : Stream[bar 1s, lag 0s]
+input p : Panel[bar 1s, lag 0s]
+let w = where(1, a, p)
+feature n = across(w, present(w), count)
+```
+
+That is survivorship bias, in a program accepted as a feature. `a + p` had always cut the stream to start at the symbol's first row, and `where` and `clip` now do the same in pandas, Polars, Rust and C++20. The live engines and OCaml refuse such a mix, so they had nothing to fix. `check_native_operators.py` had compared 272 mixes across the backends and passed, because every backend was wrong in the same way and a comparison cannot see that. One of its stocks now lists half way through.
+
+Two faults that were not leaks came up as well. `ewm(..., std)` stopped with a division by zero in the Python runtimes when a gap was so long against the halflife that every weight had gone to zero; Rust and C++20 already gave a missing value there. And a bar over `latest_revision` could stop with an error, or not compile for a panel, when a revision was about a moment after the last row of the sample. Such bars now run to the last event time.
+
+With those fixed, 3,000 programs under seeds 1 and 2 showed no more, on 6,802,014 output rows. To see that the test can find a leak, nine lag rules in the checker were weakened one at a time: the centred windows, the start-stamped bar, `asof` in both directions, the full-sample scales, `latest_revision`, comparisons and `where`. It caught all nine. A random test finds what it happens to draw, so this is evidence and not a proof.
+
 ## Whole programs
 
 The soundness theorem took operators as functions that come with a proof of their reach. `Prog` is a program built only from the operators above, over streams, panels and universes, where an operator on streams works on a panel symbol by symbol. `program_noninterference` is the theorem for a feature that is a stream and `panel_noninterference` for one that is a panel: if the lag the checker works out is zero or less, two samples that agree on what is known by `T` give the same output at every moment up to `T`. No condition on an operator is left among their hypotheses. What is left:

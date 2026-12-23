@@ -116,6 +116,31 @@ def check_point_in_time_and_changed_future():
     assert out_p["features"]["macro_pan"]["MSFT"].tolist() == [2.0, 2.5, 3.1]
 
 
+def check_bars_over_the_latest_revision():
+    """The rows of latest_revision are event times, and the last may lie after
+    the last row of any stream. Bars over them run that far, for a stream made
+    from them and for a panel."""
+    base = pd.Timestamp("2026-01-05 14:00:00", tz="UTC")
+
+    def at(*seconds):
+        return pd.DatetimeIndex([base + pd.Timedelta(s, unit="s") for s in seconds])
+
+    a = pd.Series([1.0, 1.0], index=at(1, 3))
+    gdp = pd.DataFrame({"event_ts": at(1, 2, 9), "known_ts": at(1, 5, 20), "value": [1.0, 2.0, 3.0]})
+    prog = hitherto.compile(
+        "input a : Stream[event, lag 0ms]\ninput p : Panel[event, lag 0ms]\ninput gdp : Bitemporal[event]\n"
+        "let last = latest_revision(gdp)\n"
+        "label alone = bar(last, 2s, count)\nlabel both = bar(shift(last, 1s) + a, 2s, count)\n"
+        "label panel = bar(asof(last, p), 2s, count)\nlabel own = bar(a, 2s, count)\n",
+        name="revised_bars.hto",
+    )
+    out = prog.run(a=a, p={"A": a}, gdp=gdp)["labels"]
+    assert out["alone"].tolist() == [2, 0, 0, 0, 1] and out["alone"].index[-1] == at(10)[0], out["alone"]
+    assert out["both"].tolist() == [0, 1, 0, 0, 0] and out["both"].index[-1] == at(10)[0], out["both"]
+    assert out["panel"]["A"].tolist() == [2, 0, 0, 0, 1], out["panel"]["A"]
+    assert out["own"].tolist() == [1, 1], out["own"]
+
+
 def check_a_clock_moved_later():
     """A clock shifted later is known early, but a revision is not. as_of on it
     has a lag of zero, so a lead after it reads the future and is refused."""
@@ -156,6 +181,7 @@ def main():
     check_restatement_refusals()
     check_point_in_time_and_changed_future()
     check_a_clock_moved_later()
+    check_bars_over_the_latest_revision()
     print(
         "hitherto Bitemporal verified: direct use & arithmetic refused (restatement bias), "
         "latest_revision refused in feature and allowed in label, as_of(clock, bitemp) point-in-time "

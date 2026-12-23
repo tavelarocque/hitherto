@@ -125,7 +125,7 @@ class _Builder:
             v, k = self.build_expr(args[0])
             # Every stream's bars, like a panel's, run on through quiet time
             # to their reach, once that time has passed (docs/53).
-            bound = emit.bound_of(self.env, args[0])
+            bound = emit.from_sample(emit.bound_of(self.env, args[0]))
             reach = "None" if not bound else "lambda e: " + ir.render_reach(
                 bound, "e",
                 lambda t, by: "(%s + %d)" % (t, by),

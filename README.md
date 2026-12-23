@@ -376,6 +376,7 @@ python3 scripts/check_cpp_live.py   # live watermarks, top and across in C++20 (
 python3 scripts/check_rust_live.py  # live watermarks, top and across in Rust (needs rustc)
 python3 scripts/check_late_rows.py  # late rows in live mode, against a model of the buffer
 python3 scripts/check_native_operators.py  # every operator in Rust and C++20, where/clip mixes everywhere (needs rustc)
+python3 scripts/check_random_leaks.py  # random programs over every operator and input kind: none may see the future sooner than its lag says
 python3 scripts/check_input_order.py  # inputs out of order or off their grid are refused by pandas, Rust and C++20
 python3 scripts/check_lean_model.py  # the Lean models of the stream operators against the Rust runtime on random cases (needs lean and rustc)
 python3 scripts/check_names.py      # keywords and generated names as inputs, numbers and features, in every backend
@@ -500,6 +501,7 @@ scripts/check_late_rows.py  late rows held up to a lateness in live mode, agains
 scripts/check_itch_day_live.py  a raw ITCH day through itchbook's book into a C++20 live engine for every symbol, against the exports and pandas
 scripts/check_native_operators.py  every operator in Rust and C++20 against pandas, and where/clip with every
                       mix of numbers, streams and panels in Rust, C++20, Polars and the Python streaming backend
+scripts/check_random_leaks.py  random programs over every operator and input kind, on data that differ after a cut
 scripts/check_input_order.py  inputs out of order, off their grid or of unequal lengths, refused by pandas, Rust and C++20
 scripts/check_lean_model.py  the Lean models of the stream operators and runtime/hto_rt.rs on the same random cases
 scripts/check_antt.py  the mathematics of the Rattle draft of asof, with AnTT (needs a build of it; not in CI)
@@ -574,7 +576,7 @@ LICENSE               MIT
 | `54-robots-latency-is-a-lag.md` | A robot policy's inputs declared with their delays, two refused robot programs, the changed-future test with latency, `hitherto.robot.check_delta_timestamps` for LeRobot frame offsets and `audit_lerobot` for a dataset's timing, run on 51 simulated teleoperation datasets |
 | `55-robots-policy-configs.md` | The frame offsets LeRobot's training script builds from a policy's config, modelled for 18 of LeRobot 0.7.1's 31 policy types and checked against LeRobot's own code; every one of them reads its cameras and state at the current frame, so any input latency leaks; `scripts/check_policy_config.py` checks a policy's config.json before training |
 | `56-robots-train-on-aligned-data.md` | Training stock LeRobot on latency-correct data: an aligned copy pairs each action with observations d frames older; `hitherto.robot.audit_aligned` and `scripts/audit_aligned.py` check what a copy actually pairs and its metadata, and `scripts/lerobot_check_aligned.py` confirms it through LeRobot's own loader |
-| `57-proving-the-operators.md` | The loops of the Rust runtime for backward `asof`, `rolling`, trailing `min` and `max`, `bar`, expanding `zscore` and `minmax`, `ewm`, the join of `paired` the walk of `across` and `top` and `as_of`, modelled in Lean and proved to look no further than their rules say; look-ahead freedom for whole programs built from them with nothing assumed about an operator; a check that runs the models against the Rust; a fault the first model showed, Rust and C++20 programs that took inputs out of order, where `asof` read the future; a leak the compiler accepted, `as_of` on a clock moved later, found by asking for the theorem and now refused; and a draft contract for `asof` in Rattle, its mathematics checked and its program not |
+| `57-proving-the-operators.md` | The loops of the Rust runtime for backward `asof`, `rolling`, trailing `min` and `max`, `bar`, expanding `zscore` and `minmax`, `ewm`, the join of `paired` the walk of `across` and `top` and `as_of`, modelled in Lean and proved to look no further than their rules say; look-ahead freedom for whole programs built from them with nothing assumed about an operator; a check that runs the models against the Rust; a fault the first model showed, Rust and C++20 programs that took inputs out of order, where `asof` read the future; a leak the compiler accepted, `as_of` on a clock moved later, found by asking for the theorem and now refused; a second one in `where` and `clip` on panels, found by random programs; and a draft contract for `asof` in Rattle, its mathematics checked and its program not |
 
 ## Licence
 

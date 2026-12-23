@@ -1703,6 +1703,12 @@ pub fn as_of(clock: &Stream, bt: &Bitemporal) -> Stream {
     Stream { ts: clock.ts.clone(), val: out }
 }
 
+/// The last event time of a Bitemporal: where the rows of its
+/// `latest_revision` stop.
+pub fn last_event(bt: &Bitemporal) -> Option<i64> {
+    bt.event_ts.iter().copied().max()
+}
+
 pub fn latest_revision(bt: &Bitemporal) -> Stream {
     let mut by_event: BTreeMap<i64, (i64, f64)> = BTreeMap::new();
     for i in 0..bt.event_ts.len() {
@@ -1843,7 +1849,10 @@ pub fn where_stream(cond: &Stream, a: &Stream, b: &Stream) -> Stream {
 // stream among the three arguments, then the three are lined up on every
 // time any of them has, a missing value where one has no row. A panel is
 // taken symbol by symbol over the symbols of all its panels, an empty
-// stream standing in for a symbol a panel does not have.
+// stream standing in for a symbol a panel does not have. A stream beside a
+// panel is cut to start at the symbol's first row in any of the panels, as in
+// `pair_ps`: rows from before it would exist only because the symbol turns up
+// later.
 #[derive(Clone, Copy)]
 pub enum Arg<'a> {
     Num(f64),
@@ -1899,11 +1908,20 @@ pub fn ternary_panel(args: [PArg; 3], f: fn([Arg; 3]) -> Stream) -> Panel {
     let empty = Stream::empty();
     let mut out = Panel::new();
     for k in keys {
+        let first = args
+            .iter()
+            .filter_map(|a| if let PArg::Pan(p) = a { p.get(k).filter(|s| !s.is_empty()) } else { None })
+            .min_by_key(|s| s.ts[0])
+            .unwrap_or(&empty);
+        let cut: Vec<Stream> = args
+            .iter()
+            .map(|a| if let PArg::Ser(s) = a { since(s, first) } else { Stream::empty() })
+            .collect();
         let mut sym = [Arg::Num(f64::NAN); 3];
         for i in 0..3 {
             sym[i] = match args[i] {
                 PArg::Num(v) => Arg::Num(v),
-                PArg::Ser(s) => Arg::Ser(s),
+                PArg::Ser(_) => Arg::Ser(&cut[i]),
                 PArg::Pan(p) => Arg::Ser(p.get(k).unwrap_or(&empty)),
             };
         }

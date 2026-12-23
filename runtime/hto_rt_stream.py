@@ -800,7 +800,7 @@ class EwmNode(Node):
                 if self._lo == self._hi:
                     out = 0.0
                 else:
-                    denom = self._w - (self._w2 / self._w)
+                    denom = self._w - (self._w2 / self._w) if self._w > 0.0 else 0.0  # after a long gap every weight can be 0
                     out = math.sqrt(max(0.0, self._m2 / denom)) if denom > 0.0 else NAN
         self._emit(ts_ns, out)
 

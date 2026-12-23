@@ -96,11 +96,14 @@ def _reach(nodes_by_id, nid, end):
         lambda t, by: "hto_rt::reach_moved(%s, %s)" % (t, _i64(by)),
         lambda t, w, at_start: "hto_rt::reach_barred(%s, %s, %s)" % (t, _i64(w), "true" if at_start else "false"),
         lambda ts: "hto_rt::reach_latest({%s})" % ", ".join(ts),
+        lambda i: "hto_rt::last_event(%s)" % _var(i),
     )
 
 
 def _bars_reach(nodes):
-    return any(n.op == "bar" and ir.reach_of({m.id: m for m in nodes}, n.args[0]) for n in nodes)
+    """Whether any bar needs the end of the sample."""
+    by_id = {m.id: m for m in nodes}
+    return any(n.op == "bar" and emit.from_sample(ir.reach_of(by_id, n.args[0])) for n in nodes)
 
 def _emit_ternary_any(dst, fn, nodes):
     """`where` or `clip` with a mix of numbers, streams and panels the fast

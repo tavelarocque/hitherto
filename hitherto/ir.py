@@ -346,15 +346,16 @@ def _attr_dict(node):
 
 # How far the rows of a node can reach: emit.bound_of, on IR nodes. A
 # list of reaches, each ("sample",) for the end of the sample, ("moved",
-# r, by) for r moved later by `by` ns, or ("barred", r, width, at_start)
-# for the stamp of the bar that holds r. An empty list means no rows to
+# r, by) for r moved later by `by` ns, ("barred", r, width, at_start) for
+# the stamp of the bar that holds r, or ("revised", id) for the last event
+# time of a Bitemporal input. An empty list means no rows to
 # reach. Every `bar` runs to the reach of what it bars, in every backend,
 # so where a stream's or a panel's rows stop is never seen in its bars
 # (docs/53).
-_SAME_REACH = ("neg", "rolling", "zscore", "minmax", "ewm", "unary_math", "asof", "as_of", "fill", "across")
+_SAME_REACH = ("neg", "rolling", "zscore", "minmax", "ewm", "unary_math", "asof", "as_of", "fill", "across",
+               "latest_revision")
 _LATEST_REACH = ("binop", "cmp_op", "paired", "clip", "where")
-_NO_REACH = ("const_num", "input_num", "input_universe", "input_bitemporal", "latest_revision",
-             "present", "ever", "top")
+_NO_REACH = ("const_num", "input_num", "input_universe", "present", "ever", "top")
 
 
 def reach_of(nodes_by_id, nid):
@@ -362,6 +363,8 @@ def reach_of(nodes_by_id, nid):
     op = node.op
     if op in ("input_stream", "input_panel"):
         return [("sample",)]
+    if op == "input_bitemporal":
+        return [("revised", nid)]
     if op in _NO_REACH:
         return []
     if op == "shift":
@@ -379,13 +382,15 @@ def reach_of(nodes_by_id, nid):
     raise emit.Unchecked("no reach rule for the IR operation `%s`" % op)
 
 
-def render_reach(bound, sample, moved, barred, latest):
+def render_reach(bound, sample, moved, barred, latest, revised=None):
     """A reach as code: `sample` is the text for the end of the sample, and
     `moved(text, by)`, `barred(text, width, at_start)` and `latest(texts)`
-    write the rest."""
+    write the rest, with `revised(input)` where a program may have one."""
     def one(r):
         if r[0] == "sample":
             return sample
+        if r[0] == "revised" and revised:
+            return revised(r[1])
         if r[0] == "moved":
             return moved(one(r[1]), r[2])
         return barred(one(r[1]), r[2], r[3])

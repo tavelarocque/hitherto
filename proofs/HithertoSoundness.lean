@@ -1529,6 +1529,113 @@ def eStd (s : EState) (_ : Int × Float) : Float :=
     if denom > 0 then (atLeast0 (s.m2 / denom)).sqrt else nan
 
 -- ---------------------------------------------------------------------------
+-- `paired` in runtime/hto_rt.rs: two series put side by side, then a window
+--
+-- `align_outer` is modelled. The windows over its rows are the two of `rolling`.
+-- What `paired` adds up over them, in blocks, is any function here.
+-- ---------------------------------------------------------------------------
+
+/-- `align_outer`: a merge that keeps every stamp of either side. -/
+def alignLoop {V W : Type} : Rows V -> Rows W -> Rows (Option V × Option W)
+  | [], b => b.map (fun q => (q.1, none, some q.2))
+  | a, [] => a.map (fun p => (p.1, some p.2, none))
+  | p :: a, q :: b =>
+    if p.1 = q.1 then (p.1, some p.2, some q.2) :: alignLoop a b
+    else if p.1 < q.1 then (p.1, some p.2, none) :: alignLoop a (q :: b)
+    else (q.1, none, some q.2) :: alignLoop (p :: a) b
+termination_by a b => a.length + b.length
+
+/-- Two streams side by side, with a row wherever either has one. -/
+def semPair {V W : Type} (a : Stream V) (b : Stream W) : Stream (Option V × Option W) :=
+  fun t => match a t, b t with
+    | none, none => none
+    | x, y => some (x, y)
+
+theorem stamp_of_rowsOf {V : Type} {grid : List Int} {s : Stream V} {r : Int × V}
+    (h : r ∈ rowsOf grid s) : r.1 ∈ grid := by
+  simp only [rowsOf, List.mem_filterMap, Option.map_eq_some_iff] at h
+  obtain ⟨u, hu, v, _, rfl⟩ := h
+  exact hu
+
+theorem alignLoop_nil {V W : Type} (a : Rows V) :
+    alignLoop a ([] : Rows W) = a.map (fun p => (p.1, some p.2, none)) := by
+  cases a <;> simp [alignLoop]
+
+/-- The merge gives the rows of the two streams side by side. -/
+theorem alignLoop_correct {V W : Type} (a : Stream V) (b : Stream W) :
+    ∀ grid : List Int, grid.Pairwise (· < ·) ->
+    alignLoop (rowsOf grid a) (rowsOf grid b) = rowsOf grid (semPair a b) := by
+  intro grid
+  induction grid with
+  | nil => intro _; simp [rowsOf, alignLoop]
+  | cons g gs ih =>
+    intro hg
+    have hg' := List.pairwise_cons.mp hg
+    have ih := ih hg'.2
+    have cut : ∀ {X : Type} (s : Stream X), rowsOf (g :: gs) s
+        = (match s g with | some v => [(g, v)] | none => []) ++ rowsOf gs s := by
+      intro X s
+      unfold rowsOf
+      cases h : s g <;> simp [h]
+    rw [cut a, cut b, cut (semPair a b), ← ih]
+    cases ha : a g with
+    | none =>
+      cases hb : b g with
+      | none => simp [semPair, ha, hb]
+      | some w =>
+        simp only [semPair, ha, hb, List.nil_append, List.singleton_append]
+        cases hr : rowsOf gs a with
+        | nil => simp [alignLoop]
+        | cons p ra =>
+          have : g < p.1 := hg'.1 _ (stamp_of_rowsOf (s := a) (by rw [hr]; simp))
+          have h1 : ¬ p.1 = g := by omega
+          have h2 : ¬ p.1 < g := by omega
+          rw [alignLoop]
+          simp [h1, h2]
+    | some v =>
+      cases hb : b g with
+      | some w =>
+        simp only [semPair, ha, hb, List.singleton_append]
+        rw [alignLoop]
+        simp
+      | none =>
+        simp only [semPair, ha, hb, List.nil_append, List.singleton_append]
+        cases hr : rowsOf gs b with
+        | nil => simp [alignLoop_nil]
+        | cons q rb =>
+          have : g < q.1 := hg'.1 _ (stamp_of_rowsOf (s := b) (by rw [hr]; simp))
+          have h1 : ¬ g = q.1 := by omega
+          rw [alignLoop]
+          simp [h1, this]
+
+/-- `paired` as a stream, window `(t - lo, t + hi]`. -/
+def semPaired {V W : Type} (grid : List Int) (lo hi : Int)
+    (agg : Rows (Option V × Option V) -> Option W) (a b : Stream V) : Stream W :=
+  fun t => (semPair a b t).bind (fun _ =>
+    agg (window (t - lo) (t + hi) (rowsOf grid (semPair a b))))
+
+/-- `paired` is known once both its inputs are, and a centred window adds what lies ahead. -/
+theorem sound_paired {T : Int} {l1 l2 : Lag} {V W : Type} (grid : List Int) (lo hi reach : Int)
+    (hhi : 0 <= hi) (hr : hi <= reach) (agg : Rows (Option V × Option V) -> Option W)
+    {a1 a2 b1 b2 : Stream V} (ha : StreamAgree T l1 a1 a2) (hb : StreamAgree T l2 b1 b2) :
+    StreamAgree T (lagAdd (lagMax l1 l2) reach)
+      (semPaired grid lo hi agg a1 b1) (semPaired grid lo hi agg a2 b2) := by
+  intro t hk
+  have same : forall u : Int, u <= t + hi -> semPair a1 b1 u = semPair a2 b2 u := by
+    intro u hu
+    have hu' : KnownBy T (lagMax l1 l2) u := by
+      cases h : lagMax l1 l2 with
+      | future => rw [h] at hk; exact False.elim hk
+      | finite d =>
+        rw [h] at hk
+        simp only [lagAdd, KnownBy] at hk ⊢
+        omega
+    unfold semPair
+    rw [ha u (knownBy_mono (lagLe_max_left l1 l2) hu'), hb u (knownBy_mono (lagLe_max_right l1 l2) hu')]
+  unfold semPaired
+  rw [same t (by omega), window_eq, window_eq, upTo_rowsOf grid same]
+
+-- ---------------------------------------------------------------------------
 -- Whole programs, with nothing assumed about an operator
 --
 -- `Expr` takes any function that comes with a proof of its reach. `Prog` has only
@@ -1544,6 +1651,8 @@ inductive Prog (V : Type) : Type 1 where
   | asof     : Prog V -> Prog V -> Prog V
   | trailing : (w : Int) -> (Rows V -> Option V) -> Prog V -> Prog V
   | centred  : (w : Nat) -> (Rows V -> Option V) -> Prog V -> Prog V
+  | paired   : (w : Int) -> (Rows (Option V × Option V) -> Option V) -> Prog V -> Prog V -> Prog V
+  | pairedCentred : (w : Nat) -> (Rows (Option V × Option V) -> Option V) -> Prog V -> Prog V -> Prog V
   | bar      : (w stop : Int) -> (Rows V -> V) -> Prog V -> Prog V
   | barStart : (w stop : Int) -> (Rows V -> V) -> Prog V -> Prog V
   | scan     : (S : Type) -> (S -> Int × V -> S) -> (S -> Int × V -> V) -> S -> Prog V -> Prog V
@@ -1558,6 +1667,9 @@ def run {V : Type} (grid : List Int) (ρ : Nat -> Stream V) : Prog V -> Stream V
   | .asof a b => semAsof grid (run grid ρ a) (run grid ρ b)
   | .trailing w agg e => semRolling grid w 0 agg (run grid ρ e)
   | .centred w agg e => semRolling grid ((w + 1) / 2 : Nat) (w / 2 : Nat) agg (run grid ρ e)
+  | .paired w agg a b => semPaired grid w 0 agg (run grid ρ a) (run grid ρ b)
+  | .pairedCentred w agg a b =>
+    semPaired grid ((w + 1) / 2 : Nat) (w / 2 : Nat) agg (run grid ρ a) (run grid ρ b)
   | .bar w stop agg e => semBar grid w stop agg (run grid ρ e)
   | .barStart w stop agg e => semBarStart grid w stop agg (run grid ρ e)
   | .scan _ step emit init e => semScan grid step emit init (run grid ρ e)
@@ -1572,6 +1684,8 @@ def lagOf {V : Type} (Γ : Nat -> Lag) : Prog V -> Lag
   | .asof a b => lagMax (lagOf Γ a) (lagOf Γ b)
   | .trailing _ _ e => lagOf Γ e
   | .centred w _ e => lagAdd (lagOf Γ e) ((w + 1) / 2 : Nat)
+  | .paired _ _ a b => lagMax (lagOf Γ a) (lagOf Γ b)
+  | .pairedCentred w _ a b => lagAdd (lagMax (lagOf Γ a) (lagOf Γ b)) ((w + 1) / 2 : Nat)
   | .bar _ _ _ e => lagOf Γ e
   | .barStart w _ _ e => lagAdd (lagOf Γ e) w
   | .scan _ _ _ _ e => lagOf Γ e
@@ -1589,6 +1703,16 @@ theorem run_sound {V : Type} {T : Int} {Γ : Nat -> Lag} {ρ1 ρ2 : Nat -> Strea
   | asof a b iha ihb => exact sound_semAsof grid iha ihb
   | trailing w agg e ih => exact sound_trailing grid w agg ih
   | centred w agg e ih => exact sound_centred grid _ _ _ (by omega) (by omega) agg ih
+  | paired w agg a b iha ihb =>
+    have h := sound_paired grid w 0 0 (Int.le_refl 0) (Int.le_refl 0) agg iha ihb
+    intro t hk
+    apply h t
+    simp only [lagOf] at hk
+    cases hl : lagMax (lagOf Γ a) (lagOf Γ b) with
+    | future => rw [hl] at hk; exact hk
+    | finite d => rw [hl] at hk; simp only [lagAdd, KnownBy] at hk ⊢; omega
+  | pairedCentred w agg a b iha ihb =>
+    exact sound_paired grid _ _ _ (by omega) (by omega) agg iha ihb
   | bar w stop agg e ih => exact sound_bar grid w stop agg ih
   | barStart w stop agg e ih => exact sound_bar_start grid w stop agg ih
   | scan S step emit init e ih => exact sound_causal_prefix _ (reach_semScan grid step emit init) ih

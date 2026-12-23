@@ -2,19 +2,21 @@
 """The Lean model of an operator and the Rust operator give the same answers.
 
 proofs/HithertoSoundness.lean proves things about `asofLoop`, `trailLoop` and
-`centreLoop`, `queueLoop`, `barLoop` and `scanLoop`, models of the loops of backward asof, of
-trailing and centred rolling, of the queue of trailing min and max, of bar, and of expanding zscore
-and minmax and ewm in runtime/hto_rt.rs. Nothing in the proof reads the Rust, so a slip in
-copying the loop would leave a true theorem about the wrong program. This runs
-both on the same random cases: the definitions out of the proof file itself,
-through `lean --run`, and the runtime through rustc.
+`centreLoop`, `queueLoop`, `barLoop`, `alignLoop` and `scanLoop`, models of the
+loops of backward asof, of trailing and centred rolling, of the queue of
+trailing min and max, of bar, of the join inside paired, and of expanding
+zscore and minmax and ewm in runtime/hto_rt.rs. Nothing in the proof reads the
+Rust, so a slip in copying the loop would leave a true theorem about the wrong
+program. This runs both on the same random cases: the definitions out of the
+proof file itself, through `lean --run`, and the runtime through rustc.
 
 It is a test and not a proof: it covers the cases it draws. Half of them have
 stamps out of order, where the theorems say nothing but the two loops should
-still agree. Bar, min and max are given stamps in order only: the Rust bar cannot
-take others, and the queue drops rows by position in Rust and by stamp in Lean. In an asof a value is its row's number, so handing over the wrong
-row shows even where two rows carry the same stamp. In a window the value of
-row i is 2^i, so a sum says exactly which rows were in it.
+still agree. Bar, min and max are given stamps in order only: the Rust bar
+cannot take others, and the queue drops rows by position in Rust and by stamp
+in Lean. In an asof a value is its row's number, so handing over the wrong row
+shows even where two rows carry the same stamp. In a window the value of row i
+is 2^i, so a sum says exactly which rows were in it.
 
     python3 scripts/check_lean_model.py [--require] [cases] [seed]
 
@@ -65,6 +67,10 @@ partial def main : IO Unit := do
   | ["bar", w, stop, rows] =>
     let bars := Hitherto.barLoop w.toInt! stop.toInt! (numbered (fun n => 2 ^ n) 0 (ints rows))
     IO.println ("= " ++ ",".intercalate (bars.map (fun b => s!"{b.1}:{(total b.2).get!}")))
+  | ["align", _, left, right] =>
+    let side := fun (v : Option Int) => match v with | some v => toString v | none => "-"
+    let out := Hitherto.alignLoop (numbered (fun n => n) 0 (ints left)) (numbered (fun n => n) 0 (ints right))
+    IO.println ("= " ++ ",".intercalate (out.map (fun r => s!"{r.1}:{side r.2.1}:{side r.2.2}")))
   | [kind, w, vals, rows] =>
     let read := fun (x : String) => match x.toInt? with
       | some v => Float.ofInt v / 8
@@ -110,6 +116,13 @@ fn main() {
                     format!("{}:{}", sum.ts[i], total)
                 })
                 .collect();
+            println!("= {}", said.join(","));
+            continue;
+        }
+        if a[0] == "align" {
+            let (ts, x, y) = hto_rt::align_for_check(&stream(a[2], |i| i as f64), &stream(a[3], |i| i as f64));
+            let side = |v: f64| if v.is_nan() { "-".to_string() } else { v.to_string() };
+            let said: Vec<String> = (0..ts.len()).map(|i| format!("{}:{}:{}", ts[i], side(x[i]), side(y[i]))).collect();
             println!("= {}", said.join(","));
             continue;
         }
@@ -163,8 +176,13 @@ fn main() {
 
 
 ONE_PASS = ("zscore", "minmax", "ewm mean", "ewm std")
-KINDS = ("asof", "trailing", "centred", "min", "max", "bar") + ONE_PASS
-IN_ORDER = ("min", "max", "bar") + ONE_PASS  # their odd cases are in order too, with equal stamps
+KINDS = ("asof", "trailing", "centred", "min", "max", "bar", "align") + ONE_PASS
+IN_ORDER = ("min", "max", "bar", "align") + ONE_PASS  # their odd cases are in order too, with equal stamps
+
+# The join inside `paired` is private to the runtime. The copy gets a way in.
+DOOR = """
+pub fn align_for_check(a: &Stream, b: &Stream) -> (Vec<i64>, Vec<f64>, Vec<f64>) { align_outer(a, b) }
+"""
 
 
 def find(name, *places):
@@ -193,6 +211,9 @@ def by_definition(kind, w, clock, rows):
     if kind in ("min", "max"):
         held = [[v for v, u in zip(clock, rows) if v != "x" and t - w < u <= t] for t in rows]
         return [(min if kind == "min" else max)(vs, default=None) for vs in held]
+    if kind == "align":
+        side = lambda ts, t: ts.index(t) if t in ts else "-"  # noqa: E731
+        return ["%d:%s:%s" % (t, side(clock, t), side(rows, t)) for t in sorted(set(clock) | set(rows))]
     if kind in ONE_PASS:
         return None  # arithmetic, which the other checks hold to pandas
     ahead = 0 if kind == "trailing" else w // 2
@@ -213,6 +234,8 @@ def main():
             rows = draw(rng, i % 2 == 0 or kind in IN_ORDER, kind != "asof" and i % 2 == 0)
             if kind == "bar":
                 clock = [max(rows, default=0) + rng.choice([0, 0, 1, 7, 30])]
+            elif kind == "align":
+                clock = draw(rng, True, i % 2 == 0)
             elif kind in ONE_PASS:
                 clock = [rng.choice(["x", rng.randint(-99, 99), rng.randint(-99, 99), 7]) for _ in rows]
             elif kind in ("min", "max"):
@@ -227,6 +250,8 @@ def main():
         with open(os.path.join(tmp, "Model.lean"), "w", encoding="utf-8") as f:
             f.write(proof + LEAN)
         shutil.copy(os.path.join(ROOT, "runtime", "hto_rt.rs"), tmp)
+        with open(os.path.join(tmp, "hto_rt.rs"), "a") as f:
+            f.write(DOOR)
         with open(os.path.join(tmp, "main.rs"), "w") as f:
             f.write(RUST)
         subprocess.run([rustc, "-O", "-Awarnings", "-o", "rs", "main.rs"], cwd=tmp, check=True)
@@ -259,7 +284,7 @@ def main():
         print("no case out of order read the future, so the cases are too tame to test the loops there")
         return 1
     print(
-        "the Lean models of backward asof, trailing and centred rolling, the min and max queue, bar, expanding zscore and "
+        "the Lean models of backward asof, trailing and centred rolling, the min and max queue, bar, the join of paired, expanding zscore and "
         "minmax and ewm agree with runtime/hto_rt.rs on %d cases each, %d of them in order (only asof and the two "
         "rolling windows get others); out of order, both asofs read the future in %d"
         % (cases, (cases + 1) // 2, leaks)

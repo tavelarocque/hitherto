@@ -122,7 +122,7 @@ A live engine is given one row at a time, so it cannot read a row it has not bee
 - A centred window with an even width held one row too many, the one at its left edge, in the Python streaming backend. The compiled engines have no centred windows live.
 - A feature built on a `label`, such as a `lead` that is shifted back, compiled in the Python streaming backend and then stopped with a `NameError`.
 
-With those fixed, 3,188 features of 3,000 programs under seeds 1 and 2, each on two samples, gave the same 3,757,205 rows as pandas, at least 97% of them before the sample was over. Seven values were not compared, since they rest on the last digit, and two features had an infinite value on the way. 1,634 features use something the engine does not do and were refused with a message. The OCaml change has not been run: this needs Jane Street's `Incremental`, which was not at hand.
+With those fixed, 3,188 features of 3,000 programs under seeds 1 and 2, each on two samples, gave the same 3,757,205 rows as pandas, at least 97% of them before the sample was over. Seven values were not compared, since they rest on the last digit, and two features had an infinite value on the way. 1,634 features use something the engine does not do and were refused with a message. The OCaml engine is checked by hand-written programs and not these: `check_ocaml_live.py` now fills and clocks a stream from a panel with stocks that list after the stream has stopped, and all 12,460 rows of that program are as in pandas, out at the same push as in the Python engine.
 
 ## Whole programs
 

@@ -75,6 +75,20 @@ These go once through the rows with a few numbers in hand, change them at every 
 
 These compare symbols with one another at one moment. The runtime goes through the moments at which any symbol has a row, and keeps one position in the rows of each symbol, and one in the bars at which it is a member. `seekLoop` is that walk for one symbol, and `seekLoop_correct` proves that at each moment it reads the row stamped then and no other. What is made of the values read, a mean, a rank or the choice of the highest, is any function of them. So a value of `across` at `t` depends on the panel and the universe at `t` alone, and the conditions the older panel theorems took are proved (`pointwise_acrossStream`, `pointwise_acrossPanel`, `pointwise_choose`). How the list of moments is made, a sort that drops repeats, is not modelled.
 
+## `as_of`, and a leak the compiler accepted
+
+`as_of(clock, b)` reads, at each stamp `t` of the clock, the revisions of `b` published by `t`. The checker gave the result the lag of the clock. That is right for a clock with a lag of zero or more and wrong for one that was moved later:
+
+```
+input c   : Stream[event, lag 0ms]
+input gdp : Bitemporal[event]
+feature f = lead(as_of(shift(c, 5s), gdp), 5s)
+```
+
+`shift(c, 5s)` has a lag of -5s: its row at `t` was known five seconds before. The revisions read at `t` were not. They are known at `t`. The checker took -5s for the pair, the `lead` brought it to zero, and `f` was a feature. With a revision published at 12 s, `f` changed from 7 s on.
+
+The lag is now the later of the clock's and zero, and the program is refused, with the `lead` as the cause. The leak was found by trying to put `as_of` under the theorem of the next section, which asks what the checker claims and not only what a sensible program does. The older Lean theorem for `as_of` was true, and did not say this: it was about a clock with a lag of zero or less and moments up to `T`, and never about the lag that the result is given. `scripts/check_bitemporal.py` has the program, for a stream and a panel, and there is a planted bug that brings the old rule back.
+
 ## Whole programs
 
 The soundness theorem took operators as functions that come with a proof of their reach. `Prog` is a program built only from the operators above, over streams, panels and universes, where an operator on streams works on a panel symbol by symbol. `program_noninterference` is the theorem for a feature that is a stream and `panel_noninterference` for one that is a panel: if the lag the checker works out is zero or less, two samples that agree on what is known by `T` give the same output at every moment up to `T`. No condition on an operator is left among their hypotheses. What is left:

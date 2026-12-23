@@ -116,13 +116,51 @@ def check_point_in_time_and_changed_future():
     assert out_p["features"]["macro_pan"]["MSFT"].tolist() == [2.0, 2.5, 3.1]
 
 
+def check_a_clock_moved_later():
+    """A clock shifted later is known early, but a revision is not. as_of on it
+    has a lag of zero, so a lead after it reads the future and is refused."""
+    base = pd.Timestamp("2026-01-05 14:00:00", tz="UTC")
+
+    def at(*seconds):
+        return pd.DatetimeIndex([base + pd.Timedelta(s, unit="s") for s in seconds])
+
+    head = "input c : %s[bar 1s, lag 0ms]\ninput gdp : Bitemporal[event]\n"
+    for kind in ("Stream", "Panel"):
+        leaky = head % kind + "feature f = lead(as_of(shift(c, 5s), gdp), 5s)\n"
+        try:
+            hitherto.compile(leaky, name="late_clock.hto")
+            raise AssertionError("a lead after as_of on a shifted clock should be refused")
+        except hitherto.CompileError as e:
+            assert "has lag +5s" in str(e) and "lead(..., 5s)" in str(e), str(e)
+        # The same as a label shows what was refused, and without the lead it is a feature.
+        prog = hitherto.compile(
+            head % kind + "let g = as_of(shift(c, 5s), gdp)\nfeature ok = g\nlabel f = lead(g, 5s)\n",
+            name="late_clock.hto",
+        )
+        assert prog.types["g"] == "%s[bar 1s, lag 0s]" % kind, prog.types["g"]
+        assert prog.types["f"] == "%s[bar 1s, lag 5s]" % kind, prog.types["f"]
+        clock = pd.Series(1.0, index=at(*range(20)))
+        early = pd.DataFrame({"event_ts": at(0), "known_ts": at(1), "value": [100.0]})
+        late = pd.DataFrame({"event_ts": at(0, 0), "known_ts": at(1, 12), "value": [100.0, 999.0]})
+        runs = []
+        for gdp in (early, late):
+            out = prog.run(c={"A": clock} if kind == "Panel" else clock, gdp=gdp)
+            runs.append([out[g][n]["A"] if kind == "Panel" else out[g][n] for g, n in (("features", "ok"), ("labels", "f"))])
+        cut = at(11)[0]
+        (ok1, f1), (ok2, f2) = runs
+        assert ok1[:cut].equals(ok2[:cut]), "the feature changed before the revision was published"
+        assert not f1[:cut].equals(f2[:cut]), "the label was meant to show the leak"
+
+
 def main():
     check_restatement_refusals()
     check_point_in_time_and_changed_future()
+    check_a_clock_moved_later()
     print(
         "hitherto Bitemporal verified: direct use & arithmetic refused (restatement bias), "
         "latest_revision refused in feature and allowed in label, as_of(clock, bitemp) point-in-time "
-        "values exact on Stream and Panel clocks with changed-future restatement invariance"
+        "values exact on Stream and Panel clocks with changed-future restatement invariance, "
+        "and as_of on a clock moved later has a lag of zero, so a lead after it is refused"
     )
     return 0
 

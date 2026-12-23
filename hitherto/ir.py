@@ -216,7 +216,7 @@ class _Lowerer:
             btid = self.lower_expr(args[1])
             c = self.get(cid)
             return self.emit_node(
-                "as_of", (cid, btid), {}, c.kind, c.grid, c.lag
+                "as_of", (cid, btid), {}, c.kind, c.grid, c.lag if checker.lag_at_most(0, c.lag) else 0
             )
         if f == "latest_revision":
             btid = self.lower_expr(args[0])

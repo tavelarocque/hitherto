@@ -2613,6 +2613,12 @@ BUGS = [
         'history_[ent.b_pos].ts <= ta',
         'history_[ent.b_pos].ts < ta',
     ),
+    (
+        'as_of keeps the lag of a clock that was moved later',
+        'hitherto/checker.py',
+        '    if lag_at_most(0, clock[2]):\n        return clock\n',
+        '    if True:\n        return clock\n',
+    ),
     # --- inputs out of order, off their grid or of unequal lengths ---
     (
         'Rust takes a timestamp twice in an input',
@@ -4546,6 +4552,7 @@ CHECKS = [
     ("checker differential", [sys.executable, "scripts/diff_check.py", "1000", "0"]),
     ("generated code", [sys.executable, "scripts/diff_emit.py", "300", "0"]),
     ("generator differential", [sys.executable, "scripts/diff_gen.py", "1000", "0"]),
+    ("bitemporal", [sys.executable, "scripts/check_bitemporal.py"]),  # OCaml has no Bitemporal to differ from
 ]
 
 

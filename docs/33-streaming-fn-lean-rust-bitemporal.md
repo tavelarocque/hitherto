@@ -32,7 +32,7 @@ Closes the restatement-bias gap for revised macro and fundamental data:
 
 - `input gdp : Bitemporal[event]` validates a DataFrame with `event_ts`, `known_ts`, and `value`.
 - Direct use of a `Bitemporal` series in features or arithmetic is refused at compile time (`restatement bias`).
-- `as_of(clock, gdp)` resolves point-in-time values (`known_ts <= t` and `event_ts <= t`) causally on `clock`'s grid and lag (for both `Stream` and `Panel` clocks).
+- `as_of(clock, gdp)` resolves point-in-time values (`known_ts <= t` and `event_ts <= t`) causally on `clock`'s grid and lag (for both `Stream` and `Panel` clocks). *(Since milestone 57 the lag is the later of the clock's and zero. The clock's alone was wrong for a clock moved later: see `docs/57-proving-the-operators.md`.)*
 - `latest_revision(gdp)` carries lag `future`, so it is allowed in a `label` and refused in any `feature`.
 - Verified by `scripts/check_bitemporal.py`, including changed-future restatement invariance.
 

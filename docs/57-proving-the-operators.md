@@ -2,7 +2,7 @@
 
 The Lean proof in `proofs/HithertoSoundness.lean` shows that a program with a lag of zero or less cannot see the future, provided each operator looks only as far as its rule says. Until now that condition was an assumption for `asof`, the windows, `bar` and the expanding operators, written `CausalAsof` and `ReachBounded`. The runtimes were tested against it, not proved to meet it.
 
-This page is about proving it for the algorithms the runtimes use.
+This page is about proving it for the algorithms of the Rust runtime. The C++20 one was written operator by operator alongside it, and pandas, Polars, OCaml and the Python streaming backend go about it differently. They are tested, as before.
 
 ## Backward `asof`
 
@@ -19,7 +19,7 @@ The two conditions on order are needed, and Lean can show what happens without t
 
 The first of these was a fault in the runtimes and not only a remark about the model. The pandas and Polars backends refuse an input whose stamps are not strictly increasing. The Rust and C++20 batch programs took one. The compiled Rust `asof`, given the clock 5, 1 and one row stamped 5, returned that row at 1. Nothing in the type system can see this, since the order of the rows is a fact about the data.
 
-Every generated Rust and C++20 `run` now checks its inputs first: strictly increasing stamps, stamps on the declared bar grid, and as many values as stamps. Rust panics and C++20 throws `std::invalid_argument`, each naming the input. The live engines already refused a row that came too late. `scripts/check_input_order.py` hands the same inputs to pandas, Rust and C++20, 3 good and 8 bad, and there are nine new planted bugs, all caught. A `Bitemporal` input is not checked here.
+Every generated Rust and C++20 `run` now checks its inputs first: strictly increasing stamps, stamps on the declared bar grid, and as many values as stamps. Rust panics and C++20 throws `std::invalid_argument`, each naming the input. The live engines already refused a row that came too late. `scripts/check_input_order.py` hands the same inputs to pandas, Rust and C++20, 3 good and 8 bad, and there are nine new planted bugs, all caught. A `Bitemporal` input is not checked here. Code generated from now on calls these checks, so it needs the `hto_rt.rs` or `hto_rt.hpp` that came with the same compiler.
 
 ## A contract for `asof` in Rattle
 
@@ -29,7 +29,7 @@ Every generated Rust and C++20 `run` now checks its inputs first: strictly incre
 - `specs/Lib.antt` says what that is, by recursion on the rows. `latest_cons` in the Lean file proves that Lean's `latest` obeys the same recursion.
 - `Loop.antt` proves, for the loop written again as a function on lists, that it computes `specs.asof` (`loop-correct`), and that a tick at or before `T` reads the same from the rows known by `T` (`latest-known`). A contract speaks of one run, and no look-ahead compares two, so the contract asks for more: the exact answer, from which the second statement follows.
 
-What has been checked, and what has not. AnTT, the proof checker that Rattle uses, accepts the specification and both theorems (`scripts/check_antt.py`), and refuses them when the loop compares the wrong way round, when the contract asks for the first row, or when the clock need not be in order. No Rattle compiler has read `src/lib.rt`. Nothing ties `loop` to it but a reading of the two side by side. Rattle's documents ask for 16 GB of memory to run it and 32 GB to build it, which was more than was at hand. It is also a research preview that its authors say has known holes. So this is a second proof about a model, in the checker that a proof about the machine code would use, and not that proof.
+What has been checked, and what has not. AnTT, the proof checker that Rattle uses, accepts the specification and both theorems (`scripts/check_antt.py`), and the proofs no longer check when the loop compares the wrong way round, when the contract asks for the first row, or when the clock need not be in order. No Rattle compiler has read `src/lib.rt`. Nothing ties `loop` to it but a reading of the two side by side. Rattle's documents ask for 16 GB of memory to run it and 32 GB to build it, which was more than was at hand. It is also a research preview that its authors say has known holes. So this is a second proof about a model, in the checker that a proof about the machine code would use, and not that proof.
 
 The draft has stamps as `u64` where the runtime has `i64`, and a value it never looks into where the runtime has a double.
 
@@ -69,7 +69,12 @@ These go once through the rows with a few numbers in hand, change them at every 
 
 ## Whole programs
 
-The soundness theorem took operators as functions that come with a proof of their reach. `Prog` is a program built only from the operators above, and `program_noninterference` is the theorem for it: if the lag the checker works out is zero or less, two samples that agree on what is known by `T` give the same output at every moment up to `T`. No condition on an operator is left among its hypotheses. What is left is that both samples have the same end, which `bar` needs, and that inputs keep their declared lag, which no compiler can see.
+The soundness theorem took operators as functions that come with a proof of their reach. `Prog` is a program built only from the operators above, and `program_noninterference` is the theorem for it: if the lag the checker works out is zero or less, two samples that agree on what is known by `T` give the same output at every moment up to `T`. No condition on an operator is left among its hypotheses. What is left:
+
+- Both samples have the same end, which `bar` needs.
+- Inputs keep their declared lag, which no compiler can see.
+- `run` is given one list of stamps, `grid`, for both samples. Any list will do for the theorem, but only one that is in order and holds every stamp of both samples, moved by the shifts of the program too, makes `run` the program that was meant.
+- `lagOf` is the checker's rules written again in Lean. The checkers themselves, in OCaml and Python, are tested against each other and not proved to follow it.
 
 Not in `Prog`: `paired`, a centred window on a bar grid with the smaller reach the checker gives it (`reach_semRollingBar` covers that alone), panels and universes (`top`, `across`, `present`) and `as_of`. For the last two groups the older theorems still take a condition on the operator.
 

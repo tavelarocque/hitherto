@@ -110,6 +110,10 @@ Two faults that were not leaks came up as well. `ewm(..., std)` stopped with a d
 
 With those fixed, 3,000 programs under seeds 1 and 2 showed no more, on 6,802,014 output rows. To see that the test can find a leak, nine lag rules in the checker were weakened one at a time: the centred windows, the start-stamped bar, `asof` in both directions, the full-sample scales, `latest_revision`, comparisons and `where`. It caught all nine. A random test finds what it happens to draw, so this is evidence and not a proof.
 
+## The same programs compiled
+
+`scripts/check_random_native.py` puts 40 of the random programs into one, compiles it to Rust and to C++20, and holds every output to pandas. On 3,643 outputs of 1,040 programs, three samples each, both languages gave the same 6,902,141 rows as pandas. No operator was at fault. 34 series that put an infinite value into a window were left out where they differ, since pandas' windows pass over infinities and the native ones do not (docs/19), and 1,222 values because they rest on the last digit. One thing did come up: generated C++20 did not build with `-Wall -Wextra -Werror` if the program declared an input it never used. A batch is no substitute for the programs written by hand: of four Rust faults planted under this check alone it caught one, and the other three are caught there.
+
 ## The same programs live
 
 A live engine is given one row at a time, so it cannot read a row it has not been given. It can let a row out too soon and be wrong. `scripts/check_random_live.py` takes each feature of the random programs that the Python streaming backend accepts, feeds it row by row in time order, and compares everything that came out with pandas. Three faults turned up:

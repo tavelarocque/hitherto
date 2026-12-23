@@ -2729,6 +2729,12 @@ BUGS = [
         'denom = w - (w2 / w) if w > 0.0 else 0.0',
         'denom = w - (w2 / w)',
     ),
+    (
+        'generated C++20 warns of an input the program never uses',
+        'hitherto/emit_cpp.py',
+        '"  [[maybe_unused]] const auto& %s = %s;"',
+        '"  const auto& %s = %s;"',
+    ),
     # --- random features in the live engine (docs/57) ---
     (
         'the streaming backend leaves out a label a feature is built on',
@@ -4592,6 +4598,8 @@ STREAM_BACKEND_CHECK = ("stream backend", [sys.executable, "scripts/check_stream
 NATIVE_RUST_CHECK = ("native operators, Rust", [sys.executable, "scripts/check_native_operators.py", "--only", "rust"])
 NATIVE_CPP_CHECK = ("native operators, C++", [sys.executable, "scripts/check_native_operators.py", "--only", "cpp"])
 MIXES_CHECK = ("where and clip mixes", [sys.executable, "scripts/check_native_operators.py", "--only", "python"])
+RANDOM_RUST_CHECK = ("random programs, Rust", [sys.executable, "scripts/check_random_native.py", "--only", "rust"])
+RANDOM_CPP_CHECK = ("random programs, C++", [sys.executable, "scripts/check_random_native.py", "--only", "cpp"])
 RANDOM_LIVE_CHECK = ("random features live", [sys.executable, "scripts/check_random_live.py", "300", "0"])
 ORDER_CHECK = ("input order", [sys.executable, "scripts/check_input_order.py"])
 LEAN_MODEL_CHECK = ("lean model", [sys.executable, "scripts/check_lean_model.py"])
@@ -4707,11 +4715,11 @@ def try_bug(work, bug):
             checks = [STREAM_LIVE_CHECK, RANDOM_LIVE_CHECK, LATE_CHECK, STREAM_BACKEND_CHECK, MIXES_CHECK, NAMES_CHECK,
                       CPP_LIVE_CHECK]
         elif rel in RUST_FILES:
-            checks = [ORDER_CHECK, NATIVE_RUST_CHECK, RUST_CHECK, RUST_LIVE_CHECK, NAMES_CHECK, LEAN_MODEL_CHECK]
+            checks = [ORDER_CHECK, NATIVE_RUST_CHECK, RANDOM_RUST_CHECK, RUST_CHECK, RUST_LIVE_CHECK, NAMES_CHECK, LEAN_MODEL_CHECK]
         elif rel in OCAML_INCR_FILES:
             checks = [OCAML_INCR_CHECK, OCAML_INCR_LIVE_CHECK]
         elif rel in CPP_LIVE_FILES:
-            checks = [ORDER_CHECK, CPP_LIVE_CHECK, CPP_BACKEND_CHECK, NATIVE_CPP_CHECK, NAMES_CHECK]
+            checks = [ORDER_CHECK, CPP_LIVE_CHECK, CPP_BACKEND_CHECK, NATIVE_CPP_CHECK, RANDOM_CPP_CHECK, NAMES_CHECK]
         elif rel in IR_FILES:
             checks = [NATIVE_RUST_CHECK, NATIVE_CPP_CHECK, RUST_CHECK, RUST_LIVE_CHECK, CPP_LIVE_CHECK,
                       OCAML_INCR_LIVE_CHECK]

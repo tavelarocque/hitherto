@@ -146,8 +146,8 @@ def _emit_batch_node(node, nodes_by_id):
     if op.startswith("input_"):
         pname = _cpp_ident(attrs["name"])
         if node.kind == "num":
-            return "  const double %s = %s;" % (dst, pname)
-        return "  const auto& %s = %s;" % (dst, pname)
+            return "  [[maybe_unused]] const double %s = %s;" % (dst, pname)
+        return "  [[maybe_unused]] const auto& %s = %s;" % (dst, pname)
 
     if op == "const_num":
         return "  const double %s = %s;" % (dst, _f64(attrs["value"]))

@@ -17,4 +17,8 @@ The two conditions on order are needed, and Lean can show what happens without t
 - With the clock out of order the loop reads the future. On the clock 5, 1 with one row stamped 5, the tick at 1 is given that row (`unsorted_clock_leaks`).
 - With the rows out of order it loses data. It stops at the first row that is too late and never sees an earlier one behind it (`unsorted_rows_go_missing`).
 
+The first of these was a fault in the runtimes and not only a remark about the model. The pandas and Polars backends refuse an input whose stamps are not strictly increasing. The Rust and C++20 batch programs took one. The compiled Rust `asof`, given the clock 5, 1 and one row stamped 5, returned that row at 1. Nothing in the type system can see this, since the order of the rows is a fact about the data.
+
+Every generated Rust and C++20 `run` now checks its inputs first: strictly increasing stamps, stamps on the declared bar grid, and as many values as stamps. Rust panics and C++20 throws `std::invalid_argument`, each naming the input. The live engines already refused a row that came too late. `scripts/check_input_order.py` hands the same inputs to pandas, Rust and C++20, 3 good and 8 bad, and there are nine new planted bugs, all caught. A `Bitemporal` input is not checked here.
+
 This is a proof about a model of the loop. Nothing here reads the Rust, so a slip in copying the loop into Lean, or a fault in the Rust compiler, is outside it.

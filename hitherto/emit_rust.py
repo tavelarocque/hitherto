@@ -726,6 +726,12 @@ def program(source, checked):
         for name, nid in ir_prog.inputs
     )
     lines.append("pub fn run(%s) -> Output {" % params)
+    for name, nid in ir_prog.inputs:
+        node = nodes_by_id[nid]
+        if node.kind in ("stream", "panel", "universe"):
+            lines.append(
+                '    hto_rt::check_%s("%s", %s, %d_i64);' % (node.kind, name, _rs_ident(name), node.grid or 0)
+            )
     stream_inputs = [_rs_ident(name) for name, nid in ir_prog.inputs if nodes_by_id[nid].kind == "stream"]
     panel_inputs = [_rs_ident(name) for name, nid in ir_prog.inputs if nodes_by_id[nid].kind == "panel"]
     needs_end_ts = _bars_reach(ir_prog.nodes)

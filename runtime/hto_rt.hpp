@@ -72,6 +72,43 @@ struct Stream {
 using Panel = std::map<std::string, Stream>;
 using Universe = std::map<std::string, std::vector<std::int64_t>>;
 
+// Refuse stamps an input may not have, as `hto_rt.py` does. The operators walk
+// each stream once, so out of order stamps do not fail there: `asof` on an
+// unsorted clock hands a tick a row stamped after it. `width` is the bar the
+// input is declared on, in ns, or 0 for an event stream.
+inline void check_stamps(const std::string& name, const std::vector<std::int64_t>& ts, std::int64_t width) {
+  for (std::size_t i = 1; i < ts.size(); ++i) {
+    if (ts[i] <= ts[i - 1]) {
+      throw std::invalid_argument("input `" + name + "` must have strictly increasing timestamps: " +
+                                  std::to_string(ts[i]) + " comes after " + std::to_string(ts[i - 1]));
+    }
+  }
+  if (width > 0) {
+    for (const std::int64_t t : ts) {
+      if (t % width != 0) {
+        throw std::invalid_argument("input `" + name + "` has the timestamp " + std::to_string(t) +
+                                    ", not a whole multiple of its " + std::to_string(width) + " ns bar");
+      }
+    }
+  }
+}
+
+inline void check_stream(const std::string& name, const Stream& s, std::int64_t width) {
+  if (s.ts.size() != s.val.size()) {
+    throw std::invalid_argument("input `" + name + "` has " + std::to_string(s.ts.size()) + " timestamps and " +
+                                std::to_string(s.val.size()) + " values");
+  }
+  check_stamps(name, s.ts, width);
+}
+
+inline void check_panel(const std::string& name, const Panel& p, std::int64_t width) {
+  for (const auto& [k, s] : p) check_stream(name + "[" + k + "]", s, width);
+}
+
+inline void check_universe(const std::string& name, const Universe& u, std::int64_t width) {
+  for (const auto& [k, ts] : u) check_stamps(name + "[" + k + "]", ts, width);
+}
+
 struct Bitemporal {
   std::vector<std::int64_t> event_ts;
   std::vector<std::int64_t> known_ts;

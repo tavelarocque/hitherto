@@ -113,6 +113,8 @@ jobs:
         run: python scripts/check_cpp_live.py
       - name: every operator in Rust and C++20, and where and clip with every mix of arguments
         run: python scripts/check_native_operators.py
+      - name: inputs out of order are refused by every batch backend
+        run: python scripts/check_input_order.py
       - name: keywords and generated names as inputs, numbers and features, in every backend
         run: python scripts/check_names.py
       - name: the Rust live engine, push for push against the Python streaming backend

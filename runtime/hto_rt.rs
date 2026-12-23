@@ -39,6 +39,40 @@ impl Stream {
     }
 }
 
+/// Refuse stamps an input may not have, as `hto_rt.py` does. The operators walk
+/// each stream once, so out of order stamps do not fail there: `asof` on an
+/// unsorted clock hands a tick a row stamped after it. `width` is the bar the
+/// input is declared on, in ns, or 0 for an event stream.
+fn check_stamps(name: &str, ts: &[i64], width: i64) {
+    if let Some(i) = (1..ts.len()).find(|&i| ts[i] <= ts[i - 1]) {
+        panic!("input `{}` must have strictly increasing timestamps: {} comes after {}", name, ts[i], ts[i - 1]);
+    }
+    if width > 0 {
+        if let Some(t) = ts.iter().find(|&&t| t.rem_euclid(width) != 0) {
+            panic!("input `{}` has the timestamp {}, not a whole multiple of its {} ns bar", name, t, width);
+        }
+    }
+}
+
+pub fn check_stream(name: &str, s: &Stream, width: i64) {
+    if s.ts.len() != s.val.len() {
+        panic!("input `{}` has {} timestamps and {} values", name, s.ts.len(), s.val.len());
+    }
+    check_stamps(name, &s.ts, width);
+}
+
+pub fn check_panel(name: &str, p: &Panel, width: i64) {
+    for (k, s) in p {
+        check_stream(&format!("{}[{}]", name, k), s, width);
+    }
+}
+
+pub fn check_universe(name: &str, u: &Universe, width: i64) {
+    for (k, ts) in u {
+        check_stamps(&format!("{}[{}]", name, k), ts, width);
+    }
+}
+
 #[inline]
 fn ceil_div_mul(ts: i64, step: i64) -> i64 {
     // Ceiling multiple of positive `step` at or above `ts`

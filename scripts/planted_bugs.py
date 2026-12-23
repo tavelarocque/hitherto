@@ -2613,6 +2613,61 @@ BUGS = [
         'history_[ent.b_pos].ts <= ta',
         'history_[ent.b_pos].ts < ta',
     ),
+    # --- inputs out of order, off their grid or of unequal lengths ---
+    (
+        'Rust takes a timestamp twice in an input',
+        'runtime/hto_rt.rs',
+        'ts[i] <= ts[i - 1]) {\n        panic!',
+        'ts[i] < ts[i - 1]) {\n        panic!',
+    ),
+    (
+        "Rust checks the order of an input's first two rows only",
+        'runtime/hto_rt.rs',
+        '(1..ts.len()).find(|&i| ts[i] <= ts[i - 1])',
+        '(1..ts.len().min(2)).find(|&i| ts[i] <= ts[i - 1])',
+    ),
+    (
+        'Rust takes an input off its bar grid',
+        'runtime/hto_rt.rs',
+        '    if width > 0 {\n        if let Some(t)',
+        '    if width < 0 {\n        if let Some(t)',
+    ),
+    (
+        'Rust programs do not check their inputs',
+        'hitherto/emit_rust.py',
+        '        if node.kind in ("stream", "panel", "universe"):\n            lines.append(\n                \'    hto_rt::check',
+        "        if node.kind in ():\n            lines.append(\n                '    hto_rt::check",
+    ),
+    (
+        'Rust programs do not check a universe',
+        'hitherto/emit_rust.py',
+        '        if node.kind in ("stream", "panel", "universe"):\n            lines.append(\n                \'    hto_rt::check',
+        '        if node.kind in ("stream", "panel"):\n            lines.append(\n                \'    hto_rt::check',
+    ),
+    (
+        'C++20 takes a timestamp twice in an input',
+        'runtime/hto_rt.hpp',
+        '    if (ts[i] <= ts[i - 1]) {\n      throw',
+        '    if (ts[i] < ts[i - 1]) {\n      throw',
+    ),
+    (
+        'C++20 takes an input off its bar grid',
+        'runtime/hto_rt.hpp',
+        '      if (t % width != 0) {\n        throw',
+        '      if (t % width > width) {\n        throw',
+    ),
+    (
+        'C++20 takes a stream with fewer values than timestamps',
+        'runtime/hto_rt.hpp',
+        '  if (s.ts.size() != s.val.size()) {\n    throw',
+        '  if (s.ts.size() < s.val.size()) {\n    throw',
+    ),
+    (
+        'C++20 programs do not check a panel',
+        'hitherto/emit_cpp.py',
+        '        if node.kind in ("stream", "panel", "universe"):\n            lines.append(\'  hto_rt::check',
+        '        if node.kind in ("stream", "universe"):\n            lines.append(\'  hto_rt::check',
+    ),
     # --- every operator in Rust and C++20, where/clip mixes, names, same-source nodes ---
     (
         'Rust centred window closed on the left',
@@ -4445,6 +4500,7 @@ STREAM_BACKEND_CHECK = ("stream backend", [sys.executable, "scripts/check_stream
 NATIVE_RUST_CHECK = ("native operators, Rust", [sys.executable, "scripts/check_native_operators.py", "--only", "rust"])
 NATIVE_CPP_CHECK = ("native operators, C++", [sys.executable, "scripts/check_native_operators.py", "--only", "cpp"])
 MIXES_CHECK = ("where and clip mixes", [sys.executable, "scripts/check_native_operators.py", "--only", "python"])
+ORDER_CHECK = ("input order", [sys.executable, "scripts/check_input_order.py"])
 RUST_CHECK = ("rust backend", [sys.executable, "scripts/check_ir_and_rust.py"])
 NAMES_CHECK = ("names", [sys.executable, "scripts/check_names.py"])
 RUST_LIVE_CHECK = ("rust live", [sys.executable, "scripts/check_rust_live.py"])
@@ -4552,11 +4608,11 @@ def try_bug(work, bug):
             checks = [STREAM_LIVE_CHECK, LATE_CHECK, STREAM_BACKEND_CHECK, MIXES_CHECK, NAMES_CHECK,
                       CPP_LIVE_CHECK]
         elif rel in RUST_FILES:
-            checks = [NATIVE_RUST_CHECK, RUST_CHECK, RUST_LIVE_CHECK, NAMES_CHECK]
+            checks = [ORDER_CHECK, NATIVE_RUST_CHECK, RUST_CHECK, RUST_LIVE_CHECK, NAMES_CHECK]
         elif rel in OCAML_INCR_FILES:
             checks = [OCAML_INCR_CHECK, OCAML_INCR_LIVE_CHECK]
         elif rel in CPP_LIVE_FILES:
-            checks = [CPP_LIVE_CHECK, CPP_BACKEND_CHECK, NATIVE_CPP_CHECK, NAMES_CHECK]
+            checks = [ORDER_CHECK, CPP_LIVE_CHECK, CPP_BACKEND_CHECK, NATIVE_CPP_CHECK, NAMES_CHECK]
         elif rel in IR_FILES:
             checks = [NATIVE_RUST_CHECK, NATIVE_CPP_CHECK, RUST_CHECK, RUST_LIVE_CHECK, CPP_LIVE_CHECK,
                       OCAML_INCR_LIVE_CHECK]

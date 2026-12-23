@@ -448,4 +448,188 @@ theorem sound_ternary_pointwise {T : Int} {l1 l2 l3 : Lag} {V : Type}
   have hkc : KnownBy T l3 t := knownBy_mono (lagLe_max_right l2 l3) hbc
   simp [semTernary, ha t hka, hb t hkb, hc t hkc]
 
+-- ---------------------------------------------------------------------------
+-- The backward `asof` loop of runtime/hto_rt.rs, as an algorithm
+--
+-- `sound_asof_backward` takes `CausalAsof` as a hypothesis. This section models
+-- the loop the Rust runtime runs, proves what it computes, and proves that the
+-- operator it computes satisfies `CausalAsof`. It is a proof about this model,
+-- not about the compiled Rust.
+-- ---------------------------------------------------------------------------
+
+/-- One row of a stream as the runtime holds it: a stamp and a value. -/
+abbrev Rows (V : Type) := List (Int × V)
+
+/-- Rows in stamp order. Equal stamps are allowed. -/
+def SortedRows {V : Type} (b : Rows V) : Prop := b.Pairwise (fun x y => x.1 <= y.1)
+
+/-- The rows stamped at or before `t`. -/
+def upTo {V : Type} (t : Int) (b : Rows V) : Rows V := b.filter (fun r => decide (r.1 <= t))
+
+/-- The meaning of backward `asof`: the value of the last row at or before `t`. -/
+def latest {V : Type} (t : Int) (b : Rows V) : Option V := (upTo t b).getLast?.map (·.2)
+
+/-- The inner `while` of `asof`: take rows while they are stamped at or before `t`. -/
+def drain {V : Type} (t : Int) : Rows V -> Option V -> Rows V × Option V
+  | [], last => ([], last)
+  | r :: rest, last => if r.1 <= t then drain t rest (some r.2) else (r :: rest, last)
+
+/-- The outer `for` of `asof`: one pass over the clock, never going back in `b`. -/
+def asofLoop {V : Type} : List Int -> Rows V -> Option V -> List (Option V)
+  | [], _, _ => []
+  | t :: ts, b, last =>
+    (drain t b last).2 :: asofLoop ts (drain t b last).1 (drain t b last).2
+
+theorem latest_cons_le {V : Type} {t : Int} {r : Int × V} {b : Rows V} (h : r.1 <= t) :
+    latest t (r :: b) = (latest t b).or (some r.2) := by
+  unfold latest upTo
+  rw [List.filter_cons_of_pos (by simpa using h), List.getLast?_cons]
+  cases (List.filter (fun r => decide (r.1 <= t)) b).getLast? <;> simp
+
+theorem latest_none_of_gt {V : Type} {t : Int} {b : Rows V} (h : ∀ r ∈ b, t < r.1) :
+    latest t b = none := by
+  have : upTo t b = [] := by
+    unfold upTo
+    rw [List.filter_eq_nil_iff]
+    intro r hr
+    have := h r hr
+    simp; omega
+  simp [latest, this]
+
+/-- The inner loop leaves a sorted remainder, and holds the latest value. A later
+    tick reads the same answer from the remainder as it would from all the rows. -/
+theorem drain_spec {V : Type} {t : Int} : forall (b : Rows V) (last : Option V), SortedRows b ->
+    (drain t b last).2 = (latest t b).or last ∧
+    SortedRows (drain t b last).1 ∧
+    forall t', t <= t' ->
+      (latest t' (drain t b last).1).or (drain t b last).2 = (latest t' b).or last := by
+  intro b
+  induction b with
+  | nil => intro last _; simp [drain, latest, upTo, SortedRows]
+  | cons r rest ih =>
+    intro last hs
+    have hs' := List.pairwise_cons.mp hs
+    by_cases h : r.1 <= t
+    · have hi := ih (some r.2) hs'.2
+      simp only [drain, h, ↓reduceIte]
+      refine ⟨?_, hi.2.1, ?_⟩
+      · rw [hi.1, latest_cons_le h]; cases latest t rest <;> simp
+      · intro t' ht
+        rw [hi.2.2 t' ht, latest_cons_le (by omega)]; cases latest t' rest <;> simp
+    · simp only [drain, h, ↓reduceIte]
+      have hn : latest t (r :: rest) = none := by
+        apply latest_none_of_gt
+        intro q hq
+        cases List.mem_cons.mp hq with
+        | inl e => subst e; omega
+        | inr m => have := hs'.1 q m; omega
+      exact ⟨by simp [hn], hs, by intros; trivial⟩
+
+theorem asofLoop_spec {V : Type} : forall (ts : List Int) (b : Rows V) (last : Option V),
+    ts.Pairwise (· <= ·) -> SortedRows b ->
+    asofLoop ts b last = ts.map (fun t => (latest t b).or last) := by
+  intro ts
+  induction ts with
+  | nil => intros; rfl
+  | cons t ts ih =>
+    intro b last hts hb
+    have ht := List.pairwise_cons.mp hts
+    have hd := drain_spec (t := t) b last hb
+    simp only [asofLoop, List.map_cons]
+    rw [ih _ _ ht.2 hd.2.1, hd.1]
+    congr 1
+    apply List.map_congr_left
+    intro t' ht'
+    rw [← hd.1]; exact hd.2.2 t' (ht.1 t' ht')
+
+/-- On a sorted clock and sorted rows the loop computes `latest` at every tick. -/
+theorem asofLoop_correct {V : Type} (ts : List Int) (b : Rows V)
+    (hts : ts.Pairwise (· <= ·)) (hb : SortedRows b) :
+    asofLoop ts b none = ts.map (fun t => latest t b) := by
+  rw [asofLoop_spec ts b none hts hb]; simp
+
+/-- Rows after `t` cannot change `latest` at `t`. -/
+theorem latest_causal {V : Type} {T t : Int} {b1 b2 : Rows V} (ht : t <= T)
+    (h : upTo T b1 = upTo T b2) : latest t b1 = latest t b2 := by
+  have key : forall b : Rows V, upTo t b = upTo t (upTo T b) := by
+    intro b
+    unfold upTo
+    rw [List.filter_filter]
+    apply List.filter_congr
+    intro r _
+    by_cases h1 : r.1 <= t
+    · have h2 : r.1 <= T := by omega
+      simp [h1, h2]
+    · simp [h1]
+  unfold latest
+  rw [key b1, key b2, h]
+
+/-- An unsorted clock breaks it: the tick at 1 is given the value stamped 5. -/
+theorem unsorted_clock_leaks : asofLoop [5, 1] [(5, "later")] none = [some "later", some "later"]
+    ∧ latest 1 [((5 : Int), "later")] = none := by decide
+
+/-- Unsorted rows only go missing here: the loop stops at the first late stamp. -/
+theorem unsorted_rows_go_missing : asofLoop [1] [(5, "later"), (1, "now")] none = [none]
+    ∧ latest 1 [((5 : Int), "later"), (1, "now")] = some "now" := by decide
+
+/-- The rows of a stream whose stamps all lie in `grid`, in the grid's order. -/
+def rowsOf {V : Type} (grid : List Int) (s : Stream V) : Rows V :=
+  grid.filterMap (fun u => (s u).map (fun v => (u, v)))
+
+theorem sorted_rowsOf {V : Type} {grid : List Int} (hg : grid.Pairwise (· <= ·))
+    (s : Stream V) : SortedRows (rowsOf grid s) := by
+  unfold SortedRows rowsOf
+  rw [List.pairwise_filterMap]
+  refine hg.imp ?_
+  intro x y hxy r hr q hq
+  simp only [Option.map_eq_some_iff] at hr hq
+  obtain ⟨_, _, rfl⟩ := hr
+  obtain ⟨_, _, rfl⟩ := hq
+  exact hxy
+
+/-- Streams that agree up to `T` have the same rows up to `T`. -/
+theorem upTo_rowsOf {V : Type} {T : Int} {s1 s2 : Stream V} (grid : List Int)
+    (h : forall u : Int, u <= T -> s1 u = s2 u) :
+    upTo T (rowsOf grid s1) = upTo T (rowsOf grid s2) := by
+  unfold upTo rowsOf
+  rw [List.filter_filterMap, List.filter_filterMap]
+  congr 1
+  funext u
+  by_cases hu : u <= T
+  · rw [h u hu]
+  · cases s1 u <;> cases s2 u <;> simp [Option.filter, hu]
+
+/-- `asof(a, b)` as a stream: a row wherever `a` has one, holding the latest of `b`. -/
+def semAsof {V : Type} (grid : List Int) (a b : Stream V) : Stream V :=
+  fun t => (a t).bind (fun _ => latest t (rowsOf grid b))
+
+/-- The hypothesis of `sound_asof_backward`, now proved. -/
+theorem causal_semAsof {V : Type} (grid : List Int) :
+    CausalAsof (semAsof (V := V) grid) := by
+  intro a1 a2 b1 b2 t ha hb
+  unfold semAsof
+  rw [ha, latest_causal (Int.le_refl t) (upTo_rowsOf grid hb)]
+
+/-- On a sorted grid the runtime's loop, given the stamps of `a` as its clock and
+    the rows of `b`, returns the values of `semAsof` at those stamps. -/
+theorem asofLoop_eq_semAsof {V : Type} (grid : List Int) (hg : grid.Pairwise (· <= ·))
+    (a b : Stream V) :
+    asofLoop ((rowsOf grid a).map (·.1)) (rowsOf grid b) none
+      = ((rowsOf grid a).map (·.1)).map (semAsof grid a b) := by
+  have hc : ((rowsOf grid a).map (·.1)).Pairwise (· <= ·) :=
+    List.pairwise_map.mpr (sorted_rowsOf hg a)
+  rw [asofLoop_correct _ _ hc (sorted_rowsOf hg b)]
+  apply List.map_congr_left
+  intro t ht
+  simp only [rowsOf, List.mem_map, List.mem_filterMap, Option.map_eq_some_iff] at ht
+  obtain ⟨_, ⟨u, _, v, hv, rfl⟩, rfl⟩ := ht
+  simp [semAsof, hv]
+
+/-- `sound_asof_backward` with no assumption left about the operator. -/
+theorem sound_semAsof {T : Int} {l1 l2 : Lag} {V : Type} (grid : List Int)
+    {a1 a2 b1 b2 : Stream V}
+    (ha : StreamAgree T l1 a1 a2) (hb : StreamAgree T l2 b1 b2) :
+    StreamAgree T (lagMax l1 l2) (semAsof grid a1 b1) (semAsof grid a2 b2) :=
+  sound_asof_backward (semAsof grid) (causal_semAsof grid) ha hb
+
 end Hitherto

@@ -181,6 +181,8 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Machine-check proofs/HithertoSoundness.lean
         run: lean proofs/HithertoSoundness.lean
+      - name: the Lean model of asof against the Rust runtime
+        run: python scripts/check_lean_model.py --require
       - name: Compile examples/many_stocks.hto to standalone Rust with rustc -O
         run: |
           mkdir -p /tmp/hto-rs-ci

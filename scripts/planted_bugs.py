@@ -4501,6 +4501,7 @@ NATIVE_RUST_CHECK = ("native operators, Rust", [sys.executable, "scripts/check_n
 NATIVE_CPP_CHECK = ("native operators, C++", [sys.executable, "scripts/check_native_operators.py", "--only", "cpp"])
 MIXES_CHECK = ("where and clip mixes", [sys.executable, "scripts/check_native_operators.py", "--only", "python"])
 ORDER_CHECK = ("input order", [sys.executable, "scripts/check_input_order.py"])
+LEAN_MODEL_CHECK = ("lean model", [sys.executable, "scripts/check_lean_model.py"])
 RUST_CHECK = ("rust backend", [sys.executable, "scripts/check_ir_and_rust.py"])
 NAMES_CHECK = ("names", [sys.executable, "scripts/check_names.py"])
 RUST_LIVE_CHECK = ("rust live", [sys.executable, "scripts/check_rust_live.py"])
@@ -4608,7 +4609,7 @@ def try_bug(work, bug):
             checks = [STREAM_LIVE_CHECK, LATE_CHECK, STREAM_BACKEND_CHECK, MIXES_CHECK, NAMES_CHECK,
                       CPP_LIVE_CHECK]
         elif rel in RUST_FILES:
-            checks = [ORDER_CHECK, NATIVE_RUST_CHECK, RUST_CHECK, RUST_LIVE_CHECK, NAMES_CHECK]
+            checks = [ORDER_CHECK, NATIVE_RUST_CHECK, RUST_CHECK, RUST_LIVE_CHECK, NAMES_CHECK, LEAN_MODEL_CHECK]
         elif rel in OCAML_INCR_FILES:
             checks = [OCAML_INCR_CHECK, OCAML_INCR_LIVE_CHECK]
         elif rel in CPP_LIVE_FILES:

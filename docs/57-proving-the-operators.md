@@ -21,4 +21,10 @@ The first of these was a fault in the runtimes and not only a remark about the m
 
 Every generated Rust and C++20 `run` now checks its inputs first: strictly increasing stamps, stamps on the declared bar grid, and as many values as stamps. Rust panics and C++20 throws `std::invalid_argument`, each naming the input. The live engines already refused a row that came too late. `scripts/check_input_order.py` hands the same inputs to pandas, Rust and C++20, 3 good and 8 bad, and there are nine new planted bugs, all caught. A `Bitemporal` input is not checked here.
 
+## Is the model the same loop?
+
+A slip in copying the loop into Lean would leave a true theorem about the wrong program. `scripts/check_lean_model.py` takes the definitions out of the proof file, runs them with `lean --run`, and runs `runtime/hto_rt.rs` on the same random cases. The two agree on 4,000 cases. Half have their stamps in order, and there both also match a third version written in Python from the statement of the theorem. The other half are out of order, where the theorem says nothing, and the two loops still agree, including in the 802 cases where both read the future. Three bugs put into the Rust loop and two put into the model are each reported.
+
+That is a test, on the cases it draws, and the proof covers all of them. Together they say the Rust loop very likely computes `latest`, and not that it is proved to.
+
 This is a proof about a model of the loop. Nothing here reads the Rust, so a slip in copying the loop into Lean, or a fault in the Rust compiler, is outside it.

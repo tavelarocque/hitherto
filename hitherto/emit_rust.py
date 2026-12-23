@@ -411,7 +411,7 @@ def _emit_stream_engine(ir_causal):
                     "op_%d" % nid,
                     L + "PanelStreamPair<%s%s>" % (L, stream_cls),
                     L + "PanelStreamPair::new(%s, %s, %s)"
-                    % (proto, "true" if reads else "false", "true" if l.kind == "stream" else "false"),
+                    % (proto, "true" if reads and l.kind == "panel" else "false", "true" if l.kind == "stream" else "false"),
                 )
             steps.append(
                 "        self.op_%d.step(&self.b_%d, &self.b_%d, flush_flag, &self.syms, &mut self.b_%d);"

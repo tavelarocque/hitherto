@@ -110,6 +110,16 @@ Two faults that were not leaks came up as well. `ewm(..., std)` stopped with a d
 
 With those fixed, 3,000 programs under seeds 1 and 2 showed no more, on 6,802,014 output rows. To see that the test can find a leak, nine lag rules in the checker were weakened one at a time: the centred windows, the start-stamped bar, `asof` in both directions, the full-sample scales, `latest_revision`, comparisons and `where`. It caught all nine. A random test finds what it happens to draw, so this is evidence and not a proof.
 
+## The same programs live
+
+A live engine is given one row at a time, so it cannot read a row it has not been given. It can let a row out too soon and be wrong. `scripts/check_random_live.py` takes each feature of the random programs that the Python streaming backend accepts, feeds it row by row in time order, and compares everything that came out with pandas. Three faults turned up:
+
+- `fill` and `asof` of a stream from a panel gave each symbol the stream's rows from before the symbol's first own row, the same fault as in `where` above. All four live generators, Python, C++20, Rust and OCaml, had it, and the checks between them could not see it. pandas and the batch programs were right.
+- A centred window with an even width held one row too many, the one at its left edge, in the Python streaming backend. The compiled engines have no centred windows live.
+- A feature built on a `label`, such as a `lead` that is shifted back, compiled in the Python streaming backend and then stopped with a `NameError`.
+
+With those fixed, 3,188 features of 3,000 programs under seeds 1 and 2, each on two samples, gave the same 3,757,205 rows as pandas, at least 97% of them before the sample was over. Seven values were not compared, since they rest on the last digit, and two features had an infinite value on the way. 1,634 features use something the engine does not do and were refused with a message. The OCaml change has not been run: this needs Jane Street's `Incremental`, which was not at hand.
+
 ## Whole programs
 
 The soundness theorem took operators as functions that come with a proof of their reach. `Prog` is a program built only from the operators above, over streams, panels and universes, where an operator on streams works on a panel symbol by symbol. `program_noninterference` is the theorem for a feature that is a stream and `panel_noninterference` for one that is a panel: if the lag the checker works out is zero or less, two samples that agree on what is known by `T` give the same output at every moment up to `T`. No condition on an operator is left among their hypotheses. What is left:

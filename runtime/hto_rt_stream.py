@@ -555,22 +555,20 @@ class RollingNode(Node):
             valid = [v for _, v in self._win if not _is_nan(v)]
             self._emit(ts_ns, self._eval_values(valid))
         else:
-            # Centred window: half_w = width_ns // 2, covers [t - half_w, t + half_w]
-            # (or pandas center=True semantics for bar grids).
+            # A centred window is (t - w/2, t + w/2], closed on the right as a
+            # trailing one is: with an even w the row at t - w/2 is not in it.
             self._win.append((ts_ns, val))
             self._pending.append(ts_ns)
             half = self.width_ns // 2
             self._drain_centred(ts_ns - half)
 
     def _drain_centred(self, ready_up_to):
-        half = self.width_ns // 2
+        w = self.width_ns
         while self._pending and self._pending[0] <= ready_up_to:
             t = self._pending.popleft()
-            lo_t = t - half
-            hi_t = t + half
-            while self._win and self._win[0][0] < lo_t:
+            while self._win and -w >= 2 * (self._win[0][0] - t):
                 self._win.popleft()
-            valid = [v for u, v in self._win if lo_t <= u <= hi_t and not _is_nan(v)]
+            valid = [v for u, v in self._win if 2 * (u - t) <= w and not _is_nan(v)]
             self._emit(t, self._eval_values(valid))
 
     def on_watermark(self, src, wm_ns):
@@ -1186,7 +1184,7 @@ class PanelPairNode(PanelNode):
         self.kind_l = kind_l  # "panel" or "stream"
         self.kind_r = kind_r
         self.op_factory = op_factory
-        self.reads = reads  # True for asof/fill (don't cut stream before symbol's first row)
+        self.reads = reads  # asof/fill of a panel: the stream is only read, so not cut to the symbol's first row
         self._per_sym = {}  # sym -> (in_l, in_r, op_node)
         self._first_ts = {}  # sym -> first ts on panel side
         self._stream_hist = []  # (ts_ns, val) when one side is a stream

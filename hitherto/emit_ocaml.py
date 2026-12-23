@@ -128,8 +128,9 @@ def _pair(dst, a, b, maker, reads):
             dst, _RT, "true" if reads else "false", _var(a.id), _var(b.id), maker
         )
     if a.kind == "stream" and b.kind == "panel":
-        return "  let %s = %spanel_stream_pair ~flush ~reads:%s ~stream_left:true %s %s %s in" % (
-            dst, _RT, "true" if reads else "false", _var(b.id), _var(a.id), maker
+        # The stream gives the rows here, so it is cut whatever the operator.
+        return "  let %s = %spanel_stream_pair ~flush ~reads:false ~stream_left:true %s %s %s in" % (
+            dst, _RT, _var(b.id), _var(a.id), maker
         )
     raise emit.Unchecked("OCaml Incremental backend cannot pair `%s` with `%s`" % (a.kind, b.kind))
 

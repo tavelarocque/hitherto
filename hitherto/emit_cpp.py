@@ -680,8 +680,7 @@ def _emit_panel_stream_engine(ir_causal):
             step_lines.append("    op_%d_.step(b_%d_, b_%d_, flush_flag, b_%d_);" % (nid, l.id, r.id, nid))
         elif l.kind == "stream" and r.kind == "panel":
             members.append(
-                "  hto_rt::live::%s op_%d_{%s, %s, true, syms_};"
-                % (ps_cls, nid, make_expr, "true" if reads else "false")
+                "  hto_rt::live::%s op_%d_{%s, false, true, syms_};" % (ps_cls, nid, make_expr)
             )
             step_lines.append("    op_%d_.step(b_%d_, b_%d_, flush_flag, b_%d_);" % (nid, r.id, l.id, nid))
         else:

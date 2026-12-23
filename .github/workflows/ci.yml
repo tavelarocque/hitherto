@@ -115,6 +115,8 @@ jobs:
         run: python scripts/check_native_operators.py
       - name: random programs over every operator, none of which may see the future
         run: python scripts/check_random_leaks.py
+      - name: random features in the live engine, row by row, against pandas
+        run: python scripts/check_random_live.py
       - name: inputs out of order are refused by every batch backend
         run: python scripts/check_input_order.py
       - name: keywords and generated names as inputs, numbers and features, in every backend

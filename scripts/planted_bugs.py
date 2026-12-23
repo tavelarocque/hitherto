@@ -2729,6 +2729,37 @@ BUGS = [
         'denom = w - (w2 / w) if w > 0.0 else 0.0',
         'denom = w - (w2 / w)',
     ),
+    # --- random features in the live engine (docs/57) ---
+    (
+        'the streaming backend leaves out a label a feature is built on',
+        'hitherto/emit_stream.py',
+        '        if name not in needed:',
+        '        if decl["word"] == "label" or name not in needed:',
+    ),
+    (
+        'live, a stream filled from a panel has rows from before the symbol lists',
+        'hitherto/emit_stream.py',
+        '% (out, sv, xv, sk, xk, sk == emit.PANEL)',
+        '% (out, sv, xv, sk, xk, True)',
+    ),
+    (
+        'C++20 live, a stream filled from a panel is not cut',
+        'hitherto/emit_cpp.py',
+        'op_%d_{%s, false, true, syms_};',
+        'op_%d_{%s, true, true, syms_};',
+    ),
+    (
+        'Rust live, a stream filled from a panel is not cut',
+        'hitherto/emit_rust.py',
+        '"true" if reads and l.kind == "panel" else "false"',
+        '"true" if reads else "false"',
+    ),
+    (
+        'live, a centred window holds the row at its left edge',
+        'runtime/hto_rt_stream.py',
+        '            while self._win and -w >= 2 * (self._win[0][0] - t):\n                self._win.popleft()\n            valid',
+        '            while self._win and -w > 2 * (self._win[0][0] - t):\n                self._win.popleft()\n            valid',
+    ),
     # --- every operator in Rust and C++20, where/clip mixes, names, same-source nodes ---
     (
         'Rust centred window closed on the left',
@@ -4561,6 +4592,7 @@ STREAM_BACKEND_CHECK = ("stream backend", [sys.executable, "scripts/check_stream
 NATIVE_RUST_CHECK = ("native operators, Rust", [sys.executable, "scripts/check_native_operators.py", "--only", "rust"])
 NATIVE_CPP_CHECK = ("native operators, C++", [sys.executable, "scripts/check_native_operators.py", "--only", "cpp"])
 MIXES_CHECK = ("where and clip mixes", [sys.executable, "scripts/check_native_operators.py", "--only", "python"])
+RANDOM_LIVE_CHECK = ("random features live", [sys.executable, "scripts/check_random_live.py", "300", "0"])
 ORDER_CHECK = ("input order", [sys.executable, "scripts/check_input_order.py"])
 LEAN_MODEL_CHECK = ("lean model", [sys.executable, "scripts/check_lean_model.py"])
 RUST_CHECK = ("rust backend", [sys.executable, "scripts/check_ir_and_rust.py"])
@@ -4672,7 +4704,7 @@ def try_bug(work, bug):
         elif rel in STREAM_FILES:
             # The C++ live check holds the Python engine to C++ push for
             # push, which sees a row the Python engine lets out a push late.
-            checks = [STREAM_LIVE_CHECK, LATE_CHECK, STREAM_BACKEND_CHECK, MIXES_CHECK, NAMES_CHECK,
+            checks = [STREAM_LIVE_CHECK, RANDOM_LIVE_CHECK, LATE_CHECK, STREAM_BACKEND_CHECK, MIXES_CHECK, NAMES_CHECK,
                       CPP_LIVE_CHECK]
         elif rel in RUST_FILES:
             checks = [ORDER_CHECK, NATIVE_RUST_CHECK, RUST_CHECK, RUST_LIVE_CHECK, NAMES_CHECK, LEAN_MODEL_CHECK]

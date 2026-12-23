@@ -5,7 +5,8 @@ tick-by-tick `StreamEngine` backed by `runtime/hto_rt_stream.py`.
 
 Because the type checker guarantees every `feature` has lag <= 0, only
 declarations reachable from `feature` outputs are emitted into the live
-DAG; `label` declarations (which may look ahead) are omitted.
+DAG. A `label`, which may look ahead, is there only if a feature is built
+on it, and is never given out.
 """
 
 import os
@@ -170,8 +171,8 @@ class _Builder:
                 self.add("%s = hto_rt_stream.AsofNode(%s, %s)" % (out, av, bv))
                 return out, emit.STREAM
             self.add(
-                '%s = hto_rt_stream.PanelPairNode(%s, %s, "%s", "%s", lambda a, b: hto_rt_stream.AsofNode(a, b), reads=True)'
-                % (out, av, bv, ak, bk)
+                '%s = hto_rt_stream.PanelPairNode(%s, %s, "%s", "%s", lambda a, b: hto_rt_stream.AsofNode(a, b), reads=%s)'
+                % (out, av, bv, ak, bk, ak == emit.PANEL)
             )
             return out, emit.PANEL
         if f == "zscore" and len(args) == 2:
@@ -253,8 +254,8 @@ class _Builder:
                 self.add("%s = hto_rt_stream.FillStreamNode(%s, %s)" % (out, sv, xv))
                 return out, emit.STREAM
             self.add(
-                '%s = hto_rt_stream.PanelPairNode(%s, %s, "%s", "%s", lambda a, b: hto_rt_stream.FillStreamNode(a, b), reads=True)'
-                % (out, sv, xv, sk, xk)
+                '%s = hto_rt_stream.PanelPairNode(%s, %s, "%s", "%s", lambda a, b: hto_rt_stream.FillStreamNode(a, b), reads=%s)'
+                % (out, sv, xv, sk, xk, sk == emit.PANEL)
             )
             return out, emit.PANEL
         if f == "present" and len(args) == 1:
@@ -332,7 +333,9 @@ def program(source, checked):
                 env.known[name] = env.known[node.text]
             continue
 
-        if decl["word"] == "label" or name not in needed:
+        # A label no feature is built on is left out. One that is, such as a
+        # `lead` shifted back again, is wired in and not given out.
+        if name not in needed:
             env.kinds[name] = value[0]
             env.bounds[name] = emit.bound_of(env, node)
             continue

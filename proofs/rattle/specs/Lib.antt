@@ -1,0 +1,30 @@
+-- What backward `asof` computes, for the contract in src/lib.rt.
+-- `latest` says what `latest` does in proofs/HithertoSoundness.lean, by recursion on
+-- the rows. UNCHECKED as Rattle; its text below the imports is checked by AnTT.
+
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, leb, ℕ, ⊤, ◌∷◌, ◌≤◌
+from std.List use map
+
+-- Every stamp of the list is at or after `lo`.
+abbrev pub AllFrom : ℕ → List ℕ → Type 0
+AllFrom _ [] = ⊤
+AllFrom lo (x ∷ xs) = (lo ≤ x) × AllFrom lo xs
+
+-- In order. Equal stamps are allowed.
+abbrev pub Sorted : List ℕ → Type 0
+Sorted [] = ⊤
+Sorted (x ∷ xs) = AllFrom x xs × Sorted xs
+
+-- The first if it has a value, and otherwise the second.
+abbrev pub later : Option ℕ → Option ℕ → Option ℕ
+later (Some x) _ = Some x
+later None y = y
+
+-- The value of the last row stamped at or before `t`.
+abbrev pub latest : ℕ → List ℕ → List ℕ → Option ℕ
+latest _ [] _ = None
+latest _ (_ ∷ _) [] = None
+latest t (u ∷ us) (v ∷ vs) = later (latest t us vs) (cond (leb u t) (Some v) None)
+
+abbrev pub asof : List ℕ → List ℕ → List ℕ → List (Option ℕ)
+asof clock stamps vals = map (λ t. latest t stamps vals) clock

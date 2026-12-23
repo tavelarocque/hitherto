@@ -486,6 +486,14 @@ theorem latest_cons_le {V : Type} {t : Int} {r : Int × V} {b : Rows V} (h : r.1
   rw [List.filter_cons_of_pos (by simpa using h), List.getLast?_cons]
   cases (List.filter (fun r => decide (r.1 <= t)) b).getLast? <;> simp
 
+/-- `latest` by recursion on the rows, which is how `proofs/rattle/specs/Lib.antt` says it. -/
+theorem latest_cons {V : Type} (t : Int) (r : Int × V) (b : Rows V) :
+    latest t (r :: b) = (latest t b).or (if r.1 <= t then some r.2 else none) := by
+  by_cases h : r.1 <= t
+  · rw [latest_cons_le h]; simp [h]
+  · have : upTo t (r :: b) = upTo t b := by simp [upTo, h]
+    simp [latest, this, h]
+
 theorem latest_none_of_gt {V : Type} {t : Int} {b : Rows V} (h : ∀ r ∈ b, t < r.1) :
     latest t b = none := by
   have : upTo t b = [] := by

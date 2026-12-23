@@ -1,0 +1,29 @@
+#![targets("x86_64-linux")]
+
+// Backward `asof`, the loop of `asof` in runtime/hto_rt.rs.
+//
+// UNCHECKED DRAFT. No Rattle compiler has read this file.
+//
+// It differs from the runtime in three ways: stamps are `u64` and not `i64`, a
+// value is an opaque `u64` (the bits of a double, say), and a tick with no row
+// behind it gives `None` where the runtime gives a NaN.
+
+#[total]
+pub fn asof(clock: &[u64], stamps: &[u64], vals: &[u64]) -> Vec<Option<u64>>
+    requires clock_in_order { specs.Sorted clock.now }
+    requires rows_in_order { specs.Sorted stamps.now }
+    requires paired { length vals.now ≡ length stamps.now }
+    ensures { result ≡ specs.asof clock.now stamps.now vals.now }
+{
+    let mut out = Vec::new();
+    let mut last: Option<u64> = None;
+    let mut j = 0;
+    for &t in clock {
+        while j < stamps.len() && stamps[j] <= t {
+            last = Some(vals[j]);
+            j += 1;
+        }
+        out.push(last);
+    }
+    out
+}

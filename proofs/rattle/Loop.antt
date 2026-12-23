@@ -1,0 +1,130 @@
+-- The loop of src/lib.rt computes specs/Lib.antt. Checked by AnTT, the proof
+-- checker Rattle uses, with scripts/check_antt.py. `loop` was copied from the
+-- Rattle text by hand: no Rattle compiler has tied the two together.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from hitherto.Spec use AllFrom, Sorted, asof, later, latest
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+later-assoc : (a b c : Option ℕ) → later (later a b) c ≡ later a (later b c)
+later-assoc None b c = refl
+later-assoc (Some x) b c = refl
+
+later-none : (a : Option ℕ) → later a None ≡ a
+later-none None = refl
+later-none (Some x) = refl
+
+leb-yes : (u t : ℕ) → u ≤ t → leb u t ≡ true
+leb-yes u t h = grind
+
+leb-no : (u t : ℕ) → t < u → leb u t ≡ false
+leb-no u t h = grind
+
+-- A row at or before `t` may be passed: what it says is kept in `last`.
+pub pass : (t u v : ℕ) (us vs : List ℕ) (last : Option ℕ) → u ≤ t
+  → later (latest t us vs) (Some v) ≡ later (latest t (u ∷ us) (v ∷ vs)) last
+pass t u v us vs last h =
+  rw (leb-yes u t h, later-assoc (latest t us vs) (Some v) last) refl
+
+-- Past the first row after `t` there is nothing to find.
+none-after : (t lo : ℕ) (us vs : List ℕ) → t < lo → AllFrom lo us → latest t us vs ≡ None
+none-after t lo [] vs h all = refl
+none-after t lo (u ∷ us) [] h all = refl
+none-after t lo (u ∷ us) (v ∷ vs) h all =
+  let below : t < u = omega (h, all.0) in
+  rw (none-after t lo us vs h all.1, leb-no u t below) refl
+
+pub stop : (t u : ℕ) (us vs : List ℕ) → t < u → AllFrom u us → latest t (u ∷ us) vs ≡ None
+stop t u us [] h all = refl
+stop t u us (v ∷ vs) h all = rw (none-after t u us vs h all, leb-no u t h) refl
+
+-- The inner `while`: the stamps and values not yet passed, and `last`.
+pub advance : ℕ → List ℕ → List ℕ → Option ℕ → List ℕ × List ℕ × Option ℕ
+advance t [] vs last = ([], vs, last)
+advance t (u ∷ us) [] last = (u ∷ us, [], last)
+advance t (u ∷ us) (v ∷ vs) last = cond (leb u t) (advance t us vs (Some v)) (u ∷ us, v ∷ vs, last)
+
+-- The outer `for`.
+pub loop : List ℕ → List ℕ → List ℕ → Option ℕ → List (Option ℕ)
+loop [] us vs last = []
+loop (t ∷ ts) us vs last =
+  let s = advance t us vs last in s.2 ∷ loop ts s.0 s.1 s.2
+
+-- What the `while` leaves is as good as what it was given, at `t` and at any later tick.
+Good : ℕ → List ℕ → List ℕ → Option ℕ → List ℕ × List ℕ × Option ℕ → Type 0
+Good t us vs last s =
+  (s.2 ≡ later (latest t us vs) last)
+  × ((t' : ℕ) → t ≤ t' → later (latest t' s.0 s.1) s.2 ≡ later (latest t' us vs) last)
+  × Sorted s.0
+
+good : (t : ℕ) (us vs : List ℕ) (last : Option ℕ) → Sorted us → Good t us vs last (advance t us vs last)
+unfolding Good advance
+good t [] vs last sorted = (refl, λ t' h. refl, sorted)
+good t (u ∷ us) [] last sorted = (refl, λ t' h. refl, sorted)
+good t (u ∷ us) (v ∷ vs) last sorted = go (good t us vs (Some v) sorted.1) (leb u t) refl
+  where
+    go : Good t us vs (Some v) (advance t us vs (Some v)) → (b : Bool) → leb u t ≡ b
+      → Good t (u ∷ us) (v ∷ vs) last (cond b (advance t us vs (Some v)) (u ∷ us, v ∷ vs, last))
+    go ih true e =
+      let at : u ≤ t = grind in
+      ( ih.0 ∙ pass t u v us vs last at
+      , λ t' h. ih.1 t' h ∙ pass t' u v us vs last (omega (h, at))
+      , ih.2)
+    go ih false e =
+      let gt : t < u = grind in
+      (rw (stop t u us (v ∷ vs) gt sorted.0) refl, λ t' h. refl, sorted)
+
+map-from : (t : ℕ) (ts : List ℕ) (f g : ℕ → Option ℕ) → AllFrom t ts
+  → ((t' : ℕ) → t ≤ t' → f t' ≡ g t') → map f ts ≡ map g ts
+map-from t [] f g all same = refl
+map-from t (x ∷ xs) f g all same =
+  rw (same x all.0, map-from t xs f g all.1 same) refl
+
+loop-is : (ts us vs : List ℕ) (last : Option ℕ) → Sorted ts → Sorted us
+  → loop ts us vs last ≡ map (λ t. later (latest t us vs) last) ts
+unfolding loop Good
+loop-is [] us vs last hts hus = refl
+loop-is (t ∷ ts) us vs last hts hus =
+  let s = advance t us vs last in
+  let g : Good t us vs last s = good t us vs last hus in
+  ap (λ x. x ∷ loop ts s.0 s.1 s.2) g.0
+  ∙ ap (λ xs. later (latest t us vs) last ∷ xs)
+      (loop-is ts s.0 s.1 s.2 hts.1 g.2
+        ∙ map-from t ts (λ t'. later (latest t' s.0 s.1) s.2) (λ t'. later (latest t' us vs) last) hts.0 g.1)
+
+-- On a clock and rows in order, the loop computes what the contract says.
+pub loop-correct : (clock stamps vals : List ℕ) → Sorted clock → Sorted stamps
+  → loop clock stamps vals None ≡ asof clock stamps vals
+loop-correct clock stamps vals hc hs =
+  loop-is clock stamps vals None hc hs
+  ∙ ap (λ f. map f clock) (λ i t. later-none (latest t stamps vals) i)
+
+-- The rows stamped at or before `T`, stamps and values.
+abbrev pub known : ℕ → List ℕ → List ℕ → List ℕ × List ℕ
+known T [] vs = ([], vs)
+known T (u ∷ us) [] = (u ∷ us, [])
+known T (u ∷ us) (v ∷ vs) =
+  let k = known T us vs in cond (leb u T) (u ∷ k.0, v ∷ k.1) k
+
+-- No look-ahead: a tick at or before `T` reads the same from the rows known by `T`.
+pub latest-known : (t T : ℕ) (us vs : List ℕ) → t ≤ T
+  → latest t us vs ≡ latest t (known T us vs).0 (known T us vs).1
+latest-known t T [] vs h = refl
+latest-known t T (u ∷ us) [] h = refl
+latest-known t T (u ∷ us) (v ∷ vs) h = go (latest-known t T us vs h) (leb u T) refl
+  where
+    k : List ℕ × List ℕ
+    k = known T us vs
+    go : latest t us vs ≡ latest t k.0 k.1 → (b : Bool) → leb u T ≡ b
+      → latest t (u ∷ us) (v ∷ vs)
+        ≡ latest t (cond b (u ∷ k.0, v ∷ k.1) k).0 (cond b (u ∷ k.0, v ∷ k.1) k).1
+    go ih true e = ap (λ x. later x (cond (leb u t) (Some v) None)) ih
+    go ih false e =
+      let gt : T < u = grind in
+      let past : t < u = omega (gt, h) in
+      ap (λ b. later (latest t us vs) (cond b (Some v) None)) (leb-no u t past)
+      ∙ later-none (latest t us vs) ∙ ih

@@ -502,6 +502,7 @@ scripts/check_native_operators.py  every operator in Rust and C++20 against pand
                       mix of numbers, streams and panels in Rust, C++20, Polars and the Python streaming backend
 scripts/check_input_order.py  inputs out of order, off their grid or of unequal lengths, refused by pandas, Rust and C++20
 scripts/check_lean_model.py  the Lean models of asof, rolling and bar and runtime/hto_rt.rs on the same random cases
+scripts/check_antt.py  the mathematics of the Rattle draft of asof, with AnTT (needs a build of it; not in CI)
 scripts/check_names.py  every keyword and generated name, as an input, a number and a feature, in every backend
 scripts/demo_universe.py  what a list of stocks made with hindsight knows
 scripts/fair_baseline.py  the same at looser tests, with a second route and an interval

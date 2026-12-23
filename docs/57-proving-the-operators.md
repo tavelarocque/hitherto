@@ -21,6 +21,18 @@ The first of these was a fault in the runtimes and not only a remark about the m
 
 Every generated Rust and C++20 `run` now checks its inputs first: strictly increasing stamps, stamps on the declared bar grid, and as many values as stamps. Rust panics and C++20 throws `std::invalid_argument`, each naming the input. The live engines already refused a row that came too late. `scripts/check_input_order.py` hands the same inputs to pandas, Rust and C++20, 3 good and 8 bad, and there are nine new planted bugs, all caught. A `Bitemporal` input is not checked here.
 
+## A contract for `asof` in Rattle
+
+[Rattle](https://github.com/anthropics/rattle) is a language like Rust in which a function carries a contract, and the compiler wants a proof that the machine code keeps it. That would close the gap this page leaves open, between a model of a loop and the loop. `proofs/rattle/` holds a draft for backward `asof`:
+
+- `src/lib.rt` is the loop with its contract: given a clock and stamps in order, and as many values as stamps, the result is `specs.asof` of them.
+- `specs/Lib.antt` says what that is, by recursion on the rows. `latest_cons` in the Lean file proves that Lean's `latest` obeys the same recursion.
+- `Loop.antt` proves, for the loop written again as a function on lists, that it computes `specs.asof` (`loop-correct`), and that a tick at or before `T` reads the same from the rows known by `T` (`latest-known`). A contract speaks of one run, and no look-ahead compares two, so the contract asks for more: the exact answer, from which the second statement follows.
+
+What has been checked, and what has not. AnTT, the proof checker that Rattle uses, accepts the specification and both theorems (`scripts/check_antt.py`), and refuses them when the loop compares the wrong way round, when the contract asks for the first row, or when the clock need not be in order. No Rattle compiler has read `src/lib.rt`. Nothing ties `loop` to it but a reading of the two side by side. Rattle's documents ask for 16 GB of memory to run it and 32 GB to build it, which was more than was at hand. It is also a research preview that its authors say has known holes. So this is a second proof about a model, in the checker that a proof about the machine code would use, and not that proof.
+
+The draft has stamps as `u64` where the runtime has `i64`, and a value it never looks into where the runtime has a double.
+
 ## `rolling`
 
 A window is two positions in the rows, `left` and `right`, that only move forward. What Lean models is which rows lie between them. What is done with those rows is any function at all, called `agg`, so floating point never enters.

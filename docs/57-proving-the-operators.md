@@ -29,7 +29,15 @@ A window is two positions in the rows, `left` and `right`, that only move forwar
 - **Centred.** `centreLoop_correct`: the row at `t` gets the rows in `(t - lo, t + hi]`, where `hi` is half the width rounded down. The checker adds half rounded up, which is the same or one nanosecond more, so it is on the safe side (`sound_centred`).
 - **Centred on a bar grid.** There the checker adds less: only the whole bars that fit in half the width. `reach_semRollingBar` proves that is enough, because between bars there are no rows to see.
 
-Trailing sum, mean and std do not go through this loop. They are added up in blocks, by `rolling_own_rows`, and that is tested and not modelled. The queue that trailing `min` and `max` keep, and the count kept beside it, are not modelled either.
+Trailing sum, mean and std do not go through this loop. They are added up in blocks, by `rolling_own_rows`, and that is tested and not modelled.
+
+## The queue of trailing `min` and `max`
+
+Looking through a whole window at every row would be slow, so the runtime keeps a queue. A new value first removes from the back every value it makes useless: for `min`, those at or above it, which can never be the smallest again while it is there. Then it joins at the back. Rows that leave the window leave from the front. The answer is read off the front.
+
+`queueLoop_correct` proves that the front of the queue at `t` is `least` of the window `(t - w, t]`, and `least_spec` and `least_eq_none` say what that is: a value of the window that no other value of the window comes before, or missing when no row in it has a value. The proof carries one fact from row to row: the queue holds exactly the rows that come before every later row in the order (`leaders`).
+
+`min` and `max` are one proof, with the order turned round. Only comparisons are used, so it covers doubles, with a NaN as a missing value. It does not tell 0.0 from -0.0. The least count that `rolling` can be asked for is not in the model.
 
 ## `bar`
 
@@ -45,7 +53,7 @@ Two things are modelled: which rows a bar holds, and which bars exist.
 
 ## Are the models the same loops?
 
-A slip in copying a loop into Lean would leave a true theorem about the wrong program. `scripts/check_lean_model.py` takes the definitions out of the proof file, runs them with `lean --run`, and runs `runtime/hto_rt.rs` on the same random cases, 4,000 for each of the four operators. They agree on all of them. Half the cases have their stamps in order (all of them for `bar`), and there both also match a third version written in Python from the statement of the theorem. The others are out of order, where the theorems say nothing, and the loops still agree, including where both versions of `asof` read the future. In a window or a bar the value of row `i` is `2^i`, so that a total says exactly which rows were in it. For stamps in order the trailing sums that are added up in blocks are held to the same totals. Bugs put into the Rust loops and into the models are each reported.
+A slip in copying a loop into Lean would leave a true theorem about the wrong program. `scripts/check_lean_model.py` takes the definitions out of the proof file, runs them with `lean --run`, and runs `runtime/hto_rt.rs` on the same random cases, 4,000 for each of the six kinds. They agree on all of them. Half the cases have their stamps in order (all of them for `min`, `max` and `bar`), and there both also match a third version written in Python from the statement of the theorem. The others are out of order, where the theorems say nothing, and the loops still agree, including where both versions of `asof` read the future. In a window or a bar the value of row `i` is `2^i`, so that a total says exactly which rows were in it. For stamps in order the trailing sums that are added up in blocks are held to the same totals. Bugs put into the Rust loops and into the models are each reported.
 
 That is a test, on the cases it draws, while the proofs cover all inputs in order. Together they say the Rust loops very likely compute what was proved, and not that they are proved to.
 

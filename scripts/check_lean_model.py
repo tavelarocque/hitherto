@@ -2,16 +2,17 @@
 """The Lean model of an operator and the Rust operator give the same answers.
 
 proofs/HithertoSoundness.lean proves things about `asofLoop`, `trailLoop` and
-`centreLoop` and `barLoop`, models of the loops of backward asof, of trailing and
-centred rolling and of bar in runtime/hto_rt.rs. Nothing in the proof reads the Rust, so a slip in
+`centreLoop`, `queueLoop` and `barLoop`, models of the loops of backward asof, of
+trailing and centred rolling, of the queue of trailing min and max, and of bar in
+runtime/hto_rt.rs. Nothing in the proof reads the Rust, so a slip in
 copying the loop would leave a true theorem about the wrong program. This runs
 both on the same random cases: the definitions out of the proof file itself,
 through `lean --run`, and the runtime through rustc.
 
 It is a test and not a proof: it covers the cases it draws. Half of them have
 stamps out of order, where the theorems say nothing but the two loops should
-still agree; bar is given stamps in order only, since the Rust one cannot take
-others. In an asof a value is its row's number, so handing over the wrong
+still agree. Bar, min and max are given stamps in order only: the Rust bar cannot
+take others, and the queue drops rows by position in Rust and by stamp in Lean. In an asof a value is its row's number, so handing over the wrong
 row shows even where two rows carry the same stamp. In a window the value of
 row i is 2^i, so a sum says exactly which rows were in it.
 
@@ -57,6 +58,10 @@ partial def main : IO Unit := do
     let w := w.toInt!
     let b := numbered (fun n => 2 ^ n) 0 (ints rows)
     IO.println (answer ((Hitherto.centreLoop (w / 2 + w % 2) (w / 2) (ints rows) [] b).map total))
+  | [kind@"min", w, vals, rows] | [kind@"max", w, vals, rows] =>
+    let key := fun (v : Int) => if kind == "min" then v else -v
+    let vals := ((vals.splitOn ",").filter (fun x => !x.isEmpty)).map (fun x => x.toInt?)
+    IO.println (answer (Hitherto.queueLoop key w.toInt! ((ints rows).zip vals) []))
   | ["bar", w, stop, rows] =>
     let bars := Hitherto.barLoop w.toInt! stop.toInt! (numbered (fun n => 2 ^ n) 0 (ints rows))
     IO.println ("= " ++ ",".intercalate (bars.map (fun b => s!"{b.1}:{(total b.2).get!}")))
@@ -96,7 +101,12 @@ fn main() {
             println!("= {}", said.join(","));
             continue;
         }
-        let val = if a[0] == "asof" {
+        let val = if a[0] == "min" || a[0] == "max" {
+            // The values come in the clock's place, x for a missing one.
+            let mut s = stream(a[3], |_| 0.0);
+            s.val = a[2].split(',').filter(|x| !x.is_empty()).map(|x| x.parse().unwrap_or(f64::NAN)).collect();
+            hto_rt::rolling(&s, a[1].parse().unwrap(), "trailing", a[0], None).val
+        } else if a[0] == "asof" {
             hto_rt::asof(&stream(a[2], |i| i as f64), &stream(a[3], |i| i as f64), "backward").val
         } else {
             // The runtime adds a trailing sum up in blocks and not with the loop
@@ -126,7 +136,8 @@ fn main() {
 """
 
 
-KINDS = ("asof", "trailing", "centred", "bar")
+KINDS = ("asof", "trailing", "centred", "min", "max", "bar")
+IN_ORDER = ("min", "max", "bar")  # their odd cases are in order too, with equal stamps
 
 
 def find(name, *places):
@@ -152,6 +163,9 @@ def by_definition(kind, w, clock, rows):
     if kind == "bar":
         ends = range(-(-rows[0] // w) * w, -(-clock[0] // w) * w + 1, w) if rows else ()
         return ["%d:%d" % (e, sum(2**i for i, u in enumerate(rows) if e - w < u <= e)) for e in ends]
+    if kind in ("min", "max"):
+        held = [[v for v, u in zip(clock, rows) if v != "x" and t - w < u <= t] for t in rows]
+        return [(min if kind == "min" else max)(vs, default=None) for vs in held]
     ahead = 0 if kind == "trailing" else w // 2
     return [sum(2**i for i, u in enumerate(rows) if t + ahead - w < u <= t + ahead) for t in rows]
 
@@ -167,10 +181,11 @@ def main():
     drawn = []
     for kind in KINDS:
         for i in range(cases):
-            # Every bar case is in order, and the odd ones may have equal stamps.
-            rows = draw(rng, i % 2 == 0 or kind == "bar", kind != "asof" and i % 2 == 0)
+            rows = draw(rng, i % 2 == 0 or kind in IN_ORDER, kind != "asof" and i % 2 == 0)
             if kind == "bar":
                 clock = [max(rows, default=0) + rng.choice([0, 0, 1, 7, 30])]
+            elif kind in ("min", "max"):
+                clock = [rng.choice(["x", rng.randint(-4, 4), rng.randint(-4, 4)]) for _ in rows]
             else:
                 clock = draw(rng, i % 2 == 0) if kind == "asof" else []
             drawn.append((kind, rng.randint(1, 12), clock, rows))
@@ -212,8 +227,8 @@ def main():
         print("no case out of order read the future, so the cases are too tame to test the loops there")
         return 1
     print(
-        "the Lean models of backward asof, trailing rolling, centred rolling and bar agree with runtime/hto_rt.rs "
-        "on %d cases each, %d of them in order (every one for bar); out of order, both asofs read the future in %d"
+        "the Lean models of backward asof, trailing rolling, centred rolling, the min and max queue and bar agree with runtime/hto_rt.rs "
+        "on %d cases each, %d of them in order (every one for min, max and bar); out of order, both asofs read the future in %d"
         % (cases, (cases + 1) // 2, leaks)
     )
     return 0

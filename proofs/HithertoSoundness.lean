@@ -1156,4 +1156,246 @@ theorem own_end_leaks : ∃ s1 s2 : Stream Nat, (forall u : Int, u <= 5 -> s1 u 
   have : u ≠ 9 := by omega
   simp [this]
 
+-- ---------------------------------------------------------------------------
+-- The queue of trailing `min` and `max` in runtime/hto_rt.rs
+--
+-- `key` puts the values in order: itself for min, its negative for max. Only
+-- comparisons are used, so doubles are covered too, NaN being a missing value
+-- here, `none`. Two values with one key, as 0.0 and -0.0, are not told apart.
+-- ---------------------------------------------------------------------------
+
+/-- The rows that have a value. -/
+def valid {V : Type} (b : Rows (Option V)) : Rows V :=
+  b.filterMap (fun r => r.2.map (fun v => (r.1, v)))
+
+/-- Drop from the back of the queue the values the new one makes useless. -/
+def popBack {V : Type} (key : V -> Int) (v : V) (dq : Rows V) : Rows V :=
+  (dq.reverse.dropWhile (fun q => decide (key v <= key q.2))).reverse
+
+/-- A new row joins the queue at the back, unless it is missing. -/
+def push {V : Type} (key : V -> Int) (r : Int × Option V) (dq : Rows V) : Rows V :=
+  match r.2 with
+  | some v => popBack key v dq ++ [(r.1, v)]
+  | none => dq
+
+/-- The loop: push, drop what has left the window from the front, read the front. The
+    runtime drops a row from the queue as `left` passes it, and this by its stamp, which
+    is the same thing when the stamps are in order. -/
+def queueLoop {V : Type} (key : V -> Int) (w : Int) : Rows (Option V) -> Rows V -> List (Option V)
+  | [], _ => []
+  | r :: rest, dq =>
+    let dq := dropOld (r.1 - w) (push key r dq)
+    dq.head?.map (·.2) :: queueLoop key w rest dq
+
+/-- What the queue holds: each row that comes before every later row in the order. -/
+def leaders {V : Type} (key : V -> Int) : Rows V -> Rows V
+  | [] => []
+  | x :: xs => if xs.all (fun y => decide (key x.2 < key y.2)) then x :: leaders key xs else leaders key xs
+
+theorem leaders_sublist {V : Type} (key : V -> Int) (b : Rows V) :
+    (leaders key b).Sublist b := by
+  induction b with
+  | nil => simp [leaders]
+  | cons x xs ih =>
+    unfold leaders
+    split
+    · exact ih.cons_cons x
+    · exact ih.cons x
+
+theorem leaders_increase {V : Type} (key : V -> Int) (b : Rows V) :
+    (leaders key b).Pairwise (fun x y => key x.2 < key y.2) := by
+  induction b with
+  | nil => simp [leaders]
+  | cons x xs ih =>
+    unfold leaders
+    split
+    · next h =>
+      refine List.pairwise_cons.mpr ⟨fun y hy => ?_, ih⟩
+      have := List.all_eq_true.mp h y ((leaders_sublist key xs).subset hy)
+      simpa using this
+    · exact ih
+
+theorem leaders_append {V : Type} (key : V -> Int) (r : Int × V) (b : Rows V) :
+    leaders key (b ++ [r]) = (leaders key b).filter (fun q => decide (key q.2 < key r.2)) ++ [r] := by
+  induction b with
+  | nil => simp [leaders]
+  | cons x xs ih =>
+    simp only [List.cons_append, leaders, List.all_append, List.all_cons, List.all_nil, Bool.and_true]
+    by_cases h1 : xs.all (fun y => decide (key x.2 < key y.2)) = true
+    · by_cases h2 : key x.2 < key r.2 <;> simp [h1, h2, ih]
+    · simp [h1, ih]
+
+/-- On a queue whose values increase, popping from the back is a filter. -/
+theorem popBack_eq {V : Type} (key : V -> Int) (v : V) (dq : Rows V)
+    (h : dq.Pairwise (fun x y => key x.2 < key y.2)) :
+    popBack key v dq = dq.filter (fun q => decide (key q.2 < key v)) := by
+  unfold popBack
+  have hr : dq.reverse.Pairwise (fun x y => key y.2 < key x.2) := List.pairwise_reverse.mpr h
+  have gen : ∀ l : Rows V, l.Pairwise (fun x y => key y.2 < key x.2) ->
+      l.dropWhile (fun q => decide (key v <= key q.2)) = l.filter (fun q => decide (key q.2 < key v)) := by
+    intro l
+    induction l with
+    | nil => intro _; rfl
+    | cons x xs ih =>
+      intro hl
+      have hl' := List.pairwise_cons.mp hl
+      by_cases hx : key v <= key x.2
+      · have h2 : ¬ key x.2 < key v := by omega
+        simp [List.dropWhile, hx, h2, ih hl'.2]
+      · have hall : (x :: xs).filter (fun q => decide (key q.2 < key v)) = x :: xs := by
+          rw [List.filter_eq_self]
+          intro q hq
+          cases List.mem_cons.mp hq with
+          | inl e => subst e; simp; omega
+          | inr m => have := hl'.1 q m; simp; omega
+        rw [hall]; simp [List.dropWhile, hx]
+  rw [gen _ hr, List.filter_reverse, List.reverse_reverse]
+
+theorem push_eq {V : Type} (key : V -> Int) (r : Int × Option V) (b : Rows (Option V)) :
+    push key r (leaders key (valid b)) = leaders key (valid (b ++ [r])) := by
+  obtain ⟨t, o⟩ := r
+  cases o with
+  | none => simp [push, valid]
+  | some v =>
+    simp only [push, valid, List.filterMap_append]
+    rw [popBack_eq key v _ (leaders_increase key _)]
+    simpa using (leaders_append key (t, v) _).symm
+
+/-- Rows that leave the window leave the queue from the front, and nothing else changes. -/
+theorem leaders_after {V : Type} (key : V -> Int) (c : Int) : ∀ b : Rows V, SortedRows b ->
+    after c (leaders key b) = leaders key (after c b) := by
+  intro b
+  induction b with
+  | nil => intro _; rfl
+  | cons x xs ih =>
+    intro hs
+    have hs' := List.pairwise_cons.mp hs
+    by_cases hx : c < x.1
+    · have keep : ∀ l : Rows V, (∀ q ∈ l, c < q.1) -> after c l = l := by
+        intro l hl
+        unfold after
+        rw [List.filter_eq_self]
+        intro q hq
+        simpa using hl q hq
+      have hall : ∀ q ∈ x :: xs, c < q.1 := by
+        intro q hq
+        cases List.mem_cons.mp hq with
+        | inl e => subst e; exact hx
+        | inr m => have := hs'.1 q m; omega
+      rw [keep _ hall, keep _ (fun q hq => hall q ((leaders_sublist key _).subset hq))]
+    · have h1 : after c (x :: xs) = after c xs := by simp [after, hx]
+      rw [h1, ← ih hs'.2]
+      have h2 : leaders key (x :: xs) = if xs.all (fun y => decide (key x.2 < key y.2))
+        then x :: leaders key xs else leaders key xs := rfl
+      rw [h2]
+      split
+      · simp [after, hx]
+      · rfl
+
+theorem valid_after {V : Type} (c : Int) (b : Rows (Option V)) :
+    valid (after c b) = after c (valid b) := by
+  unfold valid after
+  rw [List.filterMap_filter, List.filter_filterMap]
+  congr 1
+  funext r
+  obtain ⟨t, o⟩ := r
+  cases o <;> by_cases h : c < t <;> simp [Option.filter, h]
+
+theorem sorted_valid {V : Type} {b : Rows (Option V)} (h : SortedRows b) : SortedRows (valid b) := by
+  unfold SortedRows valid
+  rw [List.pairwise_filterMap]
+  refine h.imp ?_
+  intro x y hxy r hr q hq
+  simp only [Option.map_eq_some_iff] at hr hq
+  obtain ⟨_, _, rfl⟩ := hr
+  obtain ⟨_, _, rfl⟩ := hq
+  exact hxy
+
+/-- The value at the front of the queue for a window. -/
+def least {V : Type} (key : V -> Int) (b : Rows (Option V)) : Option V :=
+  (leaders key (valid b)).head?.map (·.2)
+
+theorem queueLoop_spec {V : Type} (key : V -> Int) (w : Int) : ∀ (rest win : Rows (Option V)),
+    SortedRows (win ++ rest) ->
+    queueLoop key w rest (leaders key (valid win)) = (trailLoop w rest win).map (least key) := by
+  intro rest
+  induction rest with
+  | nil => intros; rfl
+  | cons r rest ih =>
+    intro win hw
+    have hw2 : SortedRows ((win ++ [r]) ++ rest) := by simpa using hw
+    have p := List.pairwise_append.mp hw2
+    have step : dropOld (r.1 - w) (push key r (leaders key (valid win)))
+        = leaders key (valid (dropOld (r.1 - w) (win ++ [r]))) := by
+      rw [push_eq, dropOld_eq_after p.1, valid_after, ← leaders_after key _ _ (sorted_valid p.1)]
+      exact dropOld_eq_after ((sorted_valid p.1).sublist (leaders_sublist key _))
+    simp only [queueLoop, trailLoop, List.map_cons]
+    rw [step, ih _ ?_]
+    · rfl
+    · rw [dropOld_eq_after p.1]
+      exact List.pairwise_append.mpr ⟨sorted_after p.1, p.2.1,
+        fun a ha b hb => p.2.2 a (List.mem_filter.mp ha).1 b hb⟩
+
+/-- At each row the front of the queue is `least` of the window `(t - w, t]`. -/
+theorem queueLoop_correct {V : Type} (key : V -> Int) (w : Int) (b : Rows (Option V))
+    (hb : StrictRows b) :
+    queueLoop key w b [] = b.map (fun r => least key (window (r.1 - w) r.1 b)) := by
+  have := queueLoop_spec key w b [] (by simpa using sorted_of_strict hb)
+  rw [trailLoop_correct w b hb] at this
+  simpa [valid, leaders, List.map_map, Function.comp_def] using this
+
+/-- `least` is missing exactly when no row has a value. -/
+theorem least_eq_none {V : Type} (key : V -> Int) (b : Rows (Option V)) :
+    least key b = none ↔ valid b = [] := by
+  unfold least
+  generalize valid b = l
+  cases h : l with
+  | nil => simp [leaders]
+  | cons x xs =>
+    have : leaders key (x :: xs) ≠ [] := by
+      clear h
+      induction xs generalizing x with
+      | nil => simp [leaders]
+      | cons y ys ih =>
+        unfold leaders
+        split
+        · simp
+        · exact ih y
+    simp [this]
+
+/-- `least` is a value of the window, and no value of the window comes before it. -/
+theorem least_spec {V : Type} (key : V -> Int) (b : Rows (Option V)) (v : V)
+    (h : least key b = some v) :
+    (∃ t, (t, v) ∈ valid b) ∧ ∀ q ∈ valid b, key v <= key q.2 := by
+  unfold least at h
+  generalize valid b = l at h ⊢
+  induction l with
+  | nil => simp [leaders] at h
+  | cons x xs ih =>
+    unfold leaders at h
+    split at h
+    · next hall =>
+      simp at h
+      subst h
+      refine ⟨⟨x.1, by simp⟩, ?_⟩
+      intro q hq
+      cases List.mem_cons.mp hq with
+      | inl e => subst e; exact Int.le_refl _
+      | inr m =>
+        have := List.all_eq_true.mp hall q m
+        simp at this; omega
+    · next hall =>
+      obtain ⟨⟨t, ht⟩, hle⟩ := ih h
+      refine ⟨⟨t, by simp [ht]⟩, ?_⟩
+      intro q hq
+      cases List.mem_cons.mp hq with
+      | inr m => exact hle q m
+      | inl e =>
+        subst e
+        have : ∃ y ∈ xs, ¬ key q.2 < key y.2 := by
+          simpa using hall
+        obtain ⟨y, hy, hlt⟩ := this
+        have := hle y hy
+        omega
+
 end Hitherto

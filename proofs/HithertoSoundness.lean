@@ -904,6 +904,33 @@ def semRollingBar {V : Type} (grid : List Int) (g lo hi : Int) (agg : Rows V -> 
     (s : Stream V) : Stream V :=
   fun t => if g ∣ t then semRolling grid lo hi agg s t else none
 
+/-- With rows only at whole multiples of `g`, a window that ends `hi` after such a
+    moment holds the same rows as one that ends at the last whole bar before that. -/
+theorem window_whole_bars {V : Type} (grid : List Int) (g lo hi t : Int) (hg : 0 < g)
+    (hhi : 0 <= hi) (hgrid : ∀ u ∈ grid, g ∣ u) (ht : g ∣ t) (s : Stream V) :
+    window (t - lo) (t + hi) (rowsOf grid s)
+      = window (t - lo) (t + g * (hi / g)) (rowsOf grid s) := by
+  have hk : 0 <= g * (hi / g) := Int.mul_nonneg (by omega) (Int.ediv_nonneg hhi (by omega))
+  have hle : g * (hi / g) <= hi := Int.mul_ediv_self_le (by omega)
+  unfold window
+  apply List.filter_congr
+  intro r hr
+  simp only [rowsOf, List.mem_filterMap, Option.map_eq_some_iff] at hr
+  obtain ⟨u, hu, v, _, rfl⟩ := hr
+  obtain ⟨a, ha⟩ := hgrid u hu
+  obtain ⟨b, hb⟩ := ht
+  have : (u <= t + hi) ↔ (u <= t + g * (hi / g)) := by
+    constructor
+    · intro h1
+      have h2 : (a - b) * g <= hi := by
+        rw [Int.sub_mul, Int.mul_comm a g, Int.mul_comm b g]; omega
+      have h3 : a - b <= hi / g := (Int.le_ediv_iff_mul_le hg).mpr h2
+      have h4 := Int.mul_le_mul_of_nonneg_left h3 (Int.le_of_lt hg)
+      rw [Int.mul_sub] at h4
+      omega
+    · intro h1; omega
+  simp [this]
+
 /-- On a bar grid the last row a centred window holds is a whole number of bars
     ahead, so the reach is the whole bars that fit in `hi`, as the checker says. -/
 theorem reach_semRollingBar {V : Type} (grid : List Int) (g lo hi : Int) (hg : 0 < g)
@@ -913,31 +940,11 @@ theorem reach_semRollingBar {V : Type} (grid : List Int) (g lo hi : Int) (hg : 0
   unfold semRollingBar
   by_cases ht : g ∣ t
   · have hk : 0 <= g * (hi / g) := Int.mul_nonneg (by omega) (Int.ediv_nonneg hhi (by omega))
-    have hle : g * (hi / g) <= hi := Int.mul_ediv_self_le (by omega)
-    have cut : forall s : Stream V,
-        window (t - lo) (t + hi) (rowsOf grid s)
-          = window (t - lo) (t + g * (hi / g)) (rowsOf grid s) := by
-      intro s
-      unfold window
-      apply List.filter_congr
-      intro r hr
-      simp only [rowsOf, List.mem_filterMap, Option.map_eq_some_iff] at hr
-      obtain ⟨u, hu, v, _, rfl⟩ := hr
-      obtain ⟨a, ha⟩ := hgrid u hu
-      obtain ⟨b, hb⟩ := ht
-      have : (u <= t + hi) ↔ (u <= t + g * (hi / g)) := by
-        constructor
-        · intro h1
-          have h2 : (a - b) * g <= hi := by
-            rw [Int.sub_mul, Int.mul_comm a g, Int.mul_comm b g]; omega
-          have h3 : a - b <= hi / g := (Int.le_ediv_iff_mul_le hg).mpr h2
-          have h4 := Int.mul_le_mul_of_nonneg_left h3 (Int.le_of_lt hg)
-          rw [Int.mul_sub] at h4
-          omega
-        · intro h1; omega
-      simp [this]
-    simp only [ht, ↓reduceIte, semRolling]
-    rw [h t (by omega), cut s1, cut s2, window_eq, window_eq, upTo_rowsOf grid h]
+    have h' := reach_semRolling grid lo (g * (hi / g)) hk agg s1 s2 t (fun u hu => h u hu)
+    simp only [ht, ↓reduceIte]
+    unfold semRolling at h' ⊢
+    rw [window_whole_bars grid g lo hi t hg hhi hgrid ht s1, window_whole_bars grid g lo hi t hg hhi hgrid ht s2]
+    exact h'
   · simp [ht]
 
 -- ---------------------------------------------------------------------------
@@ -1996,6 +2003,35 @@ theorem as_of_clock_lag_leaks : ∃ (c : Stream Nat) (b1 b2 : Revisions Nat),
 -- among its hypotheses.
 -- ---------------------------------------------------------------------------
 
+/-- The stamps of `grid` that are whole bars of width `g`. -/
+def wholeBars (g : Int) (grid : List Int) : List Int := grid.filter (fun u => decide (g ∣ u))
+
+theorem mem_wholeBars {g : Int} {grid : List Int} : ∀ u ∈ wholeBars g grid, g ∣ u := by
+  intro u hu
+  simpa using (List.mem_filter.mp hu).2
+
+/-- Centred `paired` on a bar grid: rows only at whole multiples of `g`. -/
+def semPairedBar {V W : Type} (grid : List Int) (g lo hi : Int)
+    (agg : Rows (Option V × Option V) -> Option W) (a b : Stream V) : Stream W :=
+  fun t => if g ∣ t then semPaired grid lo hi agg a b t else none
+
+theorem sound_paired_bar {T : Int} {l1 l2 : Lag} {V W : Type} (grid : List Int) (g lo hi : Int)
+    (hg : 0 < g) (hhi : 0 <= hi) (hgrid : ∀ u ∈ grid, g ∣ u)
+    (agg : Rows (Option V × Option V) -> Option W) {a1 a2 b1 b2 : Stream V}
+    (ha : StreamAgree T l1 a1 a2) (hb : StreamAgree T l2 b1 b2) :
+    StreamAgree T (lagAdd (lagMax l1 l2) (g * (hi / g)))
+      (semPairedBar grid g lo hi agg a1 b1) (semPairedBar grid g lo hi agg a2 b2) := by
+  intro t hk
+  unfold semPairedBar
+  by_cases ht : g ∣ t
+  · have hk0 : 0 <= g * (hi / g) := Int.mul_nonneg (by omega) (Int.ediv_nonneg hhi (by omega))
+    have h := sound_paired grid lo (g * (hi / g)) _ hk0 (Int.le_refl _) agg ha hb t hk
+    simp only [ht, ↓reduceIte]
+    unfold semPaired at h ⊢
+    rw [window_whole_bars grid g lo hi t hg hhi hgrid ht, window_whole_bars grid g lo hi t hg hhi hgrid ht]
+    exact h
+  · simp [ht]
+
 /-- The operators on one series. -/
 inductive Op1 (V : Type) : Type 1 where
   | map      : (Option V -> Option V) -> Op1 V
@@ -2003,6 +2039,7 @@ inductive Op1 (V : Type) : Type 1 where
   | lead     : Int -> Op1 V
   | trailing : (w : Int) -> (Rows V -> Option V) -> Op1 V
   | centred  : (w : Nat) -> (Rows V -> Option V) -> Op1 V
+  | centredBar : (g : Int) -> 0 < g -> (w : Nat) -> (Rows V -> Option V) -> Op1 V
   | bar      : (w stop : Int) -> (Rows V -> V) -> Op1 V
   | barStart : (w stop : Int) -> (Rows V -> V) -> Op1 V
   | scan     : (S : Type) -> (S -> Int × V -> S) -> (S -> Int × V -> V) -> S -> Op1 V
@@ -2014,6 +2051,7 @@ inductive Op2 (V : Type) where
   | asof          : Op2 V
   | paired        : (w : Int) -> (Rows (Option V × Option V) -> Option V) -> Op2 V
   | pairedCentred : (w : Nat) -> (Rows (Option V × Option V) -> Option V) -> Op2 V
+  | pairedCentredBar : (g : Int) -> 0 < g -> (w : Nat) -> (Rows (Option V × Option V) -> Option V) -> Op2 V
 
 def Op1.run {V : Type} (grid : List Int) : Op1 V -> Stream V -> Stream V
   | .map f => semUnary f
@@ -2021,6 +2059,7 @@ def Op1.run {V : Type} (grid : List Int) : Op1 V -> Stream V -> Stream V
   | .lead d => semLead d
   | .trailing w agg => semRolling grid w 0 agg
   | .centred w agg => semRolling grid ((w + 1) / 2 : Nat) (w / 2 : Nat) agg
+  | .centredBar g _ w agg => semRollingBar (wholeBars g grid) g ((w + 1) / 2 : Nat) (w / 2 : Nat) agg
   | .bar w stop agg => semBar grid w stop agg
   | .barStart w stop agg => semBarStart grid w stop agg
   | .scan _ step emit init => semScan grid step emit init
@@ -2030,6 +2069,7 @@ def Op1.lag {V : Type} : Op1 V -> Lag -> Lag
   | .shift d, l => lagAdd l (-d)
   | .lead d, l => lagAdd l d
   | .centred w _, l => lagAdd l ((w + 1) / 2 : Nat)
+  | .centredBar g _ w _, l => lagAdd l (g * (((w / 2 : Nat) : Int) / g))
   | .barStart w _ _, l => lagAdd l w
   | .full _, _ => Lag.future
   | _, l => l
@@ -2039,9 +2079,11 @@ def Op2.run {V : Type} (grid : List Int) : Op2 V -> Stream V -> Stream V -> Stre
   | .asof => semAsof grid
   | .paired w agg => semPaired grid w 0 agg
   | .pairedCentred w agg => semPaired grid ((w + 1) / 2 : Nat) (w / 2 : Nat) agg
+  | .pairedCentredBar g _ w agg => semPairedBar (wholeBars g grid) g ((w + 1) / 2 : Nat) (w / 2 : Nat) agg
 
 def Op2.lag {V : Type} : Op2 V -> Lag -> Lag -> Lag
   | .pairedCentred w _, a, b => lagAdd (lagMax a b) ((w + 1) / 2 : Nat)
+  | .pairedCentredBar g _ w _, a, b => lagAdd (lagMax a b) (g * (((w / 2 : Nat) : Int) / g))
   | _, a, b => lagMax a b
 
 theorem Op1.sound {V : Type} {T : Int} {l : Lag} (grid : List Int) (op : Op1 V)
@@ -2053,6 +2095,8 @@ theorem Op1.sound {V : Type} {T : Int} {l : Lag} (grid : List Int) (op : Op1 V)
   | lead d => exact sound_lead d hs
   | trailing w agg => exact sound_trailing grid w agg hs
   | centred w agg => exact sound_centred grid _ _ _ (by omega) (by omega) agg hs
+  | centredBar g hg w agg =>
+    exact sound_reach_bounded _ _ (reach_semRollingBar _ g _ _ hg (by omega) mem_wholeBars agg) hs
   | bar w stop agg => exact sound_bar grid w stop agg hs
   | barStart w stop agg => exact sound_bar_start grid w stop agg hs
   | scan S step emit init => exact sound_causal_prefix _ (reach_semScan grid step emit init) hs
@@ -2073,6 +2117,7 @@ theorem Op2.sound {V : Type} {T : Int} {l1 l2 : Lag} (grid : List Int) (op : Op2
     | future => rw [hl] at hk; exact hk
     | finite d => rw [hl] at hk; simp only [lagAdd, KnownBy] at hk ⊢; omega
   | pairedCentred w agg => exact sound_paired grid _ _ _ (by omega) (by omega) agg ha hb
+  | pairedCentredBar g hg w agg => exact sound_paired_bar _ g _ _ hg (by omega) mem_wholeBars agg ha hb
 
 inductive Kind where
   | stream | panel | universe

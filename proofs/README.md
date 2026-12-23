@@ -13,7 +13,7 @@
 - **The walk of `across` and `top`**: `seekLoop_correct`, and the conditions of the panel lemmas above proved for `semAcrossStream`, `semAcrossPanel` and `semChoose`.
 - **`as_of`**: `asOfLoop_correct` for its loop, `sound_semAsOf` for the lag the checker gives it, the later of the clock's and zero, and `as_of_clock_lag_leaks`: the clock's lag alone, which the checker used until `docs/57`, reads the future.
 - **The one-pass loops** of expanding `zscore` and `minmax` and of `ewm`: `scanLoop_correct` and `reach_semScan`, for any body, floating point included.
-- **`program_noninterference`**: the main theorem for programs built from the operators above, with nothing assumed about an operator. `panel_noninterference` is the same for a feature that is a panel.
+- **`program_noninterference`**: the main theorem for programs built from the operators above, with nothing assumed about an operator. `scripts/check_lean_lags.py` compares the lags it speaks of, `lagOf`, with the checker's on random programs. `panel_noninterference` is the same for a feature that is a panel.
 - **`feature_noninterference`**: For any expression typed with `lag <= 0` (a valid Hitherto `feature`), two input environments that agree on all data available by cut time `T` produce identical outputs at every `t <= T`.
 
 ## Checking the proof locally

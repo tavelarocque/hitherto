@@ -298,7 +298,7 @@ The compiler was built in twenty steps, and each step had to pass the same four 
 
 **The promise itself.** The generated Python is compared with a reference interpreter that uses no pandas. Then every program is run twice, on two data sets that agree on everything available by a cut time and differ after it, and every output row the type checker says was known by then must be identical. To show that test can fail, outputs that are late by design are also treated as features, and their leak must show. For programs with many stocks, the second data set also changes which stocks there are after the cut: a stock may stop, carry on, come back or appear for the first time, and a whole panel may stop.
 
-**Planted bugs.** 711 deliberate bugs, each applied to a copy of the repository: in both compilers, the runtimes, the package, the real-data scripts, the demo and the two measurements. Every one must be caught by at least one check, one of them only on pandas 3.1 or later, where it changes anything. On the last full run (`planted_bugs.py --jobs 8`, with the single-stock days, the 200-stock days and the raw ITCH files at hand) all 711 ran and all 711 were caught.
+**Planted bugs.** 730 deliberate bugs, each applied to a copy of the repository: in both compilers, the runtimes, the package, the real-data scripts, the demo and the two measurements. Every one must be caught by at least one check, one of them only on pandas 3.1 or later, where it changes anything. On the last full run (`planted_bugs.py --jobs 8`, with the single-stock days, the 200-stock days and the raw ITCH files at hand) all 711 ran and all 711 were caught.
 
 It has also been run on real data: three symbol-days from NASDAQ TotalView-ITCH, from Apple down to the median stock by trading activity. On each, the compiled output was compared with a hand-written pandas version and with the reference interpreter on every row. Real data found things invented data had not, and `docs/12-one-real-day.md` and `docs/13-thin-stocks.md` describe them.
 
@@ -380,6 +380,7 @@ python3 scripts/check_random_leaks.py  # random programs over every operator and
 python3 scripts/check_input_order.py  # inputs out of order or off their grid are refused by pandas, Rust and C++20
 python3 scripts/check_lean_model.py  # the Lean models of the stream operators against the Rust runtime on random cases (needs lean and rustc)
 python3 scripts/check_names.py      # keywords and generated names as inputs, numbers and features, in every backend
+python3 scripts/check_lean_lags.py  # the checker's lags against the rules in the Lean proof, on random programs (needs lean)
 python3 scripts/planted_bugs.py --first   # deliberate bugs the tests must catch; about half an hour
 python3 scripts/demo_synthetic.py   # the original target program on invented data
 ```
@@ -503,6 +504,7 @@ scripts/check_native_operators.py  every operator in Rust and C++20 against pand
                       mix of numbers, streams and panels in Rust, C++20, Polars and the Python streaming backend
 scripts/check_random_leaks.py  random programs over every operator and input kind, on data that differ after a cut
 scripts/check_input_order.py  inputs out of order, off their grid or of unequal lengths, refused by pandas, Rust and C++20
+scripts/check_lean_lags.py  the lags the checker gives random programs and the ones the Lean proof speaks of
 scripts/check_lean_model.py  the Lean models of the stream operators and runtime/hto_rt.rs on the same random cases
 scripts/check_antt.py  the mathematics of the Rattle draft of asof, with AnTT (needs a build of it; not in CI)
 scripts/check_names.py  every keyword and generated name, as an input, a number and a feature, in every backend

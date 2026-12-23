@@ -4611,6 +4611,7 @@ CHECKS = [
     ("generator differential", [sys.executable, "scripts/diff_gen.py", "1000", "0"]),
     BITEMPORAL_CHECK,
     ("random leaks", [sys.executable, "scripts/check_random_leaks.py", "300", "0"]),  # nor most of what this draws
+    ("lean lags", [sys.executable, "scripts/check_lean_lags.py", "300", "0"]),  # says nothing without lean
 ]
 
 

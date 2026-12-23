@@ -115,12 +115,12 @@ With those fixed, 3,000 programs under seeds 1 and 2 showed no more, on 6,802,01
 The soundness theorem took operators as functions that come with a proof of their reach. `Prog` is a program built only from the operators above, over streams, panels and universes, where an operator on streams works on a panel symbol by symbol. `program_noninterference` is the theorem for a feature that is a stream and `panel_noninterference` for one that is a panel: if the lag the checker works out is zero or less, two samples that agree on what is known by `T` give the same output at every moment up to `T`. No condition on an operator is left among their hypotheses. What is left:
 
 - Both samples have the same end, which `bar` needs.
-- Both have the same symbols, a list handed to `run`.
+- Both have the same symbols, a list handed to `run`. The leak in `where` and `clip` above lay just here: it was about which symbols there are, and the theorem says nothing of that.
 - Inputs keep their declared lag, which no compiler can see.
 - `run` is given one list of stamps, `grid`, for both samples. Any list will do for the theorem, but only one that is in order and holds every stamp of both samples, moved by the shifts of the program too, makes `run` the program that was meant.
-- `lagOf` is the checker's rules written again in Lean. The checkers themselves, in OCaml and Python, are tested against each other and not proved to follow it.
+- `lagOf` is the checker's rules written again in Lean. The checkers themselves, in OCaml and Python, are not proved to follow it. `scripts/check_lean_lags.py` takes the random programs of the last section, writes each output as a `Prog`, and has Lean build it and work out `lagOf`. The Python checker gave the same lag to all 11,182 outputs of 3,000 programs, and seven rules changed in the checker one at a time were each noticed. The OCaml checker is held to the Python one by `scripts/diff_check.py`, for what it knows.
 
-Not in `Prog`: a centred window on a bar grid with the smaller reach the checker gives it, which `reach_semRollingBar` covers alone.
+On a bar grid a centred window has the smaller reach the checker gives it, the whole bars that fit in half of it (`centredBar` and `pairedCentredBar`). `latest_revision` is not modelled. Its lag is `future`, so the theorem would promise nothing about it.
 
 ## Are the models the same loops?
 

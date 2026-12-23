@@ -185,6 +185,8 @@ jobs:
         run: lean proofs/HithertoSoundness.lean
       - name: the Lean models of the stream operators against the Rust runtime
         run: python scripts/check_lean_model.py --require
+      - name: the checker's lags against the rules in the Lean proof
+        run: python scripts/check_lean_lags.py --require
       - name: Compile examples/many_stocks.hto to standalone Rust with rustc -O
         run: |
           mkdir -p /tmp/hto-rs-ci

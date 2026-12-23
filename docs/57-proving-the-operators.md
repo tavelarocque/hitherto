@@ -1,6 +1,6 @@
 # 57. Proving the operators
 
-The Lean proof in `proofs/HithertoSoundness.lean` shows that a program with a lag of zero or less cannot see the future, provided each operator looks only as far as its rule says. For `asof` and the windowed operators that condition is an assumption, written `CausalAsof` and `ReachBounded`. The runtimes are tested against it, not proved to meet it.
+The Lean proof in `proofs/HithertoSoundness.lean` shows that a program with a lag of zero or less cannot see the future, provided each operator looks only as far as its rule says. Until now that condition was an assumption for `asof`, the windows, `bar` and the expanding operators, written `CausalAsof` and `ReachBounded`. The runtimes were tested against it, not proved to meet it.
 
 This page is about proving it for the algorithms the runtimes use.
 
@@ -63,9 +63,19 @@ Two things are modelled: which rows a bar holds, and which bars exist.
 
 `shift` and `lead` needed nothing new. The soundness proof already defines them as moving a stream's stamps and proves their reach.
 
+## Expanding `zscore` and `minmax`, and `ewm`
+
+These go once through the rows with a few numbers in hand, change them at every row and work the answer out from them. `scanLoop_correct` says it for any such loop: the answer at `t` comes from the rows stamped at or before `t`, taken in order, and from nothing else. The body of the loop may be any function, so the theorem holds for the floating point it does, digit for digit. The three bodies are written out in Lean as well (`zStep`, `mStep`, `eStep` and what goes with them), so that they can be run against the Rust. That their arithmetic is a good z-score is not proved. That it does not look ahead is.
+
+## Whole programs
+
+The soundness theorem took operators as functions that come with a proof of their reach. `Prog` is a program built only from the operators above, and `program_noninterference` is the theorem for it: if the lag the checker works out is zero or less, two samples that agree on what is known by `T` give the same output at every moment up to `T`. No condition on an operator is left among its hypotheses. What is left is that both samples have the same end, which `bar` needs, and that inputs keep their declared lag, which no compiler can see.
+
+Not in `Prog`: `paired`, a centred window on a bar grid with the smaller reach the checker gives it (`reach_semRollingBar` covers that alone), panels and universes (`top`, `across`, `present`) and `as_of`. For the last two groups the older theorems still take a condition on the operator.
+
 ## Are the models the same loops?
 
-A slip in copying a loop into Lean would leave a true theorem about the wrong program. `scripts/check_lean_model.py` takes the definitions out of the proof file, runs them with `lean --run`, and runs `runtime/hto_rt.rs` on the same random cases, 4,000 for each of the six kinds. They agree on all of them. Half the cases have their stamps in order (all of them for `min`, `max` and `bar`), and there both also match a third version written in Python from the statement of the theorem. The others are out of order, where the theorems say nothing, and the loops still agree, including where both versions of `asof` read the future. In a window or a bar the value of row `i` is `2^i`, so that a total says exactly which rows were in it. For stamps in order the trailing sums that are added up in blocks are held to the same totals. Bugs put into the Rust loops and into the models are each reported.
+A slip in copying a loop into Lean would leave a true theorem about the wrong program. `scripts/check_lean_model.py` takes the definitions out of the proof file, runs them with `lean --run`, and runs `runtime/hto_rt.rs` on the same random cases, 4,000 for each of the ten kinds. They agree on all of them. Half the cases have their stamps in order (all of them outside `asof` and the two windows), and there both also match a third version written in Python from the statement of the theorem, except for `zscore`, `minmax` and `ewm`, where Lean and Rust are held to each other to the last bit. The others are out of order, where the theorems say nothing, and the loops still agree, including where both versions of `asof` read the future. In a window or a bar the value of row `i` is `2^i`, so that a total says exactly which rows were in it. For stamps in order the trailing sums that are added up in blocks are held to the same totals. Bugs put into the Rust loops and into the models are each reported.
 
 That is a test, on the cases it draws, while the proofs cover all inputs in order. Together they say the Rust loops very likely compute what was proved, and not that they are proved to.
 

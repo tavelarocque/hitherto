@@ -2,9 +2,9 @@
 """The Lean model of an operator and the Rust operator give the same answers.
 
 proofs/HithertoSoundness.lean proves things about `asofLoop`, `trailLoop` and
-`centreLoop`, `queueLoop` and `barLoop`, models of the loops of backward asof, of
-trailing and centred rolling, of the queue of trailing min and max, and of bar in
-runtime/hto_rt.rs. Nothing in the proof reads the Rust, so a slip in
+`centreLoop`, `queueLoop`, `barLoop` and `scanLoop`, models of the loops of backward asof, of
+trailing and centred rolling, of the queue of trailing min and max, of bar, and of expanding zscore
+and minmax and ewm in runtime/hto_rt.rs. Nothing in the proof reads the Rust, so a slip in
 copying the loop would leave a true theorem about the wrong program. This runs
 both on the same random cases: the definitions out of the proof file itself,
 through `lean --run`, and the runtime through rustc.
@@ -65,6 +65,18 @@ partial def main : IO Unit := do
   | ["bar", w, stop, rows] =>
     let bars := Hitherto.barLoop w.toInt! stop.toInt! (numbered (fun n => 2 ^ n) 0 (ints rows))
     IO.println ("= " ++ ",".intercalate (bars.map (fun b => s!"{b.1}:{(total b.2).get!}")))
+  | [kind, w, vals, rows] =>
+    let read := fun (x : String) => match x.toInt? with
+      | some v => Float.ofInt v / 8
+      | none => 0 / 0
+    let b := (ints rows).zip (((vals.splitOn ",").filter (fun x => !x.isEmpty)).map read)
+    let rate := 0.6931471805599453 / Float.ofInt w.toInt!
+    let out := match kind with
+      | "zscore" => Hitherto.scanLoop Hitherto.zStep Hitherto.zEmit Hitherto.zInit b
+      | "minmax" => Hitherto.scanLoop Hitherto.mStep Hitherto.mEmit (1 / 0, -1 / 0) b
+      | "ewm mean" => Hitherto.scanLoop (Hitherto.eStep rate) Hitherto.eMean Hitherto.eInit b
+      | _ => Hitherto.scanLoop (Hitherto.eStep rate) Hitherto.eStd Hitherto.eInit b
+    IO.println ("= " ++ ",".intercalate (out.map (fun v => if v.isNaN then "-" else toString v.toBits)))
   | _ => throw (IO.userError s!"bad case {line}")
   main
 """
@@ -98,6 +110,20 @@ fn main() {
                     format!("{}:{}", sum.ts[i], total)
                 })
                 .collect();
+            println!("= {}", said.join(","));
+            continue;
+        }
+        if ["zscore", "minmax", "ewm mean", "ewm std"].contains(&a[0]) {
+            // These do arithmetic, so the answers are held to the last bit.
+            let mut s = stream(a[3], |_| 0.0);
+            s.val = a[2].split(',').filter(|x| !x.is_empty()).map(|x| x.parse().map_or(f64::NAN, |v: f64| v / 8.0)).collect();
+            let out = match a[0] {
+                "zscore" => hto_rt::zscore(&s, "expanding"),
+                "minmax" => hto_rt::minmax(&s, "expanding"),
+                k => hto_rt::ewm(&s, a[1].parse().unwrap(), &k[4..]),
+            };
+            let said: Vec<String> =
+                out.val.iter().map(|v| if v.is_nan() { "-".to_string() } else { v.to_bits().to_string() }).collect();
             println!("= {}", said.join(","));
             continue;
         }
@@ -136,8 +162,9 @@ fn main() {
 """
 
 
-KINDS = ("asof", "trailing", "centred", "min", "max", "bar")
-IN_ORDER = ("min", "max", "bar")  # their odd cases are in order too, with equal stamps
+ONE_PASS = ("zscore", "minmax", "ewm mean", "ewm std")
+KINDS = ("asof", "trailing", "centred", "min", "max", "bar") + ONE_PASS
+IN_ORDER = ("min", "max", "bar") + ONE_PASS  # their odd cases are in order too, with equal stamps
 
 
 def find(name, *places):
@@ -166,6 +193,8 @@ def by_definition(kind, w, clock, rows):
     if kind in ("min", "max"):
         held = [[v for v, u in zip(clock, rows) if v != "x" and t - w < u <= t] for t in rows]
         return [(min if kind == "min" else max)(vs, default=None) for vs in held]
+    if kind in ONE_PASS:
+        return None  # arithmetic, which the other checks hold to pandas
     ahead = 0 if kind == "trailing" else w // 2
     return [sum(2**i for i, u in enumerate(rows) if t + ahead - w < u <= t + ahead) for t in rows]
 
@@ -184,6 +213,8 @@ def main():
             rows = draw(rng, i % 2 == 0 or kind in IN_ORDER, kind != "asof" and i % 2 == 0)
             if kind == "bar":
                 clock = [max(rows, default=0) + rng.choice([0, 0, 1, 7, 30])]
+            elif kind in ONE_PASS:
+                clock = [rng.choice(["x", rng.randint(-99, 99), rng.randint(-99, 99), 7]) for _ in rows]
             elif kind in ("min", "max"):
                 clock = [rng.choice(["x", rng.randint(-4, 4), rng.randint(-4, 4)]) for _ in rows]
             else:
@@ -217,7 +248,8 @@ def main():
         if ml != rs:
             print("%s: lean says %s, rust says %s" % (case, ml, rs))
             return 1
-        want = ",".join("-" if v is None else str(v) for v in by_definition(kind, w, clock, rows))
+        want = by_definition(kind, w, clock, rows)
+        want = ml if want is None else ",".join("-" if v is None else str(v) for v in want)
         if (i % cases % 2 == 0 or kind == "bar") and ml != want:
             print("%s: both say %s, and by definition it is %s" % (case, ml, want))
             return 1
@@ -227,8 +259,9 @@ def main():
         print("no case out of order read the future, so the cases are too tame to test the loops there")
         return 1
     print(
-        "the Lean models of backward asof, trailing rolling, centred rolling, the min and max queue and bar agree with runtime/hto_rt.rs "
-        "on %d cases each, %d of them in order (every one for min, max and bar); out of order, both asofs read the future in %d"
+        "the Lean models of backward asof, trailing and centred rolling, the min and max queue, bar, expanding zscore and "
+        "minmax and ewm agree with runtime/hto_rt.rs on %d cases each, %d of them in order (only asof and the two "
+        "rolling windows get others); out of order, both asofs read the future in %d"
         % (cases, (cases + 1) // 2, leaks)
     )
     return 0

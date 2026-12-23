@@ -1406,4 +1406,200 @@ theorem least_spec {V : Type} (key : V -> Int) (b : Rows (Option V)) (v : V)
         have := hle y hy
         omega
 
+-- ---------------------------------------------------------------------------
+-- The one-pass loops of runtime/hto_rt.rs: expanding zscore and minmax, and ewm
+--
+-- Each keeps a few numbers, changes them at every row, and gives an answer from
+-- them. `step` and `emit` stand for the body of the loop and may be any functions,
+-- so what is proved holds for the floating point the body does, digit for digit.
+-- ---------------------------------------------------------------------------
+
+/-- One pass over the rows with a state `S`. -/
+def scanLoop {V W S : Type} (step : S -> Int × V -> S) (emit : S -> Int × V -> W) :
+    S -> Rows V -> List W
+  | _, [] => []
+  | s, r :: rest => emit (step s r) r :: scanLoop step emit (step s r) rest
+
+theorem scanLoop_spec {V W S : Type} (step : S -> Int × V -> S) (emit : S -> Int × V -> W)
+    (init : S) : ∀ (rest seen : Rows V), StrictRows (seen ++ rest) ->
+    scanLoop step emit (seen.foldl step init) rest
+      = rest.map (fun r => emit ((upTo r.1 (seen ++ rest)).foldl step init) r) := by
+  intro rest
+  induction rest with
+  | nil => intros; rfl
+  | cons r rest ih =>
+    intro seen hs
+    have p := List.pairwise_append.mp hs
+    have hr := List.pairwise_cons.mp p.2.1
+    have e : upTo r.1 (seen ++ r :: rest) = seen ++ [r] := by
+      unfold upTo
+      rw [show seen ++ r :: rest = (seen ++ [r]) ++ rest by simp, List.filter_append]
+      have h1 : rest.filter (fun q => decide (q.1 <= r.1)) = [] := by
+        rw [List.filter_eq_nil_iff]
+        intro q hq
+        have := hr.1 q hq
+        simp; omega
+      have h2 : (seen ++ [r]).filter (fun q => decide (q.1 <= r.1)) = seen ++ [r] := by
+        rw [List.filter_eq_self]
+        intro q hq
+        cases List.mem_append.mp hq with
+        | inl m => have := p.2.2 q m r (by simp); simp; omega
+        | inr m => simp at m; subst m; simp
+      rw [h1, h2, List.append_nil]
+    have key := ih (seen ++ [r]) (by simpa using hs)
+    simp only [List.foldl_append, List.foldl_cons, List.foldl_nil] at key
+    simp only [scanLoop, List.map_cons]
+    rw [key, e]
+    simp [List.foldl_append]
+
+/-- The answer at `t` is worked out from the rows stamped at or before `t`, in order,
+    and from nothing else. -/
+theorem scanLoop_correct {V W S : Type} (step : S -> Int × V -> S) (emit : S -> Int × V -> W)
+    (init : S) (b : Rows V) (hb : StrictRows b) :
+    scanLoop step emit init b = b.map (fun r => emit ((upTo r.1 b).foldl step init) r) := by
+  simpa using scanLoop_spec step emit init b [] (by simpa using hb)
+
+/-- A one-pass operator as a stream. -/
+def semScan {V W S : Type} (grid : List Int) (step : S -> Int × V -> S)
+    (emit : S -> Int × V -> W) (init : S) (s : Stream V) : Stream W :=
+  fun t => (s t).map (fun v => emit ((upTo t (rowsOf grid s)).foldl step init) (t, v))
+
+theorem reach_semScan {V S : Type} (grid : List Int) (step : S -> Int × V -> S)
+    (emit : S -> Int × V -> V) (init : S) : ReachBounded 0 (semScan grid step emit init) := by
+  intro s1 s2 t h
+  unfold semScan
+  rw [h t (by omega), upTo_rowsOf grid (fun u hu => h u (by omega))]
+
+/-- Expanding zscore: count, mean, sum of squares, least and greatest. -/
+structure ZState where
+  (n : Nat) (mean m2 lo hi : Float)
+
+def zInit : ZState := ⟨0, 0, 0, 1 / 0, -1 / 0⟩
+
+def zStep (s : ZState) (r : Int × Float) : ZState :=
+  if r.2.isNaN then s else
+    let mean := s.mean + (r.2 - s.mean) / (s.n + 1).toFloat
+    ⟨s.n + 1, mean, s.m2 + (r.2 - mean) * (r.2 - s.mean),
+      if r.2 < s.lo then r.2 else s.lo, if r.2 > s.hi then r.2 else s.hi⟩
+
+def nan : Float := 0 / 0
+
+/-- `max x 0`, as Rust's `f64::max` gives it. -/
+def atLeast0 (x : Float) : Float := if x > 0 then x else 0
+
+def zEmit (s : ZState) (r : Int × Float) : Float :=
+  if r.2.isNaN || s.n < 2 || s.lo == s.hi then nan else
+    let sd := (atLeast0 (s.m2 / (s.n - 1).toFloat)).sqrt
+    if sd > 0 then (r.2 - s.mean) / sd else nan
+
+/-- Expanding minmax: the least and the greatest so far. -/
+def mStep (s : Float × Float) (r : Int × Float) : Float × Float :=
+  if r.2.isNaN then s else (if r.2 < s.1 then r.2 else s.1, if r.2 > s.2 then r.2 else s.2)
+
+def mEmit (s : Float × Float) (r : Int × Float) : Float :=
+  if r.2.isNaN || s.1 == s.2 then nan else (r.2 - s.1) / (s.2 - s.1)
+
+/-- Exponentially weighted mean and spread. -/
+structure EState where
+  (n : Nat) (w w2 mean m2 lo hi : Float) (last : Int)
+
+def eInit : EState := ⟨0, 0, 0, 0, 0, 0, 0, 0⟩
+
+def eStep (rate : Float) (s : EState) (r : Int × Float) : EState :=
+  let s := if s.n > 0 && s.last < r.1 then
+      let d := (-rate * Float.ofInt (r.1 - s.last)).exp
+      { s with w := s.w * d, w2 := s.w2 * (d * d), m2 := s.m2 * d, last := r.1 }
+    else s
+  if r.2.isNaN then s
+  else if s.n = 0 then ⟨1, 1, 1, r.2, 0, r.2, r.2, r.1⟩
+  else
+    let w := s.w + 1
+    let delta := r.2 - s.mean
+    { s with
+      n := s.n + 1, w := w, w2 := s.w2 + 1, mean := s.mean + delta / w,
+      m2 := s.m2 + s.w / w * delta * delta,
+      lo := if r.2 < s.lo then r.2 else s.lo, hi := if r.2 > s.hi then r.2 else s.hi }
+
+def eMean (s : EState) (_ : Int × Float) : Float :=
+  if s.n = 0 then nan else if s.lo == s.hi then s.lo else s.mean
+
+def eStd (s : EState) (_ : Int × Float) : Float :=
+  if s.n < 2 then nan else if s.lo == s.hi then 0 else
+    let denom := s.w - s.w2 / s.w
+    if denom > 0 then (atLeast0 (s.m2 / denom)).sqrt else nan
+
+-- ---------------------------------------------------------------------------
+-- Whole programs, with nothing assumed about an operator
+--
+-- `Expr` takes any function that comes with a proof of its reach. `Prog` has only
+-- operators defined in this file, and the theorem at the end has no such proof
+-- among its hypotheses.
+-- ---------------------------------------------------------------------------
+
+inductive Prog (V : Type) : Type 1 where
+  | var      : Nat -> Prog V
+  | binop    : (Option V -> Option V -> Option V) -> Prog V -> Prog V -> Prog V
+  | shift    : Int -> Prog V -> Prog V
+  | lead     : Int -> Prog V -> Prog V
+  | asof     : Prog V -> Prog V -> Prog V
+  | trailing : (w : Int) -> (Rows V -> Option V) -> Prog V -> Prog V
+  | centred  : (w : Nat) -> (Rows V -> Option V) -> Prog V -> Prog V
+  | bar      : (w stop : Int) -> (Rows V -> V) -> Prog V -> Prog V
+  | barStart : (w stop : Int) -> (Rows V -> V) -> Prog V -> Prog V
+  | scan     : (S : Type) -> (S -> Int × V -> S) -> (S -> Int × V -> V) -> S -> Prog V -> Prog V
+  | full     : (Stream V -> Stream V) -> Prog V -> Prog V
+
+/-- What a program computes. `grid` holds every stamp that a row of the sample may have. -/
+def run {V : Type} (grid : List Int) (ρ : Nat -> Stream V) : Prog V -> Stream V
+  | .var x => ρ x
+  | .binop op a b => semBinop op (run grid ρ a) (run grid ρ b)
+  | .shift d e => semShift d (run grid ρ e)
+  | .lead d e => semLead d (run grid ρ e)
+  | .asof a b => semAsof grid (run grid ρ a) (run grid ρ b)
+  | .trailing w agg e => semRolling grid w 0 agg (run grid ρ e)
+  | .centred w agg e => semRolling grid ((w + 1) / 2 : Nat) (w / 2 : Nat) agg (run grid ρ e)
+  | .bar w stop agg e => semBar grid w stop agg (run grid ρ e)
+  | .barStart w stop agg e => semBarStart grid w stop agg (run grid ρ e)
+  | .scan _ step emit init e => semScan grid step emit init (run grid ρ e)
+  | .full F e => F (run grid ρ e)
+
+/-- The lag the checker works out. -/
+def lagOf {V : Type} (Γ : Nat -> Lag) : Prog V -> Lag
+  | .var x => Γ x
+  | .binop _ a b => lagMax (lagOf Γ a) (lagOf Γ b)
+  | .shift d e => lagAdd (lagOf Γ e) (-d)
+  | .lead d e => lagAdd (lagOf Γ e) d
+  | .asof a b => lagMax (lagOf Γ a) (lagOf Γ b)
+  | .trailing _ _ e => lagOf Γ e
+  | .centred w _ e => lagAdd (lagOf Γ e) ((w + 1) / 2 : Nat)
+  | .bar _ _ _ e => lagOf Γ e
+  | .barStart w _ _ e => lagAdd (lagOf Γ e) w
+  | .scan _ _ _ _ e => lagOf Γ e
+  | .full _ _ => Lag.future
+
+theorem run_sound {V : Type} {T : Int} {Γ : Nat -> Lag} {ρ1 ρ2 : Nat -> Stream V}
+    (grid : List Int) (henv : EnvAgree T Γ ρ1 ρ2) :
+    ∀ p : Prog V, StreamAgree T (lagOf Γ p) (run grid ρ1 p) (run grid ρ2 p) := by
+  intro p
+  induction p with
+  | var x => exact henv x
+  | binop op a b iha ihb => exact sound_binop op iha ihb
+  | shift d e ih => exact sound_shift d ih
+  | lead d e ih => exact sound_lead d ih
+  | asof a b iha ihb => exact sound_semAsof grid iha ihb
+  | trailing w agg e ih => exact sound_trailing grid w agg ih
+  | centred w agg e ih => exact sound_centred grid _ _ _ (by omega) (by omega) agg ih
+  | bar w stop agg e ih => exact sound_bar grid w stop agg ih
+  | barStart w stop agg e ih => exact sound_bar_start grid w stop agg ih
+  | scan S step emit init e ih => exact sound_causal_prefix _ (reach_semScan grid step emit init) ih
+  | full F e _ => intro _ hk; exact False.elim hk
+
+/-- A program with a lag of zero or less gives the same at every `t <= T` on any two
+    samples that agree on what is known by `T`. -/
+theorem program_noninterference {V : Type} {T : Int} {Γ : Nat -> Lag}
+    {ρ1 ρ2 : Nat -> Stream V} (grid : List Int) (p : Prog V)
+    (hfeat : lagLe (lagOf Γ p) (Lag.finite 0)) (henv : EnvAgree T Γ ρ1 ρ2) :
+    ∀ t : Int, t <= T -> run grid ρ1 p t = run grid ρ2 p t :=
+  fun t ht => run_sound grid henv p t (knownBy_zero hfeat ht)
+
 end Hitherto

@@ -9,7 +9,8 @@
 - **The `rolling` loops**: `trailLoop_correct` and `centreLoop_correct` say which rows a window holds, `(t - w, t]` and `(t - lo, t + hi]`, and `sound_trailing`, `sound_centred` and `reach_semRollingBar` prove the reach the checker gives each. What is done with the rows is any function, so nothing is said about rounding.
 - **The queue of trailing `min` and `max`**: `queueLoop_correct`, with `least_spec` and `least_eq_none`, says that the front of the queue is the least or greatest value of the window, or missing if it has none.
 - **The `bar` loop**: `barLoop_correct` says which rows a bar holds and `barLoop_ends` which bars exist. `sound_bar` and `sound_bar_start` prove the reach of each stamp, with the end of the sample held the same. `own_end_leaks` proves that the rule before `docs/53-where-a-stream-stops.md` read the future.
-- The reaches of `zscore`, `minmax` and `ewm` are still assumed.
+- **The one-pass loops** of expanding `zscore` and `minmax` and of `ewm`: `scanLoop_correct` and `reach_semScan`, for any body, floating point included.
+- **`program_noninterference`**: the main theorem for programs built from the operators above, with nothing assumed about an operator. `paired`, panels, universes and `as_of` are not in it.
 - **`feature_noninterference`**: For any expression typed with `lag <= 0` (a valid Hitherto `feature`), two input environments that agree on all data available by cut time `T` produce identical outputs at every `t <= T`.
 
 ## Checking the proof locally

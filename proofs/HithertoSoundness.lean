@@ -932,4 +932,228 @@ theorem reach_semRollingBar {V : Type} (grid : List Int) (g lo hi : Int) (hg : 0
     rw [h t (by omega), cut s1, cut s2, window_eq, window_eq, upTo_rowsOf grid h]
   · simp [ht]
 
+-- ---------------------------------------------------------------------------
+-- `bar` in runtime/hto_rt.rs, as an algorithm
+--
+-- As with `rolling`, what is modelled is which rows a bar holds and which bars
+-- exist, and `agg` is any function of the rows.
+-- ---------------------------------------------------------------------------
+
+/-- The first whole multiple of `w` at or after `t`: `ceil_div_mul` in the runtime. -/
+def barEnd (w t : Int) : Int := -((-t) / w) * w
+
+theorem barEnd_eq_iff {w t e : Int} (hw : 0 < w) (he : w ∣ e) :
+    barEnd w t = e ↔ e - w < t ∧ t <= e := by
+  obtain ⟨k, rfl⟩ := he
+  unfold barEnd
+  have h1 := Int.mul_ediv_add_emod (-t) w
+  have h2 := Int.emod_nonneg (-t) (by omega : w ≠ 0)
+  have h3 := Int.emod_lt_of_pos (-t) hw
+  rw [Int.neg_mul, Int.mul_comm (-t / w) w]
+  constructor
+  · intro h; constructor <;> omega
+  · intro ⟨a, b⟩
+    have h4 : w * (-t / w + k) < w * 1 := by rw [Int.mul_add]; omega
+    have h5 : w * (-1) < w * (-t / w + k) := by rw [Int.mul_add]; omega
+    have h6 := Int.lt_of_mul_lt_mul_left h4 (Int.le_of_lt hw)
+    have h7 := Int.lt_of_mul_lt_mul_left h5 (Int.le_of_lt hw)
+    have h8 : -t / w + k = 0 := by omega
+    have h9 : w * (-t / w + k) = 0 := by rw [h8]; simp
+    rw [Int.mul_add] at h9
+    omega
+
+theorem dvd_barEnd (w t : Int) : w ∣ barEnd w t := Int.dvd_mul_left _ _
+
+theorem barEnd_mono {w s t : Int} (hw : 0 < w) (h : s <= t) : barEnd w s <= barEnd w t := by
+  unfold barEnd
+  apply Int.mul_le_mul_of_nonneg_right _ (Int.le_of_lt hw)
+  have := Int.ediv_le_ediv hw (by omega : -t <= -s)
+  omega
+
+/-- The runtime's pass over the rows: gather rows while they fall in the same bar. -/
+def barGroups {V : Type} (w : Int) : Int -> Rows V -> Rows V -> List (Int × Rows V)
+  | cur, acc, [] => [(cur, acc)]
+  | cur, acc, r :: rest =>
+    if barEnd w r.1 = cur then barGroups w cur (acc ++ [r]) rest
+    else (cur, acc) :: barGroups w (barEnd w r.1) [r] rest
+
+/-- What the output holds for the bar that ends at `e`: nothing unless a group was put there. -/
+def groupAt {V : Type} (e : Int) (gs : List (Int × Rows V)) : Rows V :=
+  match gs.find? (fun g => g.1 == e) with
+  | some g => g.2
+  | none => []
+
+/-- Bars from the one that holds the first row to the one that holds `stop`. -/
+def barLoop {V : Type} (w stop : Int) : Rows V -> List (Int × Rows V)
+  | [] => []
+  | r :: rest =>
+    (List.range ((barEnd w stop - barEnd w r.1) / w + 1).toNat).map (fun (k : Nat) =>
+      let e := barEnd w r.1 + k * w
+      (e, groupAt e (barGroups w (barEnd w r.1) [r] rest)))
+
+theorem groupAt_barGroups {V : Type} {w : Int} (hw : 0 < w) (e : Int) :
+    forall (rest : Rows V) (cur : Int) (acc : Rows V), SortedRows rest ->
+    (∀ r ∈ rest, cur <= barEnd w r.1) ->
+    groupAt e (barGroups w cur acc rest)
+      = (if cur = e then acc else []) ++ rest.filter (fun r => decide (barEnd w r.1 = e)) := by
+  intro rest
+  induction rest with
+  | nil =>
+    intro cur acc _ _
+    by_cases h : cur = e <;> simp [barGroups, groupAt, h]
+  | cons r rest ih =>
+    intro cur acc hs hc
+    have hs' := List.pairwise_cons.mp hs
+    have hr := hc r (by simp)
+    have hrest : ∀ q ∈ rest, barEnd w r.1 <= barEnd w q.1 :=
+      fun q hq => barEnd_mono hw (hs'.1 q hq)
+    unfold barGroups
+    by_cases h : barEnd w r.1 = cur
+    · simp only [h, ↓reduceIte]
+      rw [ih cur (acc ++ [r]) hs'.2 (fun q hq => by have := hrest q hq; omega)]
+      by_cases h2 : cur = e
+      · simp [h, h2]
+      · simp [h, h2]
+    · simp only [h, ↓reduceIte]
+      by_cases h2 : cur = e
+      · have hn : (r :: rest).filter (fun r => decide (barEnd w r.1 = e)) = [] := by
+          rw [List.filter_eq_nil_iff]
+          intro q hq
+          have : barEnd w r.1 <= barEnd w q.1 := by
+            cases List.mem_cons.mp hq with
+            | inl e => subst e; exact Int.le_refl _
+            | inr m => exact hrest q m
+          simp; omega
+        rw [hn]; simp [groupAt, h2]
+      · have := ih (barEnd w r.1) [r] hs'.2 hrest
+        have skip : groupAt e ((cur, acc) :: barGroups w (barEnd w r.1) [r] rest)
+            = groupAt e (barGroups w (barEnd w r.1) [r] rest) := by simp [groupAt, h2]
+        rw [skip, this]
+        by_cases h3 : barEnd w r.1 = e <;> simp [h2, h3]
+
+/-- The bar that ends at `e` holds the rows in `(e - w, e]` and no others. -/
+theorem barLoop_correct {V : Type} {w : Int} (hw : 0 < w) (stop : Int) (r : Int × V)
+    (rest : Rows V) (hs : SortedRows (r :: rest)) :
+    barLoop w stop (r :: rest)
+      = (List.range ((barEnd w stop - barEnd w r.1) / w + 1).toNat).map (fun (k : Nat) =>
+          let e := barEnd w r.1 + k * w
+          (e, window (e - w) e (r :: rest))) := by
+  have hs' := List.pairwise_cons.mp hs
+  unfold barLoop
+  apply List.map_congr_left
+  intro k _
+  simp only
+  congr 1
+  rw [groupAt_barGroups hw _ rest _ _ hs'.2 (fun q hq => barEnd_mono hw (hs'.1 q hq))]
+  have hd : w ∣ barEnd w r.1 + k * w := Int.dvd_add (dvd_barEnd w _) (Int.dvd_mul_left _ _)
+  generalize barEnd w r.1 + (k : Int) * w = e at hd ⊢
+  have : window (e - w) e (r :: rest) = (r :: rest).filter (fun q => decide (barEnd w q.1 = e)) := by
+    unfold window
+    apply List.filter_congr
+    intro q _
+    rw [← Bool.decide_and, decide_eq_decide]
+    exact (barEnd_eq_iff hw hd).symm
+  rw [this]
+  by_cases h : barEnd w r.1 = e <;> simp [h]
+
+/-- `bar(s, w, agg)` as a stream, stamped at the end. A bar has a row if it ends on a
+    multiple of `w`, no earlier than the first row's bar and no later than the bar that
+    holds `stop`. `agg` gives a value for no rows too: a count of 0, or a missing value. -/
+def semBar {V W : Type} (grid : List Int) (w stop : Int) (agg : Rows V -> W) (s : Stream V) :
+    Stream W :=
+  fun e => if w ∣ e ∧ upTo e (rowsOf grid s) ≠ [] ∧ e <= barEnd w stop
+    then some (agg (window (e - w) e (rowsOf grid s))) else none
+
+/-- The bars `barLoop` lays out are the ones at which `semBar` has a row. -/
+theorem barLoop_ends {V : Type} {w : Int} (hw : 0 < w) (stop : Int) (r : Int × V)
+    (rest : Rows V) (hs : SortedRows (r :: rest)) (e : Int) :
+    e ∈ (barLoop w stop (r :: rest)).map (·.1)
+      ↔ w ∣ e ∧ upTo e (r :: rest) ≠ [] ∧ e <= barEnd w stop := by
+  have hs' := List.pairwise_cons.mp hs
+  have first : w ∣ e -> (upTo e (r :: rest) ≠ [] ↔ barEnd w r.1 <= e) := by
+    intro hd
+    have hb := (barEnd_eq_iff (t := r.1) hw (dvd_barEnd w r.1)).mp rfl
+    constructor
+    · intro hne
+      obtain ⟨q, hq⟩ := List.exists_mem_of_ne_nil _ hne
+      simp only [upTo, List.mem_filter, decide_eq_true_eq] at hq
+      have : r.1 <= q.1 := by
+        cases List.mem_cons.mp hq.1 with
+        | inl e => subst e; exact Int.le_refl _
+        | inr m => exact hs'.1 q m
+      have h1 := barEnd_mono (w := w) hw (by omega : r.1 <= e)
+      have h2 := (barEnd_eq_iff (t := e) hw hd).mpr ⟨by omega, Int.le_refl _⟩
+      omega
+    · intro h
+      apply List.ne_nil_of_mem (a := r)
+      simp only [upTo, List.mem_filter, decide_eq_true_eq]
+      exact ⟨by simp, by omega⟩
+  have hdr := dvd_barEnd w r.1
+  have hds := dvd_barEnd w stop
+  simp only [barLoop, List.map_map, List.mem_map, List.mem_range, Function.comp]
+  constructor
+  · rintro ⟨k, hk, rfl⟩
+    have hd : w ∣ barEnd w r.1 + k * w := Int.dvd_add hdr (Int.dvd_mul_left _ _)
+    have hk0 : (0 : Int) <= k * w := Int.mul_nonneg (by omega) (by omega)
+    refine ⟨hd, (first hd).mpr (by omega), ?_⟩
+    have : (k : Int) <= (barEnd w stop - barEnd w r.1) / w := by omega
+    have := (Int.le_ediv_iff_mul_le hw).mp this
+    omega
+  · intro ⟨hd, hne, hle⟩
+    have h1 := (first hd).mp hne
+    obtain ⟨a, ha⟩ := Int.dvd_sub hd hdr
+    have ha0 : 0 <= a := by
+      have : w * 0 <= w * a := by omega
+      exact Int.le_of_mul_le_mul_left this hw
+    have ha1 : a <= (barEnd w stop - barEnd w r.1) / w := by
+      rw [Int.le_ediv_iff_mul_le hw, Int.mul_comm]; omega
+    refine ⟨a.toNat, by omega, ?_⟩
+    rw [Int.toNat_of_nonneg ha0, Int.mul_comm]; omega
+
+/-- A bar stamped at its end has a reach of 0. `stop`, the moment the bars run to, is the
+    same in both samples: it is worked out from the end of the whole sample. -/
+theorem reach_semBar {V W : Type} (grid : List Int) (w stop : Int) (agg : Rows V -> W)
+    (s1 s2 : Stream V) (t : Int) (h : forall u : Int, u <= t -> s1 u = s2 u) :
+    semBar grid w stop agg s1 t = semBar grid w stop agg s2 t := by
+  unfold semBar
+  rw [window_eq, window_eq, upTo_rowsOf grid h]
+
+/-- A bar stamped at its start has a reach of its width. -/
+def semBarStart {V W : Type} (grid : List Int) (w stop : Int) (agg : Rows V -> W)
+    (s : Stream V) : Stream W := fun t => semBar grid w stop agg s (t + w)
+
+theorem reach_semBarStart {V W : Type} (grid : List Int) (w stop : Int) (agg : Rows V -> W)
+    (s1 s2 : Stream V) (t : Int) (h : forall u : Int, u <= t + w -> s1 u = s2 u) :
+    semBarStart grid w stop agg s1 t = semBarStart grid w stop agg s2 t :=
+  reach_semBar grid w stop agg s1 s2 (t + w) h
+
+/-- `bar` keeps its input's lag, and stamped at the start it adds its width. -/
+theorem sound_bar {T : Int} {l : Lag} {V : Type} (grid : List Int) (w stop : Int)
+    (agg : Rows V -> V) {s1 s2 : Stream V} (hs : StreamAgree T l s1 s2) :
+    StreamAgree T l (semBar grid w stop agg s1) (semBar grid w stop agg s2) :=
+  sound_causal_prefix _
+    (fun a b t h => reach_semBar grid w stop agg a b t (fun u hu => h u (by omega))) hs
+
+theorem sound_bar_start {T : Int} {l : Lag} {V : Type} (grid : List Int) (w stop : Int)
+    (agg : Rows V -> V) {s1 s2 : Stream V} (hs : StreamAgree T l s1 s2) :
+    StreamAgree T (lagAdd l w) (semBarStart grid w stop agg s1) (semBarStart grid w stop agg s2) :=
+  sound_reach_bounded w _ (reach_semBarStart grid w stop agg) hs
+
+/-- The rule before docs/53: bars run to the stream's own last row. -/
+def semBarOwnEnd {V W : Type} (grid : List Int) (w : Int) (agg : Rows V -> W) (s : Stream V) :
+    Stream W :=
+  fun e => match (rowsOf grid s).getLast? with
+    | none => none
+    | some last => semBar grid w last.1 agg s e
+
+/-- That rule reads the future. The two streams agree up to 5, and only the one that has
+    another row at 9 has a bar at 4. -/
+theorem own_end_leaks : ∃ s1 s2 : Stream Nat, (forall u : Int, u <= 5 -> s1 u = s2 u) ∧
+    semBarOwnEnd [1, 9] 2 List.length s1 4 ≠ semBarOwnEnd [1, 9] 2 List.length s2 4 := by
+  refine ⟨fun u => if u = 1 then some 0 else none,
+    fun u => if u = 1 ∨ u = 9 then some 0 else none, ?_, by decide⟩
+  intro u hu
+  have : u ≠ 9 := by omega
+  simp [this]
+
 end Hitherto

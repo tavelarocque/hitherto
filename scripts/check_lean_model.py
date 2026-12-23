@@ -2,15 +2,16 @@
 """The Lean model of an operator and the Rust operator give the same answers.
 
 proofs/HithertoSoundness.lean proves things about `asofLoop`, `trailLoop` and
-`centreLoop`, models of the loops of backward asof and of trailing and centred
-rolling in runtime/hto_rt.rs. Nothing in the proof reads the Rust, so a slip in
+`centreLoop` and `barLoop`, models of the loops of backward asof, of trailing and
+centred rolling and of bar in runtime/hto_rt.rs. Nothing in the proof reads the Rust, so a slip in
 copying the loop would leave a true theorem about the wrong program. This runs
 both on the same random cases: the definitions out of the proof file itself,
 through `lean --run`, and the runtime through rustc.
 
 It is a test and not a proof: it covers the cases it draws. Half of them have
 stamps out of order, where the theorems say nothing but the two loops should
-still agree. In an asof a value is its row's number, so handing over the wrong
+still agree; bar is given stamps in order only, since the Rust one cannot take
+others. In an asof a value is its row's number, so handing over the wrong
 row shows even where two rows carry the same stamp. In a window the value of
 row i is 2^i, so a sum says exactly which rows were in it.
 
@@ -56,6 +57,9 @@ partial def main : IO Unit := do
     let w := w.toInt!
     let b := numbered (fun n => 2 ^ n) 0 (ints rows)
     IO.println (answer ((Hitherto.centreLoop (w / 2 + w % 2) (w / 2) (ints rows) [] b).map total))
+  | ["bar", w, stop, rows] =>
+    let bars := Hitherto.barLoop w.toInt! stop.toInt! (numbered (fun n => 2 ^ n) 0 (ints rows))
+    IO.println ("= " ++ ",".intercalate (bars.map (fun b => s!"{b.1}:{(total b.2).get!}")))
   | _ => throw (IO.userError s!"bad case {line}")
   main
 """
@@ -73,6 +77,25 @@ fn main() {
     for line in std::io::stdin().lock().lines() {
         let line = line.unwrap();
         let a: Vec<&str> = line.split('|').collect();
+        if a[0] == "bar" {
+            // The end of the sample comes in the clock's place. An empty bar has
+            // no sum, and a count of 0. Stamped at the start, it is the same
+            // bars one width earlier.
+            let (s, w) = (stream(a[3], |i| (1u64 << i) as f64), a[1].parse().unwrap());
+            let get = |how: &str, stamp: &str| hto_rt::bar_until(&s, w, how, stamp, a[2].parse().ok());
+            let (sum, count, start) = (get("sum", "at_end"), get("count", "at_end"), get("sum", "at_start"));
+            assert_eq!(start.ts, sum.ts.iter().map(|t| t - w).collect::<Vec<i64>>(), "at_start: {}", line);
+            let said: Vec<String> = (0..sum.len())
+                .map(|i| {
+                    let total = if sum.val[i].is_nan() { 0.0 } else { sum.val[i] };
+                    assert_eq!(count.val[i], (total as u64).count_ones() as f64, "the count of a bar: {}", line);
+                    assert_eq!(start.val[i].to_bits(), sum.val[i].to_bits(), "at_start: {}", line);
+                    format!("{}:{}", sum.ts[i], total)
+                })
+                .collect();
+            println!("= {}", said.join(","));
+            continue;
+        }
         let val = if a[0] == "asof" {
             hto_rt::asof(&stream(a[2], |i| i as f64), &stream(a[3], |i| i as f64), "backward").val
         } else {
@@ -103,7 +126,7 @@ fn main() {
 """
 
 
-KINDS = ("asof", "trailing", "centred")
+KINDS = ("asof", "trailing", "centred", "bar")
 
 
 def find(name, *places):
@@ -126,6 +149,9 @@ def by_definition(kind, w, clock, rows):
     """What the theorems say the loops compute, written a third time."""
     if kind == "asof":
         return [max((i for i, u in enumerate(rows) if u <= t), default=None) for t in clock]
+    if kind == "bar":
+        ends = range(-(-rows[0] // w) * w, -(-clock[0] // w) * w + 1, w) if rows else ()
+        return ["%d:%d" % (e, sum(2**i for i, u in enumerate(rows) if e - w < u <= e)) for e in ends]
     ahead = 0 if kind == "trailing" else w // 2
     return [sum(2**i for i, u in enumerate(rows) if t + ahead - w < u <= t + ahead) for t in rows]
 
@@ -141,8 +167,13 @@ def main():
     drawn = []
     for kind in KINDS:
         for i in range(cases):
-            clock = draw(rng, i % 2 == 0) if kind == "asof" else []
-            drawn.append((kind, rng.randint(1, 12), clock, draw(rng, i % 2 == 0, kind != "asof")))
+            # Every bar case is in order, and the odd ones may have equal stamps.
+            rows = draw(rng, i % 2 == 0 or kind == "bar", kind != "asof" and i % 2 == 0)
+            if kind == "bar":
+                clock = [max(rows, default=0) + rng.choice([0, 0, 1, 7, 30])]
+            else:
+                clock = draw(rng, i % 2 == 0) if kind == "asof" else []
+            drawn.append((kind, rng.randint(1, 12), clock, rows))
     given = "".join("%s|%d|%s|%s\n" % (k, w, ",".join(map(str, a)), ",".join(map(str, b))) for k, w, a, b in drawn)
     with tempfile.TemporaryDirectory() as tmp:
         with open(os.path.join(ROOT, "proofs", "HithertoSoundness.lean"), encoding="utf-8") as f:
@@ -172,7 +203,7 @@ def main():
             print("%s: lean says %s, rust says %s" % (case, ml, rs))
             return 1
         want = ",".join("-" if v is None else str(v) for v in by_definition(kind, w, clock, rows))
-        if i % cases % 2 == 0 and ml != want:
+        if (i % cases % 2 == 0 or kind == "bar") and ml != want:
             print("%s: both say %s, and by definition it is %s" % (case, ml, want))
             return 1
         if kind == "asof" and clock:
@@ -181,8 +212,8 @@ def main():
         print("no case out of order read the future, so the cases are too tame to test the loops there")
         return 1
     print(
-        "the Lean models of backward asof, trailing rolling and centred rolling agree with runtime/hto_rt.rs on "
-        "%d cases each, %d of them in order; out of order, both asofs read the future in %d"
+        "the Lean models of backward asof, trailing rolling, centred rolling and bar agree with runtime/hto_rt.rs "
+        "on %d cases each, %d of them in order (every one for bar); out of order, both asofs read the future in %d"
         % (cases, (cases + 1) // 2, leaks)
     )
     return 0

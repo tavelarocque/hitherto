@@ -31,9 +31,21 @@ A window is two positions in the rows, `left` and `right`, that only move forwar
 
 Trailing sum, mean and std do not go through this loop. They are added up in blocks, by `rolling_own_rows`, and that is tested and not modelled. The queue that trailing `min` and `max` keep, and the count kept beside it, are not modelled either.
 
+## `bar`
+
+Two things are modelled: which rows a bar holds, and which bars exist.
+
+- **Which rows.** `barLoop_correct`: the bar that ends at `e` holds the rows in `(e - w, e]` and no others.
+- **Which bars.** `barLoop_ends`: there is a bar at every multiple of the width from the one that holds the first row to the one that holds `stop`, empty or not. `stop` is the moment worked out from the end of the whole sample.
+- **The reach.** A bar stamped at its end keeps its input's lag (`sound_bar`), and one stamped at its start adds its width (`sound_bar_start`). As before, what is done with the rows of a bar is any function.
+
+`stop` is the same in both samples, by assumption, as it is in the changed-future test. docs/53 found what happens when it is not: bars used to run to each stream's own last row, so an empty bar told that the stream would trade again. That rule is here too, as `semBarOwnEnd`, and `own_end_leaks` proves that it reads the future: two streams agree up to 5, only one has another row at 9, and only that one has a bar at 4. Trying to prove the old rule sound would have failed at this step.
+
+`shift` and `lead` needed nothing new. The soundness proof already defines them as moving a stream's stamps and proves their reach.
+
 ## Are the models the same loops?
 
-A slip in copying a loop into Lean would leave a true theorem about the wrong program. `scripts/check_lean_model.py` takes the definitions out of the proof file, runs them with `lean --run`, and runs `runtime/hto_rt.rs` on the same random cases, 4,000 for each of the three operators. They agree on all of them. Half the cases have their stamps in order, and there both also match a third version written in Python from the statement of the theorem. The other half are out of order, where the theorems say nothing, and the loops still agree, including where both versions of `asof` read the future. In a window the value of row `i` is `2^i`, so that a total says exactly which rows were in it. For stamps in order the trailing sums that are added up in blocks are held to the same totals. Bugs put into the Rust loops and into the models are each reported.
+A slip in copying a loop into Lean would leave a true theorem about the wrong program. `scripts/check_lean_model.py` takes the definitions out of the proof file, runs them with `lean --run`, and runs `runtime/hto_rt.rs` on the same random cases, 4,000 for each of the four operators. They agree on all of them. Half the cases have their stamps in order (all of them for `bar`), and there both also match a third version written in Python from the statement of the theorem. The others are out of order, where the theorems say nothing, and the loops still agree, including where both versions of `asof` read the future. In a window or a bar the value of row `i` is `2^i`, so that a total says exactly which rows were in it. For stamps in order the trailing sums that are added up in blocks are held to the same totals. Bugs put into the Rust loops and into the models are each reported.
 
 That is a test, on the cases it draws, while the proofs cover all inputs in order. Together they say the Rust loops very likely compute what was proved, and not that they are proved to.
 

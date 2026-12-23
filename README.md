@@ -377,7 +377,7 @@ python3 scripts/check_rust_live.py  # live watermarks, top and across in Rust (n
 python3 scripts/check_late_rows.py  # late rows in live mode, against a model of the buffer
 python3 scripts/check_native_operators.py  # every operator in Rust and C++20, where/clip mixes everywhere (needs rustc)
 python3 scripts/check_input_order.py  # inputs out of order or off their grid are refused by pandas, Rust and C++20
-python3 scripts/check_lean_model.py  # the Lean models of asof and rolling against the Rust runtime on random cases (needs lean and rustc)
+python3 scripts/check_lean_model.py  # the Lean models of asof, rolling and bar against the Rust runtime on random cases (needs lean and rustc)
 python3 scripts/check_names.py      # keywords and generated names as inputs, numbers and features, in every backend
 python3 scripts/planted_bugs.py --first   # deliberate bugs the tests must catch; about half an hour
 python3 scripts/demo_synthetic.py   # the original target program on invented data
@@ -501,7 +501,7 @@ scripts/check_itch_day_live.py  a raw ITCH day through itchbook's book into a C+
 scripts/check_native_operators.py  every operator in Rust and C++20 against pandas, and where/clip with every
                       mix of numbers, streams and panels in Rust, C++20, Polars and the Python streaming backend
 scripts/check_input_order.py  inputs out of order, off their grid or of unequal lengths, refused by pandas, Rust and C++20
-scripts/check_lean_model.py  the Lean models of asof and rolling and runtime/hto_rt.rs on the same random cases
+scripts/check_lean_model.py  the Lean models of asof, rolling and bar and runtime/hto_rt.rs on the same random cases
 scripts/check_names.py  every keyword and generated name, as an input, a number and a feature, in every backend
 scripts/demo_universe.py  what a list of stocks made with hindsight knows
 scripts/fair_baseline.py  the same at looser tests, with a second route and an interval

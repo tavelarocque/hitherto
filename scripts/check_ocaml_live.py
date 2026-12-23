@@ -131,6 +131,11 @@ feature idx_both       = bar(index + shift(index, 1s), 2s, count)
 # stamped at its start trails by five seconds, and the sum must wait for it.
 feature wm_new_symbol  = across(p_end + shift(asof(p_end, bar(index, 5s, last, at_start)), 5s), u_now, demean)
 feature wm_trailing    = shift(asof(mkt_mean, bar(index, 5s, last, at_start)), 5s) + mkt_mean
+# A stream filled or clocked symbol by symbol from a panel starts at the
+# symbol's own first row (docs/57). META first comes after `index` has stopped,
+# so it has no row in either.
+feature fill_sp        = fill(index, flow)
+feature asof_sp        = asof(index, mid)
 """
 LIVE_OPS_FEATURES = (
     "top_at_start",
@@ -148,6 +153,8 @@ LIVE_OPS_FEATURES = (
     "idx_both",
     "wm_new_symbol",
     "wm_trailing",
+    "fill_sp",
+    "asof_sp",
 )
 LIVE_OPS_STREAM_FEATURES = {"stream_at_start", "sum_prev_p", "cnt_now",
                             "idx_stale", "idx_moved", "idx_early", "idx_twice", "idx_both",
@@ -296,6 +303,8 @@ let replay_live_ops dir in_name out_name =
     ; "idx_both", (fun e -> List.map (Live_ops.idx_both e) ~f:(fun r -> "", r)), Queue.create ()
     ; "wm_new_symbol", Live_ops.wm_new_symbol, Queue.create ()
     ; "wm_trailing", (fun e -> List.map (Live_ops.wm_trailing e) ~f:(fun r -> "", r)), Queue.create ()
+    ; "fill_sp", Live_ops.fill_sp, Queue.create ()
+    ; "asof_sp", Live_ops.asof_sp, Queue.create ()
     ]
   in
   let drain idx =

@@ -4038,8 +4038,8 @@ GEN_BUGS = [
     (
         "the Python generator lets every stream's bars stop at its last row, one made from a panel too",
         'hitherto/emit.py',
-        '        if bound_of(env, args[0]):\n            env.uses_end = True\n            until = ", until=" + bound_text(bound_of(env, args[0]))',
-        '        if False:\n            env.uses_end = True\n            until = ", until=" + bound_text(bound_of(env, args[0]))',
+        '        if bound_of(env, args[0]):\n            until = ", until=" + bound_text(bound_of(env, args[0]))',
+        '        if False:\n            until = ", until=" + bound_text(bound_of(env, args[0]))',
     ),
     (
         'the Python generator stamps every bar at its end',
@@ -4050,8 +4050,8 @@ GEN_BUGS = [
     (
         "the Python generator uses the panel's bars for a single stream",
         'hitherto/emit.py',
-        "        if kind_of(env, args[0]) == PANEL:\n            env.uses_end = True\n            return 'hto_rt.bar_panel(",
-        "        if kind_of(env, args[0]) in (PANEL, STREAM):\n            env.uses_end = True\n            return 'hto_rt.bar_panel(",
+        "        if kind_of(env, args[0]) == PANEL:\n            return 'hto_rt.bar_panel(",
+        "        if kind_of(env, args[0]) in (PANEL, STREAM):\n            return 'hto_rt.bar_panel(",
     ),
     (
         'the Python generator reads every as-of backward',

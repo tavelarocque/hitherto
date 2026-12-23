@@ -1636,6 +1636,160 @@ theorem sound_paired {T : Int} {l1 l2 : Lag} {V W : Type} (grid : List Int) (lo 
   rw [same t (by omega), window_eq, window_eq, upTo_rowsOf grid same]
 
 -- ---------------------------------------------------------------------------
+-- `across`, `top` and `present` in runtime/hto_rt.rs
+--
+-- They go through the moments at which any symbol has a row, with one position in
+-- the rows of each symbol. `seekLoop` is that walk for one symbol, and it is the same
+-- for the bars at which a symbol is a member. What is done with the values of one
+-- moment is any function of them.
+-- ---------------------------------------------------------------------------
+
+/-- The value of the first row, if it is stamped `t`. -/
+def headAt {V : Type} (t : Int) : Rows V -> Option V
+  | r :: _ => if r.1 = t then some r.2 else none
+  | [] => none
+
+/-- For each moment, pass the rows before it, and read the next if it is at the moment. -/
+def seekLoop {V : Type} : List Int -> Rows V -> List (Option V)
+  | [], _ => []
+  | t :: ts, b =>
+    let b := b.dropWhile (fun r => decide (r.1 < t))
+    headAt t b :: seekLoop ts b
+
+/-- The value of the row stamped `t`, if there is one. -/
+def valueAt {V : Type} (t : Int) (b : Rows V) : Option V :=
+  (b.find? (fun r => decide (r.1 = t))).map (·.2)
+
+theorem valueAt_drop {V : Type} {t t' : Int} (h : t <= t') : ∀ b : Rows V,
+    valueAt t' (b.dropWhile (fun r => decide (r.1 < t))) = valueAt t' b := by
+  intro b
+  induction b with
+  | nil => rfl
+  | cons r rest ih =>
+    by_cases hr : r.1 < t
+    · have h2 : ¬ r.1 = t' := by omega
+      simp only [List.dropWhile, hr, decide_true]
+      rw [ih]
+      simp [valueAt, h2]
+    · simp [List.dropWhile, hr]
+
+theorem head_valueAt {V : Type} (t : Int) (b : Rows V) (hb : StrictRows b)
+    (hge : ∀ r ∈ b, t <= r.1) :
+    headAt t b = valueAt t b := by
+  cases b with
+  | nil => rfl
+  | cons r rest =>
+    by_cases h : r.1 = t
+    · simp [headAt, valueAt, h]
+    · have hr := List.pairwise_cons.mp hb
+      have : rest.find? (fun q => decide (q.1 = t)) = none := by
+        rw [List.find?_eq_none]
+        intro q hq
+        have h1 := hr.1 q hq
+        have h2 := hge r (by simp)
+        simp; omega
+      simp [headAt, valueAt, h, this]
+
+/-- At each moment the walk reads the row stamped then, and nothing else. -/
+theorem seekLoop_correct {V : Type} : ∀ (ts : List Int) (b : Rows V),
+    ts.Pairwise (· <= ·) -> StrictRows b -> seekLoop ts b = ts.map (fun t => valueAt t b) := by
+  intro ts
+  induction ts with
+  | nil => intros; rfl
+  | cons t ts ih =>
+    intro b hts hb
+    have ht := List.pairwise_cons.mp hts
+    have hs : StrictRows (b.dropWhile (fun r => decide (r.1 < t))) :=
+      hb.sublist (List.dropWhile_sublist _)
+    have hge : ∀ r ∈ b.dropWhile (fun r => decide (r.1 < t)), t <= r.1 := by
+      have gen : ∀ l : Rows V, StrictRows l ->
+          ∀ r ∈ l.dropWhile (fun r => decide (r.1 < t)), t <= r.1 := by
+        intro l
+        induction l with
+        | nil => intro _ r hr; simp at hr
+        | cons x xs ihx =>
+          intro hl r hr
+          have hl' := List.pairwise_cons.mp hl
+          by_cases hx : x.1 < t
+          · simp only [List.dropWhile, hx, decide_true] at hr
+            exact ihx hl'.2 r hr
+          · simp only [List.dropWhile, hx, decide_false] at hr
+            cases List.mem_cons.mp hr with
+            | inl e => subst e; omega
+            | inr m => have := hl'.1 r m; omega
+      exact gen b hb
+    simp only [seekLoop, List.map_cons]
+    rw [head_valueAt t _ hs hge, valueAt_drop (Int.le_refl t), ih _ ht.2 hs]
+    congr 1
+    apply List.map_congr_left
+    intro t' ht'
+    exact valueAt_drop (ht.1 t' ht') b
+
+/-- For the rows of a stream, that is the stream. -/
+theorem valueAt_rowsOf {V : Type} (s : Stream V) (t : Int) : ∀ grid : List Int, t ∈ grid ->
+    valueAt t (rowsOf grid s) = s t := by
+  intro grid
+  induction grid with
+  | nil => intro h; simp at h
+  | cons g gs ih =>
+    intro h
+    by_cases hg : g = t
+    · subst hg
+      cases hs : s g with
+      | some v => simp [valueAt, rowsOf, hs]
+      | none =>
+        by_cases hm : g ∈ gs
+        · have := ih hm
+          simpa [valueAt, rowsOf, hs] using this
+        · have : ∀ r ∈ rowsOf gs s, ¬ r.1 = g :=
+            fun r hr e => hm (e ▸ stamp_of_rowsOf hr)
+          have : (rowsOf gs s).find? (fun q => decide (q.1 = g)) = none := by
+            rw [List.find?_eq_none]; intro q hq; simpa using this q hq
+          simp only [valueAt, rowsOf, List.filterMap_cons, hs, Option.map_none] at this ⊢
+          simp [this]
+    · have hm : t ∈ gs := by
+        cases List.mem_cons.mp h with
+        | inl e => exact absurd e.symm hg
+        | inr m => exact m
+      have := ih hm
+      cases hs : s g <;> simpa [valueAt, rowsOf, hs, hg] using this
+
+/-- The values at `t` of the symbols that are members then. -/
+def slice {V : Type} (syms : List Sym) (p : Panel V) (u : Universe) (t : Int) :
+    List (Sym × Option V) :=
+  syms.map (fun k => (k, if u k t then p k t else none))
+
+/-- `across` to a stream: a row wherever any symbol has one. -/
+def semAcrossStream {V : Type} (syms : List Sym) (agg : List (Sym × Option V) -> V)
+    (p : Panel V) (u : Universe) : Stream V :=
+  fun t => if syms.any (fun k => (p k t).isSome) then some (agg (slice syms p u t)) else none
+
+/-- `across` to a panel: a row wherever the symbol has one. -/
+def semAcrossPanel {V : Type} (syms : List Sym) (agg : List (Sym × Option V) -> Sym -> V)
+    (p : Panel V) (u : Universe) : Panel V :=
+  fun k t => (p k t).map (fun _ => agg (slice syms p u t) k)
+
+/-- `top`, or any other choice of symbols made from the values of one moment. -/
+def semChoose {V : Type} (syms : List Sym) (pick : List (Sym × Option V) -> Sym -> Bool)
+    (p : Panel V) : Universe :=
+  fun k t => pick (syms.map (fun j => (j, p j t))) k
+
+theorem pointwise_acrossStream {V : Type} (syms : List Sym) (agg : List (Sym × Option V) -> V) :
+    PointwiseAcrossStream (semAcrossStream syms agg) := by
+  intro p1 p2 u1 u2 t hp hu
+  simp only [semAcrossStream, slice, hp, hu]
+
+theorem pointwise_acrossPanel {V : Type} (syms : List Sym)
+    (agg : List (Sym × Option V) -> Sym -> V) : PointwiseAcrossPanel (semAcrossPanel syms agg) := by
+  intro p1 p2 u1 u2 t hp hu k
+  simp only [semAcrossPanel, slice, hp, hu]
+
+theorem pointwise_choose {V : Type} (syms : List Sym)
+    (pick : List (Sym × Option V) -> Sym -> Bool) : PointwisePanelToUniverse (semChoose syms pick) := by
+  intro p1 p2 t hp k
+  simp only [semChoose, hp]
+
+-- ---------------------------------------------------------------------------
 -- Whole programs, with nothing assumed about an operator
 --
 -- `Expr` takes any function that comes with a proof of its reach. `Prog` has only
@@ -1643,87 +1797,192 @@ theorem sound_paired {T : Int} {l1 l2 : Lag} {V W : Type} (grid : List Int) (lo 
 -- among its hypotheses.
 -- ---------------------------------------------------------------------------
 
-inductive Prog (V : Type) : Type 1 where
-  | var      : Nat -> Prog V
-  | binop    : (Option V -> Option V -> Option V) -> Prog V -> Prog V -> Prog V
-  | shift    : Int -> Prog V -> Prog V
-  | lead     : Int -> Prog V -> Prog V
-  | asof     : Prog V -> Prog V -> Prog V
-  | trailing : (w : Int) -> (Rows V -> Option V) -> Prog V -> Prog V
-  | centred  : (w : Nat) -> (Rows V -> Option V) -> Prog V -> Prog V
-  | paired   : (w : Int) -> (Rows (Option V × Option V) -> Option V) -> Prog V -> Prog V -> Prog V
-  | pairedCentred : (w : Nat) -> (Rows (Option V × Option V) -> Option V) -> Prog V -> Prog V -> Prog V
-  | bar      : (w stop : Int) -> (Rows V -> V) -> Prog V -> Prog V
-  | barStart : (w stop : Int) -> (Rows V -> V) -> Prog V -> Prog V
-  | scan     : (S : Type) -> (S -> Int × V -> S) -> (S -> Int × V -> V) -> S -> Prog V -> Prog V
-  | full     : (Stream V -> Stream V) -> Prog V -> Prog V
+/-- The operators on one series. -/
+inductive Op1 (V : Type) : Type 1 where
+  | map      : (Option V -> Option V) -> Op1 V
+  | shift    : Int -> Op1 V
+  | lead     : Int -> Op1 V
+  | trailing : (w : Int) -> (Rows V -> Option V) -> Op1 V
+  | centred  : (w : Nat) -> (Rows V -> Option V) -> Op1 V
+  | bar      : (w stop : Int) -> (Rows V -> V) -> Op1 V
+  | barStart : (w stop : Int) -> (Rows V -> V) -> Op1 V
+  | scan     : (S : Type) -> (S -> Int × V -> S) -> (S -> Int × V -> V) -> S -> Op1 V
+  | full     : (Stream V -> Stream V) -> Op1 V
 
-/-- What a program computes. `grid` holds every stamp that a row of the sample may have. -/
-def run {V : Type} (grid : List Int) (ρ : Nat -> Stream V) : Prog V -> Stream V
-  | .var x => ρ x
-  | .binop op a b => semBinop op (run grid ρ a) (run grid ρ b)
-  | .shift d e => semShift d (run grid ρ e)
-  | .lead d e => semLead d (run grid ρ e)
-  | .asof a b => semAsof grid (run grid ρ a) (run grid ρ b)
-  | .trailing w agg e => semRolling grid w 0 agg (run grid ρ e)
-  | .centred w agg e => semRolling grid ((w + 1) / 2 : Nat) (w / 2 : Nat) agg (run grid ρ e)
-  | .paired w agg a b => semPaired grid w 0 agg (run grid ρ a) (run grid ρ b)
-  | .pairedCentred w agg a b =>
-    semPaired grid ((w + 1) / 2 : Nat) (w / 2 : Nat) agg (run grid ρ a) (run grid ρ b)
-  | .bar w stop agg e => semBar grid w stop agg (run grid ρ e)
-  | .barStart w stop agg e => semBarStart grid w stop agg (run grid ρ e)
-  | .scan _ step emit init e => semScan grid step emit init (run grid ρ e)
-  | .full F e => F (run grid ρ e)
+/-- The operators on two series. -/
+inductive Op2 (V : Type) where
+  | binop         : (Option V -> Option V -> Option V) -> Op2 V
+  | asof          : Op2 V
+  | paired        : (w : Int) -> (Rows (Option V × Option V) -> Option V) -> Op2 V
+  | pairedCentred : (w : Nat) -> (Rows (Option V × Option V) -> Option V) -> Op2 V
 
-/-- The lag the checker works out. -/
-def lagOf {V : Type} (Γ : Nat -> Lag) : Prog V -> Lag
-  | .var x => Γ x
-  | .binop _ a b => lagMax (lagOf Γ a) (lagOf Γ b)
-  | .shift d e => lagAdd (lagOf Γ e) (-d)
-  | .lead d e => lagAdd (lagOf Γ e) d
-  | .asof a b => lagMax (lagOf Γ a) (lagOf Γ b)
-  | .trailing _ _ e => lagOf Γ e
-  | .centred w _ e => lagAdd (lagOf Γ e) ((w + 1) / 2 : Nat)
-  | .paired _ _ a b => lagMax (lagOf Γ a) (lagOf Γ b)
-  | .pairedCentred w _ a b => lagAdd (lagMax (lagOf Γ a) (lagOf Γ b)) ((w + 1) / 2 : Nat)
-  | .bar _ _ _ e => lagOf Γ e
-  | .barStart w _ _ e => lagAdd (lagOf Γ e) w
-  | .scan _ _ _ _ e => lagOf Γ e
-  | .full _ _ => Lag.future
+def Op1.run {V : Type} (grid : List Int) : Op1 V -> Stream V -> Stream V
+  | .map f => semUnary f
+  | .shift d => semShift d
+  | .lead d => semLead d
+  | .trailing w agg => semRolling grid w 0 agg
+  | .centred w agg => semRolling grid ((w + 1) / 2 : Nat) (w / 2 : Nat) agg
+  | .bar w stop agg => semBar grid w stop agg
+  | .barStart w stop agg => semBarStart grid w stop agg
+  | .scan _ step emit init => semScan grid step emit init
+  | .full F => F
 
-theorem run_sound {V : Type} {T : Int} {Γ : Nat -> Lag} {ρ1 ρ2 : Nat -> Stream V}
-    (grid : List Int) (henv : EnvAgree T Γ ρ1 ρ2) :
-    ∀ p : Prog V, StreamAgree T (lagOf Γ p) (run grid ρ1 p) (run grid ρ2 p) := by
-  intro p
-  induction p with
-  | var x => exact henv x
-  | binop op a b iha ihb => exact sound_binop op iha ihb
-  | shift d e ih => exact sound_shift d ih
-  | lead d e ih => exact sound_lead d ih
-  | asof a b iha ihb => exact sound_semAsof grid iha ihb
-  | trailing w agg e ih => exact sound_trailing grid w agg ih
-  | centred w agg e ih => exact sound_centred grid _ _ _ (by omega) (by omega) agg ih
-  | paired w agg a b iha ihb =>
-    have h := sound_paired grid w 0 0 (Int.le_refl 0) (Int.le_refl 0) agg iha ihb
+def Op1.lag {V : Type} : Op1 V -> Lag -> Lag
+  | .shift d, l => lagAdd l (-d)
+  | .lead d, l => lagAdd l d
+  | .centred w _, l => lagAdd l ((w + 1) / 2 : Nat)
+  | .barStart w _ _, l => lagAdd l w
+  | .full _, _ => Lag.future
+  | _, l => l
+
+def Op2.run {V : Type} (grid : List Int) : Op2 V -> Stream V -> Stream V -> Stream V
+  | .binop f => semBinop f
+  | .asof => semAsof grid
+  | .paired w agg => semPaired grid w 0 agg
+  | .pairedCentred w agg => semPaired grid ((w + 1) / 2 : Nat) (w / 2 : Nat) agg
+
+def Op2.lag {V : Type} : Op2 V -> Lag -> Lag -> Lag
+  | .pairedCentred w _, a, b => lagAdd (lagMax a b) ((w + 1) / 2 : Nat)
+  | _, a, b => lagMax a b
+
+theorem Op1.sound {V : Type} {T : Int} {l : Lag} (grid : List Int) (op : Op1 V)
+    {s1 s2 : Stream V} (hs : StreamAgree T l s1 s2) :
+    StreamAgree T (op.lag l) (op.run grid s1) (op.run grid s2) := by
+  cases op with
+  | map f => exact sound_unary_pointwise f hs
+  | shift d => exact sound_shift d hs
+  | lead d => exact sound_lead d hs
+  | trailing w agg => exact sound_trailing grid w agg hs
+  | centred w agg => exact sound_centred grid _ _ _ (by omega) (by omega) agg hs
+  | bar w stop agg => exact sound_bar grid w stop agg hs
+  | barStart w stop agg => exact sound_bar_start grid w stop agg hs
+  | scan S step emit init => exact sound_causal_prefix _ (reach_semScan grid step emit init) hs
+  | full F => intro _ hk; exact False.elim hk
+
+theorem Op2.sound {V : Type} {T : Int} {l1 l2 : Lag} (grid : List Int) (op : Op2 V)
+    {a1 a2 b1 b2 : Stream V} (ha : StreamAgree T l1 a1 a2) (hb : StreamAgree T l2 b1 b2) :
+    StreamAgree T (op.lag l1 l2) (op.run grid a1 b1) (op.run grid a2 b2) := by
+  cases op with
+  | binop f => exact sound_binop f ha hb
+  | asof => exact sound_semAsof grid ha hb
+  | paired w agg =>
+    have h := sound_paired grid w 0 0 (Int.le_refl 0) (Int.le_refl 0) agg ha hb
     intro t hk
     apply h t
-    simp only [lagOf] at hk
-    cases hl : lagMax (lagOf Γ a) (lagOf Γ b) with
+    simp only [Op2.lag] at hk
+    cases hl : lagMax l1 l2 with
     | future => rw [hl] at hk; exact hk
     | finite d => rw [hl] at hk; simp only [lagAdd, KnownBy] at hk ⊢; omega
-  | pairedCentred w agg a b iha ihb =>
-    exact sound_paired grid _ _ _ (by omega) (by omega) agg iha ihb
-  | bar w stop agg e ih => exact sound_bar grid w stop agg ih
-  | barStart w stop agg e ih => exact sound_bar_start grid w stop agg ih
-  | scan S step emit init e ih => exact sound_causal_prefix _ (reach_semScan grid step emit init) ih
-  | full F e _ => intro _ hk; exact False.elim hk
+  | pairedCentred w agg => exact sound_paired grid _ _ _ (by omega) (by omega) agg ha hb
 
-/-- A program with a lag of zero or less gives the same at every `t <= T` on any two
-    samples that agree on what is known by `T`. -/
-theorem program_noninterference {V : Type} {T : Int} {Γ : Nat -> Lag}
-    {ρ1 ρ2 : Nat -> Stream V} (grid : List Int) (p : Prog V)
-    (hfeat : lagLe (lagOf Γ p) (Lag.finite 0)) (henv : EnvAgree T Γ ρ1 ρ2) :
-    ∀ t : Int, t <= T -> run grid ρ1 p t = run grid ρ2 p t :=
-  fun t ht => run_sound grid henv p t (knownBy_zero hfeat ht)
+inductive Kind where
+  | stream | panel | universe
+
+/-- A program that gives a stream, a panel or a universe. An operator on streams works on
+    a panel symbol by symbol, and with a panel and a stream it uses the stream for each. -/
+inductive Prog (V : Type) : Kind -> Type 1 where
+  | input    : (k : Kind) -> Nat -> Prog V k
+  | op1      : Op1 V -> Prog V .stream -> Prog V .stream
+  | each     : Op1 V -> Prog V .panel -> Prog V .panel
+  | op2      : Op2 V -> Prog V .stream -> Prog V .stream -> Prog V .stream
+  | each2    : Op2 V -> Prog V .panel -> Prog V .panel -> Prog V .panel
+  | beside   : Op2 V -> Prog V .panel -> Prog V .stream -> Prog V .panel
+  | besideL  : Op2 V -> Prog V .stream -> Prog V .panel -> Prog V .panel
+  | across   : (List (Sym × Option V) -> V) -> Prog V .panel -> Prog V .universe -> Prog V .stream
+  | acrossP  : (List (Sym × Option V) -> Sym -> V) -> Prog V .panel -> Prog V .universe -> Prog V .panel
+  | present  : Prog V .panel -> Prog V .universe
+  | choose   : (List (Sym × Option V) -> Sym -> Bool) -> Prog V .panel -> Prog V .universe
+  | moveU    : Int -> Prog V .universe -> Prog V .universe
+  | ever     : (Panel V -> Universe) -> Prog V .panel -> Prog V .universe
+
+/-- What a program of each kind gives. -/
+@[reducible] def Den (V : Type) : Kind -> Type
+  | .stream => Stream V
+  | .panel => Panel V
+  | .universe => Universe
+
+def Agree (T : Int) (l : Lag) {V : Type} : (k : Kind) -> Den V k -> Den V k -> Prop
+  | .stream => StreamAgree T l
+  | .panel => PanelAgree T l
+  | .universe => UniverseAgree T l
+
+/-- What a program computes. `grid` holds every stamp a row may have, `syms` every symbol. -/
+def run {V : Type} (grid : List Int) (syms : List Sym) (ρ : (k : Kind) -> Nat -> Den V k) :
+    {k : Kind} -> Prog V k -> Den V k
+  | _, .input k x => ρ k x
+  | _, .op1 op e => op.run grid (run grid syms ρ e)
+  | _, .each op e => fun s => op.run grid (run grid syms ρ e s)
+  | _, .op2 op a b => op.run grid (run grid syms ρ a) (run grid syms ρ b)
+  | _, .each2 op a b => fun s => op.run grid (run grid syms ρ a s) (run grid syms ρ b s)
+  | _, .beside op a b => fun s => op.run grid (run grid syms ρ a s) (run grid syms ρ b)
+  | _, .besideL op a b => fun s => op.run grid (run grid syms ρ a) (run grid syms ρ b s)
+  | _, .across agg p u => semAcrossStream syms agg (run grid syms ρ p) (run grid syms ρ u)
+  | _, .acrossP agg p u => semAcrossPanel syms agg (run grid syms ρ p) (run grid syms ρ u)
+  | _, .present p => semPresent (run grid syms ρ p)
+  | _, .choose pick p => semChoose syms pick (run grid syms ρ p)
+  | _, .moveU d u => semMoveUniverse d (run grid syms ρ u)
+  | _, .ever F p => F (run grid syms ρ p)
+
+/-- The lag the checker works out. -/
+def lagOf {V : Type} (Γ : Kind -> Nat -> Lag) : {k : Kind} -> Prog V k -> Lag
+  | _, .input k x => Γ k x
+  | _, .op1 op e => op.lag (lagOf Γ e)
+  | _, .each op e => op.lag (lagOf Γ e)
+  | _, .op2 op a b => op.lag (lagOf Γ a) (lagOf Γ b)
+  | _, .each2 op a b => op.lag (lagOf Γ a) (lagOf Γ b)
+  | _, .beside op a b => op.lag (lagOf Γ a) (lagOf Γ b)
+  | _, .besideL op a b => op.lag (lagOf Γ a) (lagOf Γ b)
+  | _, .across _ p u => lagMax (lagOf Γ p) (lagOf Γ u)
+  | _, .acrossP _ p u => lagMax (lagOf Γ p) (lagOf Γ u)
+  | _, .present p => lagOf Γ p
+  | _, .choose _ p => lagOf Γ p
+  | _, .moveU d u => lagAdd (lagOf Γ u) (-d)
+  | _, .ever _ _ => Lag.future
+
+theorem run_sound {V : Type} {T : Int} {Γ : Kind -> Nat -> Lag}
+    {ρ1 ρ2 : (k : Kind) -> Nat -> Den V k} (grid : List Int) (syms : List Sym)
+    (henv : ∀ k x, Agree T (Γ k x) k (ρ1 k x) (ρ2 k x)) {k : Kind} (p : Prog V k) :
+    Agree T (lagOf Γ p) k (run grid syms ρ1 p) (run grid syms ρ2 p) := by
+  induction p with
+  | input k x => exact henv k x
+  | op1 op e ih => exact op.sound grid ih
+  | each op e ih => exact fun s => op.sound grid (ih s)
+  | op2 op a b iha ihb => exact op.sound grid iha ihb
+  | each2 op a b iha ihb => exact fun s => op.sound grid (iha s) (ihb s)
+  | beside op a b iha ihb => exact fun s => op.sound grid (iha s) ihb
+  | besideL op a b iha ihb => exact fun s => op.sound grid iha (ihb s)
+  | across agg p u ihp ihu => exact sound_across_stream _ (pointwise_acrossStream syms agg) ihp ihu
+  | acrossP agg p u ihp ihu => exact sound_across_panel _ (pointwise_acrossPanel syms agg) ihp ihu
+  | present p ih => exact sound_present ih
+  | choose pick p ih => exact sound_top _ (pointwise_choose syms pick) ih
+  | moveU d u ih => exact sound_move_universe d ih
+  | ever F p _ => intro _ _ hk; exact False.elim hk
+
+/-- A feature, a program that gives a stream with a lag of zero or less, is the same at
+    every `t <= T` on any two samples that agree on what is known by `T`. -/
+theorem program_noninterference {V : Type} {T : Int} {Γ : Kind -> Nat -> Lag}
+    {ρ1 ρ2 : (k : Kind) -> Nat -> Den V k} (grid : List Int) (syms : List Sym)
+    (p : Prog V .stream) (hfeat : lagLe (lagOf Γ p) (Lag.finite 0))
+    (henv : ∀ k x, Agree T (Γ k x) k (ρ1 k x) (ρ2 k x)) :
+    ∀ t : Int, t <= T -> run grid syms ρ1 p t = run grid syms ρ2 p t :=
+  fun t ht => run_sound grid syms henv p t (knownBy_zero hfeat ht)
+
+/-- The same for a feature that is a panel. -/
+theorem panel_noninterference {V : Type} {T : Int} {Γ : Kind -> Nat -> Lag}
+    {ρ1 ρ2 : (k : Kind) -> Nat -> Den V k} (grid : List Int) (syms : List Sym)
+    (p : Prog V .panel) (hfeat : lagLe (lagOf Γ p) (Lag.finite 0))
+    (henv : ∀ k x, Agree T (Γ k x) k (ρ1 k x) (ρ2 k x)) :
+    ∀ (s : Sym) (t : Int), t <= T -> run grid syms ρ1 p s t = run grid syms ρ2 p s t :=
+  fun s t ht => run_sound grid syms henv p s t (knownBy_zero hfeat ht)
+
+/-- `across(bar(p, w, last), present(bar(p, w, last)), agg)` with an input of lag zero is a
+    feature, and with the centred window of `rolling` before it, it is not. -/
+example {V : Type} (w stop : Int) (last : Rows V -> V) (agg : List (Sym × Option V) -> Sym -> V)
+    (mean : Rows V -> Option V) :
+    let b : Prog V .panel := .each (.bar w stop last) (.input .panel 0)
+    let c : Prog V .panel := .each (.centred 10 mean) b
+    lagOf (fun _ _ => Lag.finite 0) (.acrossP agg b (.present b)) = Lag.finite 0
+      ∧ lagOf (fun _ _ => Lag.finite 0) (.acrossP agg c (.present b)) = Lag.finite 5 := by
+  constructor <;> rfl
 
 end Hitherto

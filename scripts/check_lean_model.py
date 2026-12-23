@@ -2,13 +2,14 @@
 """The Lean model of an operator and the Rust operator give the same answers.
 
 proofs/HithertoSoundness.lean proves things about `asofLoop`, `trailLoop` and
-`centreLoop`, `queueLoop`, `barLoop`, `alignLoop` and `scanLoop`, models of the
-loops of backward asof, of trailing and centred rolling, of the queue of
-trailing min and max, of bar, of the join inside paired, and of expanding
-zscore and minmax and ewm in runtime/hto_rt.rs. Nothing in the proof reads the
-Rust, so a slip in copying the loop would leave a true theorem about the wrong
-program. This runs both on the same random cases: the definitions out of the
-proof file itself, through `lean --run`, and the runtime through rustc.
+`centreLoop`, `queueLoop`, `barLoop`, `alignLoop`, `seekLoop` and `scanLoop`,
+models of the loops of backward asof, of trailing and centred rolling, of the
+queue of trailing min and max, of bar, of the join inside paired, of the walk
+of across and top, and of expanding zscore and minmax and ewm in
+runtime/hto_rt.rs. Nothing in the proof reads the Rust, so a slip in copying
+the loop would leave a true theorem about the wrong program. This runs both on
+the same random cases: the definitions out of the proof file itself, through
+`lean --run`, and the runtime through rustc.
 
 It is a test and not a proof: it covers the cases it draws. Half of them have
 stamps out of order, where the theorems say nothing but the two loops should
@@ -67,6 +68,18 @@ partial def main : IO Unit := do
   | ["bar", w, stop, rows] =>
     let bars := Hitherto.barLoop w.toInt! stop.toInt! (numbered (fun n => 2 ^ n) 0 (ints rows))
     IO.println ("= " ++ ",".intercalate (bars.map (fun b => s!"{b.1}:{(total b.2).get!}")))
+  | ["panel", n, rows, members] =>
+    -- Every symbol walks the same moments, in its rows and in its membership.
+    let rows := (rows.splitOn ";").map ints
+    let ats := (rows.flatten.mergeSort (fun a b => a <= b)).eraseDups
+    let p := (rows.zipIdx).map (fun q => Hitherto.seekLoop ats (numbered (fun i => 2 ^ (12 * q.2 + i)) 0 q.1))
+    let u := (members.splitOn ";").map (fun m => Hitherto.seekLoop ats (numbered (fun i => i) 0 (ints m)))
+    let out := (ats.zipIdx).map (fun q =>
+      let vals := p.map (fun s => (s[q.2]!))
+      let mem := (vals.zip u).filterMap (fun r => if (r.2[q.2]!).isSome then r.1 else none)
+      let best := ((vals.filterMap id).mergeSort (fun a b => a >= b)).take n.toNat!
+      s!"{q.1}:{mem.length}:{mem.sum}:{best.sum}")
+    IO.println ("= " ++ ",".intercalate out)
   | ["align", _, left, right] =>
     let side := fun (v : Option Int) => match v with | some v => toString v | none => "-"
     let out := Hitherto.alignLoop (numbered (fun n => n) 0 (ints left)) (numbered (fun n => n) 0 (ints right))
@@ -115,6 +128,27 @@ fn main() {
                     assert_eq!(start.val[i].to_bits(), sum.val[i].to_bits(), "at_start: {}", line);
                     format!("{}:{}", sum.ts[i], total)
                 })
+                .collect();
+            println!("= {}", said.join(","));
+            continue;
+        }
+        if a[0] == "panel" {
+            let (mut p, mut u) = (hto_rt::Panel::new(), hto_rt::Universe::new());
+            for (k, r) in a[2].split(';').enumerate() {
+                let mut s = stream(r, |_| 0.0);
+                s.val = (0..s.ts.len()).map(|i| (1u64 << (12 * k + i)) as f64).collect();
+                p.insert(k.to_string(), s);
+            }
+            for (k, r) in a[3].split(';').enumerate() {
+                u.insert(k.to_string(), stream(r, |_| 0.0).ts);
+            }
+            let (count, sum) = (hto_rt::across_stream(&p, &u, "count"), hto_rt::across_stream(&p, &u, "sum"));
+            // The best n, read back as their values so that one number says who they are.
+            let top = hto_rt::top(&p, a[1].parse().unwrap());
+            let best = hto_rt::across_stream(&p, &top, "sum");
+            let or0 = |v: f64| if v.is_nan() { 0.0 } else { v };
+            let said: Vec<String> = (0..count.len())
+                .map(|i| format!("{}:{}:{}:{}", count.ts[i], count.val[i], or0(sum.val[i]), or0(best.val[i])))
                 .collect();
             println!("= {}", said.join(","));
             continue;
@@ -176,8 +210,8 @@ fn main() {
 
 
 ONE_PASS = ("zscore", "minmax", "ewm mean", "ewm std")
-KINDS = ("asof", "trailing", "centred", "min", "max", "bar", "align") + ONE_PASS
-IN_ORDER = ("min", "max", "bar", "align") + ONE_PASS  # their odd cases are in order too, with equal stamps
+KINDS = ("asof", "trailing", "centred", "min", "max", "bar", "align", "panel") + ONE_PASS
+IN_ORDER = ("min", "max", "bar", "align", "panel") + ONE_PASS  # their odd cases are in order too, with equal stamps
 
 # The join inside `paired` is private to the runtime. The copy gets a way in.
 DOOR = """
@@ -201,6 +235,13 @@ def draw(rng, ordered, strict=False):
     return sorted(ts) if ordered else ts
 
 
+def text(field):
+    """Stamps by commas, and the lists of several symbols by semicolons."""
+    if field and isinstance(field[0], list):
+        return ";".join(map(text, field))
+    return ",".join(map(str, field))
+
+
 def by_definition(kind, w, clock, rows):
     """What the theorems say the loops compute, written a third time."""
     if kind == "asof":
@@ -211,6 +252,14 @@ def by_definition(kind, w, clock, rows):
     if kind in ("min", "max"):
         held = [[v for v, u in zip(clock, rows) if v != "x" and t - w < u <= t] for t in rows]
         return [(min if kind == "min" else max)(vs, default=None) for vs in held]
+    if kind == "panel":
+        vals = [{t: 2 ** (12 * k + i) for i, t in enumerate(ts)} for k, ts in enumerate(clock)]
+        out = []
+        for t in sorted(set().union(*vals)):
+            mem = [v[t] for v, m in zip(vals, rows) if t in v and t in m]
+            best = sorted((v[t] for v in vals if t in v), reverse=True)[:w]
+            out.append("%d:%d:%d:%d" % (t, len(mem), sum(mem), sum(best)))
+        return out
     if kind == "align":
         side = lambda ts, t: ts.index(t) if t in ts else "-"  # noqa: E731
         return ["%d:%s:%s" % (t, side(clock, t), side(rows, t)) for t in sorted(set(clock) | set(rows))]
@@ -234,6 +283,10 @@ def main():
             rows = draw(rng, i % 2 == 0 or kind in IN_ORDER, kind != "asof" and i % 2 == 0)
             if kind == "bar":
                 clock = [max(rows, default=0) + rng.choice([0, 0, 1, 7, 30])]
+            elif kind == "panel":
+                # Three symbols, each with its rows and the bars at which it is a member.
+                clock = [draw(rng, True, True) for _ in range(3)]
+                rows = [draw(rng, True, True) for _ in range(3)]
             elif kind == "align":
                 clock = draw(rng, True, i % 2 == 0)
             elif kind in ONE_PASS:
@@ -243,7 +296,7 @@ def main():
             else:
                 clock = draw(rng, i % 2 == 0) if kind == "asof" else []
             drawn.append((kind, rng.randint(1, 12), clock, rows))
-    given = "".join("%s|%d|%s|%s\n" % (k, w, ",".join(map(str, a)), ",".join(map(str, b))) for k, w, a, b in drawn)
+    given = "".join("%s|%d|%s|%s\n" % (k, w % 4 if k == "panel" else w, text(a), text(b)) for k, w, a, b in drawn)
     with tempfile.TemporaryDirectory() as tmp:
         with open(os.path.join(ROOT, "proofs", "HithertoSoundness.lean"), encoding="utf-8") as f:
             proof = f.read()
@@ -273,7 +326,7 @@ def main():
         if ml != rs:
             print("%s: lean says %s, rust says %s" % (case, ml, rs))
             return 1
-        want = by_definition(kind, w, clock, rows)
+        want = by_definition(kind, w % 4 if kind == "panel" else w, clock, rows)
         want = ml if want is None else ",".join("-" if v is None else str(v) for v in want)
         if (i % cases % 2 == 0 or kind == "bar") and ml != want:
             print("%s: both say %s, and by definition it is %s" % (case, ml, want))
@@ -284,7 +337,7 @@ def main():
         print("no case out of order read the future, so the cases are too tame to test the loops there")
         return 1
     print(
-        "the Lean models of backward asof, trailing and centred rolling, the min and max queue, bar, the join of paired, expanding zscore and "
+        "the Lean models of backward asof, trailing and centred rolling, the min and max queue, bar, the join of paired, the walk of across and top, expanding zscore and "
         "minmax and ewm agree with runtime/hto_rt.rs on %d cases each, %d of them in order (only asof and the two "
         "rolling windows get others); out of order, both asofs read the future in %d"
         % (cases, (cases + 1) // 2, leaks)

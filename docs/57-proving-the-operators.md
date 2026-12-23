@@ -115,12 +115,23 @@ With those fixed, 3,000 programs under seeds 1 and 2 showed no more, on 6,802,01
 The soundness theorem took operators as functions that come with a proof of their reach. `Prog` is a program built only from the operators above, over streams, panels and universes, where an operator on streams works on a panel symbol by symbol. `program_noninterference` is the theorem for a feature that is a stream and `panel_noninterference` for one that is a panel: if the lag the checker works out is zero or less, two samples that agree on what is known by `T` give the same output at every moment up to `T`. No condition on an operator is left among their hypotheses. What is left:
 
 - Both samples have the same end, which `bar` needs.
-- Both have the same symbols, a list handed to `run`. The leak in `where` and `clip` above lay just here: it was about which symbols there are, and the theorem says nothing of that.
 - Inputs keep their declared lag, which no compiler can see.
 - `run` is given one list of stamps, `grid`, for both samples. Any list will do for the theorem, but only one that is in order and holds every stamp of both samples, moved by the shifts of the program too, makes `run` the program that was meant.
 - `lagOf` is the checker's rules written again in Lean. The checkers themselves, in OCaml and Python, are not proved to follow it. `scripts/check_lean_lags.py` takes the random programs of the last section, writes each output as a `Prog`, and has Lean build it and work out `lagOf`. The Python checker gave the same lag to all 11,182 outputs of 3,000 programs, and seven rules changed in the checker one at a time were each noticed. The OCaml checker is held to the Python one by `scripts/diff_check.py`, for what it knows.
 
-On a bar grid a centred window has the smaller reach the checker gives it, the whole bars that fit in half of it (`centredBar` and `pairedCentredBar`). `latest_revision` is not modelled. Its lag is `future`, so the theorem would promise nothing about it.
+On a bar grid a centred window has the smaller reach the checker gives it, the whole bars that fit in half of it (`centredBar` and `pairedCentredBar`). `where` and `clip` of three series are not one operator in `Prog`, only one two-sided operator after another. What is done with values is any function throughout, so nothing is said about rounding.
+
+## Which symbols there are
+
+Those two theorems run both samples on one list of symbols. A real run knows the symbols it is handed, and a stock that lists after `T` is in one sample and not in the other. The leak in `where` and `clip` lay in just that gap, so no proof under that assumption could have found it.
+
+The assumption is gone. In Lean a stream beside a panel is now cut to start at the symbol's own first row (`semSince`, which is `_since` in the runtimes), and an operator gives no row where none of its inputs has one. With that:
+
+- A symbol with no rows in any input has none in any panel the program makes (`run_silent`), and leaving such symbols off the list changes nothing (`run_filter`).
+- So the main theorem holds for two samples each run on its own symbols (`noninterference_any_symbols`).
+- A symbol of which nothing is known by `T` has no row in a feature up to `T` (`unlisted_symbol_is_silent`). A stock nobody has heard of yet shows nothing.
+
+`uncut_stream_shows_a_later_symbol` is the old behaviour of `where` and `clip`: two samples that agree up to 3, where a count at 1 is 1 in one and 2 in the other. The cut itself is a definition in Lean that says what the runtimes do. That they do it is tested, by `check_random_leaks.py` and by the planted bugs that take it out.
 
 ## Are the models the same loops?
 

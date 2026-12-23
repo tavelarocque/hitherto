@@ -11,10 +11,8 @@ it and work out `lagOf`, and compares that with the type the checker gave.
 It is a test and not a proof: it covers the programs it draws. Only the shape
 of a program is carried over, not what it computes, since a lag depends on
 nothing else: every aggregation and every function of values is one and the
-same dummy in Lean. Two things have no operator of their own in `Prog`.
-`latest_revision` and the look-ahead forms (`full_sample`, `asof` forward) are
-`full`, which has the lag `future`, and `where` and `clip` are one two-sided
-operator after another.
+same dummy in Lean. `where` and `clip` of three series have no operator of their own
+in `Prog` and are written as one two-sided operator after another.
 
     python3 scripts/check_lean_lags.py [--require] [programs] [seed]
 
@@ -55,12 +53,13 @@ def op1 : List String -> Option (Op1 Int × List String)
   | "bar" :: w :: r => some (.bar w.toInt! 0 (fun _ => 0), r)
   | "barStart" :: w :: r => some (.barStart w.toInt! 0 (fun _ => 0), r)
   | "scan" :: r => some (.scan Unit (fun s _ => s) (fun _ _ => 0) (), r)
-  | "full" :: r => some (.full id, r)
+  | "full" :: r => some (.full (fun _ r => r.2), r)
   | _ => none
 
 def op2 : List String -> Option (Op2 Int × List String)
   | "binop" :: r => some (.binop (fun a _ => a), r)
   | "asof" :: r => some (.asof, r)
+  | "forward" :: r => some (.forward (fun _ _ => none), r)
   | "paired" :: w :: r => some (.paired w.toInt! agg1, r)
   | "pairedCentred" :: "event" :: w :: r => some (.pairedCentred w.toNat! agg1, r)
   | "pairedCentred" :: g :: w :: r =>
@@ -76,6 +75,7 @@ partial def read : List String -> Option (P × List String)
     | "panel" => some (⟨.panel, .input .panel n.toNat!⟩, r)
     | "universe" => some (⟨.universe, .input .universe n.toNat!⟩, r)
     | _ => none
+  | "revised" :: r => some (⟨.stream, .revised (fun _ _ => none) 0⟩, r)
   | "as_of" :: r => match read r with
     | some (⟨.stream, e⟩, r) => some (⟨.stream, .asOf 0 e⟩, r)
     | some (⟨.panel, e⟩, r) => some (⟨.panel, .asOfEach 0 e⟩, r)
@@ -94,7 +94,7 @@ partial def read : List String -> Option (P × List String)
     | some (⟨.panel, p⟩, r) => some (⟨.universe, .choose (fun _ _ => true) p⟩, r)
     | _ => none
   | "ever" :: r => match read r with
-    | some (⟨.panel, p⟩, r) => some (⟨.universe, .ever (fun _ _ _ => false) p⟩, r)
+    | some (⟨.panel, p⟩, r) => some (⟨.universe, .ever (fun _ => true) p⟩, r)
     | _ => none
   | "move" :: d :: r => match read r with
     | some (⟨.universe, u⟩, r) => some (⟨.universe, .moveU d.toInt! u⟩, r)
@@ -192,7 +192,7 @@ class Shapes:
             return self.values(args)
         word = {i: a.text for i, a in enumerate(args) if a.kind == "var"}
         if f == "latest_revision":
-            return "stream", None, ["one", "full", "input", "stream", "0"]
+            return "stream", None, ["revised"]
         a = self.shape(args[0])
         grid = "event" if a[1] is None else a[1]
         if f in ("shift", "lead"):
@@ -210,8 +210,7 @@ class Shapes:
             w = self.ns(args[1])
             return a[0], w, self.one(["barStart" if word.get(3) == "at_start" else "bar", w], a)[2]
         if f == "asof":
-            out = self.two(["asof"], a, self.shape(args[1]))
-            return self.one(["full"], out) if word.get(2) == "forward" else out
+            return self.two(["forward" if word.get(2) == "forward" else "asof"], a, self.shape(args[1]))
         if f == "as_of":
             return a[0], a[1], ["as_of"] + a[2]
         if f in ("zscore", "minmax"):
@@ -272,8 +271,8 @@ def main():
                 i, seed, src, name, want[2:], got[2:], line))
             return 1
     words = {w for c in cases for w in c[2].split("|")[1].split()}
-    every = {"map", "shift", "lead", "trailing", "centred", "bar", "barStart", "scan", "full", "binop", "asof", "paired",
-             "pairedCentred", "as_of", "across", "present", "top", "ever", "move", "universe"}
+    every = {"map", "shift", "lead", "trailing", "centred", "bar", "barStart", "scan", "full", "binop", "asof", "forward", "paired",
+             "pairedCentred", "as_of", "across", "present", "top", "ever", "move", "universe", "revised"}
     assert count < 300 or every <= words, "never drawn: %s" % sorted(every - words)
     lags = [c[3].split()[-1] for c in cases]
     print("the checker and the Lean rules give the same kind and lag to %d outputs of %d random programs: "

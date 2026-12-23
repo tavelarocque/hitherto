@@ -39,6 +39,54 @@ impl Stream {
     }
 }
 
+/// Refuse stamps an input may not have, as `hto_rt.py` does. The operators walk
+/// each stream once, so out of order stamps do not fail there: `asof` on an
+/// unsorted clock hands a tick a row stamped after it. `width` is the bar the
+/// input is declared on, in ns, or 0 for an event stream.
+fn check_stamps(name: &str, ts: &[i64], width: i64) {
+    if let Some(i) = (1..ts.len()).find(|&i| ts[i] <= ts[i - 1]) {
+        panic!("input `{}` must have strictly increasing timestamps: {} comes after {}", name, ts[i], ts[i - 1]);
+    }
+    if width > 0 {
+        if let Some(t) = ts.iter().find(|&&t| t.rem_euclid(width) != 0) {
+            panic!("input `{}` has the timestamp {}, not a whole multiple of its {} ns bar", name, t, width);
+        }
+    }
+}
+
+pub fn check_stream(name: &str, s: &Stream, width: i64) {
+    if s.ts.len() != s.val.len() {
+        panic!("input `{}` has {} timestamps and {} values", name, s.ts.len(), s.val.len());
+    }
+    check_stamps(name, &s.ts, width);
+}
+
+pub fn check_panel(name: &str, p: &Panel, width: i64) {
+    for (k, s) in p {
+        check_stream(&format!("{}[{}]", name, k), s, width);
+    }
+}
+
+pub fn check_universe(name: &str, u: &Universe, width: i64) {
+    for (k, ts) in u {
+        check_stamps(&format!("{}[{}]", name, k), ts, width);
+    }
+}
+
+/// Revisions may come in any order: `as_of` sorts them. Their event times are
+/// on the declared grid, and the three columns are of one length.
+pub fn check_bitemporal(name: &str, b: &Bitemporal, width: i64) {
+    let n = b.event_ts.len();
+    if b.known_ts.len() != n || b.val.len() != n {
+        panic!("input `{}` has {} event times, {} known times and {} values", name, n, b.known_ts.len(), b.val.len());
+    }
+    if width > 0 {
+        if let Some(t) = b.event_ts.iter().find(|&&t| t.rem_euclid(width) != 0) {
+            panic!("input `{}` has the event time {}, not a whole multiple of its {} ns bar", name, t, width);
+        }
+    }
+}
+
 #[inline]
 fn ceil_div_mul(ts: i64, step: i64) -> i64 {
     // Ceiling multiple of positive `step` at or above `ts`
@@ -1655,6 +1703,12 @@ pub fn as_of(clock: &Stream, bt: &Bitemporal) -> Stream {
     Stream { ts: clock.ts.clone(), val: out }
 }
 
+/// The last event time of a Bitemporal: where the rows of its
+/// `latest_revision` stop.
+pub fn last_event(bt: &Bitemporal) -> Option<i64> {
+    bt.event_ts.iter().copied().max()
+}
+
 pub fn latest_revision(bt: &Bitemporal) -> Stream {
     let mut by_event: BTreeMap<i64, (i64, f64)> = BTreeMap::new();
     for i in 0..bt.event_ts.len() {
@@ -1795,7 +1849,10 @@ pub fn where_stream(cond: &Stream, a: &Stream, b: &Stream) -> Stream {
 // stream among the three arguments, then the three are lined up on every
 // time any of them has, a missing value where one has no row. A panel is
 // taken symbol by symbol over the symbols of all its panels, an empty
-// stream standing in for a symbol a panel does not have.
+// stream standing in for a symbol a panel does not have. A stream beside a
+// panel is cut to start at the symbol's first row in any of the panels, as in
+// `pair_ps`: rows from before it would exist only because the symbol turns up
+// later.
 #[derive(Clone, Copy)]
 pub enum Arg<'a> {
     Num(f64),
@@ -1851,11 +1908,20 @@ pub fn ternary_panel(args: [PArg; 3], f: fn([Arg; 3]) -> Stream) -> Panel {
     let empty = Stream::empty();
     let mut out = Panel::new();
     for k in keys {
+        let first = args
+            .iter()
+            .filter_map(|a| if let PArg::Pan(p) = a { p.get(k).filter(|s| !s.is_empty()) } else { None })
+            .min_by_key(|s| s.ts[0])
+            .unwrap_or(&empty);
+        let cut: Vec<Stream> = args
+            .iter()
+            .map(|a| if let PArg::Ser(s) = a { since(s, first) } else { Stream::empty() })
+            .collect();
         let mut sym = [Arg::Num(f64::NAN); 3];
         for i in 0..3 {
             sym[i] = match args[i] {
                 PArg::Num(v) => Arg::Num(v),
-                PArg::Ser(s) => Arg::Ser(s),
+                PArg::Ser(_) => Arg::Ser(&cut[i]),
                 PArg::Pan(p) => Arg::Ser(p.get(k).unwrap_or(&empty)),
             };
         }

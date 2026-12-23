@@ -175,6 +175,10 @@ feature math_ops = clip(log(abs(-p_mid) + 1.0) + sqrt(abs(p_flow)) + sign(p_flow
 feature cond_ops = where(gt(p_mid, 60.0), 1.0, -1.0) + lt(p_mid, s_idx)
 feature fill_pp  = fill(p_flow, p_mid)
 feature fill_ps  = fill(p_flow, s_idx)
+# A stream filled or clocked symbol by symbol from a panel gives the rows, so
+# a symbol gets them from its own first row on.
+feature fill_sp  = fill(s_idx, p_flow)
+feature asof_sp  = asof(s_idx, p_mid)
 feature sp_diff  = s_idx - p_mid
 feature pp_cov   = paired(p_mid, p_flow, 10s, trailing, cov, 2)
 feature sp_beta  = paired(s_idx, p_mid, 10s, trailing, beta, 2)
@@ -193,6 +197,8 @@ EXTRA_OPS_FEATURES = (
     "cond_ops",
     "fill_pp",
     "fill_ps",
+    "fill_sp",
+    "asof_sp",
     "sp_diff",
     "pp_cov",
     "sp_beta",

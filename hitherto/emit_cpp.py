@@ -96,11 +96,14 @@ def _reach(nodes_by_id, nid, end):
         lambda t, by: "hto_rt::reach_moved(%s, %s)" % (t, _i64(by)),
         lambda t, w, at_start: "hto_rt::reach_barred(%s, %s, %s)" % (t, _i64(w), "true" if at_start else "false"),
         lambda ts: "hto_rt::reach_latest({%s})" % ", ".join(ts),
+        lambda i: "hto_rt::last_event(%s)" % _var(i),
     )
 
 
 def _bars_reach(nodes):
-    return any(n.op == "bar" and ir.reach_of({m.id: m for m in nodes}, n.args[0]) for n in nodes)
+    """Whether any bar needs the end of the sample."""
+    by_id = {m.id: m for m in nodes}
+    return any(n.op == "bar" and emit.from_sample(ir.reach_of(by_id, n.args[0])) for n in nodes)
 
 def _emit_ternary_any(dst, fn, nodes):
     """`where` or `clip` with a mix of numbers, streams and panels the fast
@@ -143,8 +146,8 @@ def _emit_batch_node(node, nodes_by_id):
     if op.startswith("input_"):
         pname = _cpp_ident(attrs["name"])
         if node.kind == "num":
-            return "  const double %s = %s;" % (dst, pname)
-        return "  const auto& %s = %s;" % (dst, pname)
+            return "  [[maybe_unused]] const double %s = %s;" % (dst, pname)
+        return "  [[maybe_unused]] const auto& %s = %s;" % (dst, pname)
 
     if op == "const_num":
         return "  const double %s = %s;" % (dst, _f64(attrs["value"]))
@@ -677,8 +680,7 @@ def _emit_panel_stream_engine(ir_causal):
             step_lines.append("    op_%d_.step(b_%d_, b_%d_, flush_flag, b_%d_);" % (nid, l.id, r.id, nid))
         elif l.kind == "stream" and r.kind == "panel":
             members.append(
-                "  hto_rt::live::%s op_%d_{%s, %s, true, syms_};"
-                % (ps_cls, nid, make_expr, "true" if reads else "false")
+                "  hto_rt::live::%s op_%d_{%s, false, true, syms_};" % (ps_cls, nid, make_expr)
             )
             step_lines.append("    op_%d_.step(b_%d_, b_%d_, flush_flag, b_%d_);" % (nid, r.id, l.id, nid))
         else:
@@ -1131,6 +1133,10 @@ def program(source, checked):
         for name, nid in ir_full.inputs
     )
     lines.append("inline Output run(%s) {" % params)
+    for name, nid in ir_full.inputs:
+        node = nodes_by_id[nid]
+        if node.kind in ("stream", "panel", "universe", "bitemporal"):
+            lines.append('  hto_rt::check_%s("%s", %s, %d);' % (node.kind, name, _cpp_ident(name), node.grid or 0))
     stream_inputs = ["&" + _cpp_ident(name) for name, nid in ir_full.inputs if nodes_by_id[nid].kind == "stream"]
     panel_inputs = ["&" + _cpp_ident(name) for name, nid in ir_full.inputs if nodes_by_id[nid].kind == "panel"]
     needs_end_ts = _bars_reach(ir_full.nodes)

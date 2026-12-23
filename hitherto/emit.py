@@ -168,7 +168,10 @@ def kind_of(env, node):
 #     ("sample",)                      the end of the sample
 #     ("moved", reach, by)             that much later; negative for earlier
 #     ("barred", reach, width, start)  the stamp of the bar of that width
-# and a bound is a list of them: the series reaches the latest.
+#     ("revised", input)               the last event time of a Bitemporal
+# and a bound is a list of them: the series reaches the latest. The last is
+# for `latest_revision`, whose rows are the event times, which may lie after
+# the end of the sample. Its lag is `future`, so it may say where they stop.
 
 
 def order(reach):
@@ -179,7 +182,18 @@ def order(reach):
         return (0,)
     if reach[0] == "moved":
         return (1, order(reach[1]), reach[2])
+    if reach[0] == "revised":
+        return (3, reach[1])
     return (2, order(reach[1]), reach[2], reach[3])
+
+
+def from_sample(bound):
+    """The reaches of a bound that start from the end of the sample."""
+
+    def root(reach):
+        return root(reach[1]) if reach[0] in ("moved", "barred") else reach[0]
+
+    return [reach for reach in bound if root(reach) == "sample"]
 
 
 def moved(by, bound):
@@ -230,7 +244,7 @@ def bound_of(env, node):
     # as that one does.
     if f in ("asof", "as_of", "fill") and len(args) >= 2:
         return bound_of(env, args[0])
-    if f == "across" and len(args) >= 1:
+    if f in ("across", "latest_revision") and len(args) >= 1:
         return bound_of(env, args[0])
     return []
 
@@ -239,6 +253,8 @@ def reach_text(reach):
     """A reach as Python: a timestamp, or None when the sample has no rows."""
     if reach[0] == "sample":
         return END
+    if reach[0] == "revised":
+        return "hto_rt.last_event(%s)" % py_name(reach[1])
     if reach[0] == "moved":
         by = reach[2]
         if by >= 0:
@@ -385,13 +401,13 @@ def call(env, node):
     if f == "bar" and len(args) >= 3:
         stamp = ', stamp="at_start"' if len(args) == 4 and word(args[3]) == "at_start" else ""
         width = timedelta(duration_value(known, args[1]))
-        if kind_of(env, args[0]) == PANEL:
+        if from_sample(bound_of(env, args[0])):
             env.uses_end = True
+        if kind_of(env, args[0]) == PANEL:
             return 'hto_rt.bar_panel(%s, %s, "%s", until=%s%s)' % (
                 expr_at(env, 0, args[0]), width, word(args[2]), bound_text(bound_of(env, args[0])), stamp)
         until = ""
         if bound_of(env, args[0]):
-            env.uses_end = True
             until = ", until=" + bound_text(bound_of(env, args[0]))
         return 'hto_rt.bar(%s, %s, "%s"%s%s)' % (expr_at(env, 0, args[0]), width, word(args[2]), until, stamp)
     if f == "asof" and len(args) >= 2:
@@ -531,7 +547,8 @@ def program(source, checked):
             if value[0] in (PANEL, UNIVERSE):
                 freeable.append(name)
             # An input stream or panel reaches the end of the sample.
-            bind(name, value, [("sample",)] if value[0] in (STREAM, PANEL) else [])
+            reach = {STREAM: ("sample",), PANEL: ("sample",), BITEMPORAL: ("revised", name)}.get(value[0])
+            bind(name, value, [reach] if reach else [])
             continue
         node = decl["body"]
         if decl["word"] == "let" and value[0] == "duration":

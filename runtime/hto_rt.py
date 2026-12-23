@@ -1084,7 +1084,7 @@ def ewm(series, halflife, how):
                 if lo == hi:
                     out[i] = 0.0
                 else:
-                    denom = w - (w2 / w)
+                    denom = w - (w2 / w) if w > 0.0 else 0.0  # after a long gap every weight can be 0
                     out[i] = math.sqrt(max(0.0, m2 / denom)) if denom > 0.0 else np.nan
     return pd.Series(out, index=series.index, dtype="float64")
 
@@ -1162,6 +1162,12 @@ def latest_revision(bitemp):
     return pd.Series(latest["value"].to_numpy(dtype="float64"), index=idx, dtype="float64")
 
 
+def last_event(bitemp):
+    """The last event time of a Bitemporal, or None: where the rows of its
+    `latest_revision` stop."""
+    return bitemp["event_ts"].max() if len(bitemp) else None
+
+
 def unary_math(x, op):
     """Elementwise abs, log, exp, sqrt, or sign on a number or pandas Series."""
     if isinstance(x, pd.Series):
@@ -1196,16 +1202,19 @@ def unary_math(x, op):
     raise ValueError("unknown math op %r" % (op,))
 
 
-def _symbol(arg, sym, panels):
-    """One argument of `where` or `clip` for one symbol: a panel's stream
-    for it, an empty stream if that panel does not have it, or the argument
-    itself if it is a stream or a number."""
-    if not isinstance(arg, dict):
-        return arg
-    if sym in arg:
-        return arg[sym]
-    some = next(s for p in panels for s in p.values())
-    return some.iloc[0:0]
+def _one_symbol(args, sym):
+    """The arguments of `where` or `clip` for one symbol: a panel's stream
+    for it, or an empty stream if that panel does not have it, and a number
+    as it is. A stream is cut to start at the symbol's first row in any of
+    the panels, as in `pair`: rows from before it would exist only because
+    the symbol turns up later."""
+    some = next(s for a in args if isinstance(a, dict) for s in a.values()).iloc[0:0]
+    one = [a.get(sym, some) if isinstance(a, dict) else a for a in args]
+    firsts = [s.index[0] for a, s in zip(args, one) if isinstance(a, dict) and len(s)]
+    return [
+        (s[s.index >= min(firsts)] if firsts else s.iloc[0:0]) if isinstance(a, pd.Series) else s
+        for a, s in zip(args, one)
+    ]
 
 
 def clip(x, lo, hi):
@@ -1215,8 +1224,7 @@ def clip(x, lo, hi):
         keys = sorted(set().union(*(p.keys() for p in panels)))
         out = {}
         for k in keys:
-            xk, lok, hik = (_symbol(a, k, panels) for a in (x, lo, hi))
-            out[k] = clip(xk, lok, hik)
+            out[k] = clip(*_one_symbol((x, lo, hi), k))
         return out
     if isinstance(x, pd.Series) or isinstance(lo, pd.Series) or isinstance(hi, pd.Series):
         a = x if isinstance(x, pd.Series) else (lo if isinstance(lo, pd.Series) else hi)
@@ -1282,8 +1290,7 @@ def where(cond, a, b):
         keys = sorted(set().union(*(p.keys() for p in panels)))
         out = {}
         for k in keys:
-            ck, ak, bk = (_symbol(v, k, panels) for v in (cond, a, b))
-            out[k] = where(ck, ak, bk)
+            out[k] = where(*_one_symbol((cond, a, b), k))
         return out
     if isinstance(cond, pd.Series) or isinstance(a, pd.Series) or isinstance(b, pd.Series):
         ref = cond if isinstance(cond, pd.Series) else (a if isinstance(a, pd.Series) else b)

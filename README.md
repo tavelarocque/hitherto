@@ -177,6 +177,26 @@ A program that reads the future raises `hitherto.CompileError`, and its text is 
 
 There are two compilers here and they are held to each other. `htoc` is written in OCaml and was built first. The package `hitherto` is the same four stages in Python. On every program the two must print the same tokens, the same tree, the same types, the same error at the same place and the same Python, to the character. `docs/23-a-second-generator.md` and `docs/24-a-package.md` have how.
 
+## Auditing any Python function
+
+You do not have to write Hitherto to test for look-ahead. `hitherto.audit` runs a function you already have, changes the data after a moment, runs it again, and reports every column whose earlier rows moved:
+
+```
+import hitherto
+
+report = hitherto.audit(build_features, prices)   # any function from a table to a table
+print(report.text())
+report.raise_if_leaky()                            # in a test suite
+```
+
+```
+z reads the future
+  found   : with the data after 2021-05-26 changed, its value at 2020-01-01 went from 1.8021 to -0.120626
+  reach   : the rest of the table: 512 of 512 earlier rows changed
+```
+
+It never reads the source, so it sees into libraries. It also removes later rows and later stocks, which finds survivorship leaks that no change of a value can show. From a shell: `hitherto --audit features.py:build_features prices.csv --time date --symbol ticker --label fwd_ret`. It is a test and not a proof, and it lists the columns it could not test: see `docs/58-auditing-any-function.md`.
+
 ## Linting Python, pandas, and Polars
 
 The Python package also includes a static look-ahead linter for existing Python, pandas, and Polars code, built on the standard-library `ast` and `tokenize` modules with no extra dependencies. It applies the same row-availability lag model to pandas and Polars idioms (`shift(-k)` / `shift(n=-k)`, `diff(-k)`, `pct_change(-k)`, `rolling(..., center=True)`, whole-series reductions such as `.min()`, `.max()`, `.mean()`, `.std()`, and `np.mean()`, `.bfill()`, `.backward_fill()`, `.interpolate()`, `fill_null(strategy="backward")`, `resample(..., label="left")`, `merge_asof(..., direction="forward" | "nearest")`, `join_asof(..., strategy="forward" | "nearest")`, and `.fit_transform(...)`), while exempting causal windows (`rolling`, `expanding`, `ewm`, Polars `rolling_*` / `ewm_*`), scalar summary metrics, and cross-sectional `axis=1` operations. It tracks lags across local variables, pandas DataFrame columns, Polars `with_columns(...)` / `pl.col(...)` expressions, and same-file helper functions and methods, and accepts one or more files or directories:
@@ -377,6 +397,7 @@ python3 scripts/check_rust_live.py  # live watermarks, top and across in Rust (n
 python3 scripts/check_late_rows.py  # late rows in live mode, against a model of the buffer
 python3 scripts/check_native_operators.py  # every operator in Rust and C++20, where/clip mixes everywhere (needs rustc)
 python3 scripts/check_random_leaks.py  # random programs over every operator and input kind: none may see the future sooner than its lag says
+python3 scripts/check_audit.py  # hitherto.audit on leaks written by hand and on random programs whose lags the checker knows
 python3 scripts/check_random_live.py  # random features in the live engine, fed row by row, against pandas
 python3 scripts/check_random_native.py  # random programs in compiled Rust and C++20, every output against pandas
 python3 scripts/check_input_order.py  # inputs out of order or off their grid are refused by pandas, Rust and C++20
@@ -505,6 +526,7 @@ scripts/check_itch_day_live.py  a raw ITCH day through itchbook's book into a C+
 scripts/check_native_operators.py  every operator in Rust and C++20 against pandas, and where/clip with every
                       mix of numbers, streams and panels in Rust, C++20, Polars and the Python streaming backend
 scripts/check_random_leaks.py  random programs over every operator and input kind, on data that differ after a cut
+scripts/check_audit.py  hitherto.audit on known leaks, honest features and random programs, against the checker's lags
 scripts/check_random_live.py  random features fed to the live engine row by row, against pandas
 scripts/check_random_native.py  random programs in compiled Rust and C++20, against pandas
 scripts/check_input_order.py  inputs out of order, off their grid or of unequal lengths, refused by pandas, Rust and C++20
@@ -583,6 +605,7 @@ LICENSE               MIT
 | `55-robots-policy-configs.md` | The frame offsets LeRobot's training script builds from a policy's config, modelled for 18 of LeRobot 0.7.1's 31 policy types and checked against LeRobot's own code; every one of them reads its cameras and state at the current frame, so any input latency leaks; `scripts/check_policy_config.py` checks a policy's config.json before training |
 | `56-robots-train-on-aligned-data.md` | Training stock LeRobot on latency-correct data: an aligned copy pairs each action with observations d frames older; `hitherto.robot.audit_aligned` and `scripts/audit_aligned.py` check what a copy actually pairs and its metadata, and `scripts/lerobot_check_aligned.py` confirms it through LeRobot's own loader |
 | `57-proving-the-operators.md` | The loops of the Rust runtime for backward `asof`, `rolling`, trailing `min` and `max`, `bar`, expanding `zscore` and `minmax`, `ewm`, the join of `paired` the walk of `across` and `top` and `as_of`, modelled in Lean and proved to look no further than their rules say; look-ahead freedom for whole programs built from them with nothing assumed about an operator; a check that runs the models against the Rust; a fault the first model showed, Rust and C++20 programs that took inputs out of order, where `asof` read the future; a leak the compiler accepted, `as_of` on a clock moved later, found by asking for the theorem and now refused; a second one in `where` and `clip` on panels, found by random programs; and a draft contract for `asof` in Rattle, its mathematics checked and its program not |
+| `58-auditing-any-function.md` | `hitherto.audit` and `hitherto --audit`: any Python function run on a changed future, in three ways, with what it cannot test kept apart from a pass; checked against random programs whose lags the type checker knows and against the 355 indicators of the leak hunt |
 
 ## Licence
 

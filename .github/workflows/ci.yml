@@ -99,6 +99,8 @@ jobs:
         run: python scripts/check_purged_cv.py
       - name: robot inputs with a delay, frame offsets and dataset timing
         run: python scripts/check_robot.py
+      - name: LeRobot policies' frame offsets and check_policy_config.py
+        run: python scripts/check_robot_policies.py
       - name: live top and across in the Python streaming backend
         run: python scripts/check_stream_live.py
       - name: late rows in live mode, against a model of the buffer

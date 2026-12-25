@@ -29,7 +29,7 @@ feature cmd_moved = rolling(cmd_10, 300ms, trailing, sum)
 label   next_cmd  = lead(cmd_10, 100ms)
 ```
 
-A row stamped s is known at s plus its input's lag, so the camera's tick at t holds a detection that arrives up to 40 ms after t. On a grid of 100 ms ticks the smallest shift that covers that is one tick, and the encoder, though only 2 ms late, is read one tick back for the same reason. The command needs no shift: the policy knows what it sent the moment it sends it. That is the point of `last_cmd` and `cmd_moved`. The policy-lag experiment in quest-teleop (`docs/policy_lag.md` there) found that a policy shown a 300 ms old view loses what its own last actions did, and that training on aligned data alone does not bring it back. The commands sent while the image was on its way are known at once, and a program can say so.
+A row stamped s is known at s plus its input's lag, so the camera's tick at t holds a detection that arrives up to 40 ms after t. On a grid of 100 ms ticks the smallest shift that covers that is one tick, and the encoder, though only 2 ms late, is read one tick back for the same reason. The command needs no shift: the policy knows what it sent the moment it sends it. That is the point of `last_cmd` and `cmd_moved`. The policy-lag experiment in a private teleoperation project found that a policy shown a 300 ms old view loses what its own last actions did, and that training on aligned data alone does not bring it back. The commands sent while the image was on its way are known at once, and a program can say so.
 
 Two programs are refused, with their messages in `examples/*.expected`:
 
@@ -56,7 +56,7 @@ The second line is the test seeing the leak the checker refuses: a pipeline that
 
 ## Frame offsets: `hitherto.robot.check_delta_timestamps`
 
-LeRobot describes what a training sample holds with `delta_timestamps`: for each feature, the offsets in seconds from the sample's own frame of the frames to load. ACT, the policy quest-teleop trains, asks for each input at offset 0 and for the next `chunk_size` actions. `check_delta_timestamps` reads such a dict with the latency of each input. An input's offset must be minus its latency, rounded down to a whole frame, or earlier; labels (`action`, `next.reward`, `next.done` by default) may read ahead.
+LeRobot describes what a training sample holds with `delta_timestamps`: for each feature, the offsets in seconds from the sample's own frame of the frames to load. ACT, the policy the teleoperation project trains, asks for each input at offset 0 and for the next `chunk_size` actions. `check_delta_timestamps` reads such a dict with the latency of each input. An input's offset must be minus its latency, rounded down to a whole frame, or earlier; labels (`action`, `next.reward`, `next.done` by default) may read ahead.
 
 ```python
 from hitherto import robot
@@ -94,9 +94,9 @@ python3 scripts/audit_lerobot.py DATASET ... \
 
 It reports the episodes, frames and fps, which features are inputs and which labels, whether the timestamps carry real timing, frames that are not one frame after the one before, and with latencies and a chunk size the check above on the loader ACT would build.
 
-Run read-only on every dataset folder in quest-teleop on Dec 17 (54 folders, of which 3 hold a session log but no data files): 51 datasets, 972 episodes, 74,583 frames at 10 fps. In every one, every timestamp is exactly `frame_index / fps` (largest gap 7.6e-7 s, the float32 the column is stored in), and no frame is anything but one frame after the one before.
+Run read-only on every dataset folder in the teleoperation project on Dec 17 (54 folders, of which 3 hold a session log but no data files): 51 datasets, 972 episodes, 74,583 frames at 10 fps. In every one, every timestamp is exactly `frame_index / fps` (largest gap 7.6e-7 s, the float32 the column is stored in), and no frame is anything but one frame after the one before.
 
-That is what a LeRobot dataset records: where a frame sits in its episode, not when anything was captured or reached anyone. The latency has to be measured somewhere else and declared. quest-teleop measures it: each recording writes `teleop_frame_log.csv` beside the dataset, with the age of the operator's controller pose when it was used and the real time of each step. Over the 47 such logs (74,172 frames, 49,812 of them with a controller pose in use, which is what the first two rows are measured over):
+That is what a LeRobot dataset records: where a frame sits in its episode, not when anything was captured or reached anyone. The latency has to be measured somewhere else and declared. The teleoperation project measures it: each recording writes `teleop_frame_log.csv` beside the dataset, with the age of the operator's controller pose when it was used and the real time of each step. Over the 47 such logs (74,172 frames, 49,812 of them with a controller pose in use, which is what the first two rows are measured over):
 
 | Measure | Median | 95th percentile | 99th percentile | Largest |
 | --- | ---: | ---: | ---: | ---: |
@@ -144,7 +144,7 @@ train_set = torch.utils.data.Subset(dataset, keep)   # dataset: the LeRobotDatas
 
 ## What this does not show
 
-- No real robot. The latencies in `robot_policy.hto` and in the examples above are typical numbers, not measurements of any robot's camera or bus. The only latencies measured here are the operator's, from quest-teleop's logs, and they bear on the action labels, not on what the policy sees.
+- No real robot. The latencies in `robot_policy.hto` and in the examples above are typical numbers, not measurements of any robot's camera or bus. The only latencies measured here are the operator's, from the teleoperation project's logs, and they bear on the action labels, not on what the policy sees.
 - Latency is declared as one number per input. Real latency varies frame to frame (the table shows how much); the program checks against the number declared, as it always has, and a declaration below the true worst case is believed.
 - The check rounds a latency up to whole frames. A policy that can act between frames, or a loader that interpolates between them, is outside it; interpolation between two frames reads the later one and is refused in a program for that reason.
 - LeRobot's own loader refuses an offset more than `tolerance_s` off a whole frame, then rounds each offset to the nearest frame (`round(d * fps)`). The off-grid rule here is the same test; on 20,000 random offsets near the grid the two agreed every time. A different loader that resamples or interpolates is outside this check.

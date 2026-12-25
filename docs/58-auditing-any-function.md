@@ -69,3 +69,13 @@ It was also run on the 355 indicators of the five libraries in `leakhunt/`, once
 The first version did worse. It reported more than a hundred honest `pandas-ta` indicators, because it cut the table down to six rows, and `pandas-ta` gives back the table itself when there are too few rows for a window. That is no leak. `end` is no longer tried at the three earliest moments, and is not compared where the function gives back other columns altogether. A second version ignored any column that only one run had, and so no longer saw stocks kept because they lasted to the end; both cases are in the check now.
 
 One more indicator came up, and it is a fault and not a leak: `finta.QSTICK` is documented as an average over the past days and gives back only the last 14 rows of the table. Called directly, the report notes that the function gives only its latest rows; through the harness, which puts missing values where rows are absent, it was reported. It was not looked for in finta's issues, and nothing has been reported.
+
+## Version 0.15.0
+
+Version 0.15.0 covers this and docs/54 to 57:
+
+- `hitherto.audit` and `hitherto --audit`.
+- `hitherto.robot`: sensor latency as a lag, and checks of LeRobot frame offsets, policy configs, dataset timing and aligned copies against it (docs/54, 55 and 56).
+- The Lean proofs about models of the runtime's loops, and the checks that run the models against the Rust (docs/57). They are in the repository and not in the package.
+
+The leaks found while writing the proofs were fixed in 0.14.0. No program that compiled under 0.14.0 is refused by 0.15.0, and the generated code is the same but for the version in its first line.

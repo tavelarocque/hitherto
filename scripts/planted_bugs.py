@@ -4152,7 +4152,7 @@ GEN_BUGS = [
     (
         'the Python generator names another version in its first line',
         'hitherto/version.py',
-        'VERSION = "0.14.0"',
+        'VERSION = "0.15.0"',
         'VERSION = "0.14.1"',
     ),
     (

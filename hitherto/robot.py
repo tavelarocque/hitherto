@@ -35,6 +35,8 @@ POLICY_TYPES) from the policy's config and the dataset's feature keys, so
 a trained policy's config.json can be checked before training.
 
 `audit_lerobot` reads a LeRobot dataset folder and reports its timing.
+`audit_aligned` checks a copy of one that was aligned for latency (each
+action paired with observations recorded earlier) against its source.
 """
 
 import bisect
@@ -645,3 +647,328 @@ def audit_lerobot(path, latency=None, chunk_size=None, labels=LABEL_KEYS, tolera
         synthetic_clock=clock_error <= tolerance_s, uneven_steps=uneven, loader=loader,
         first_usable_frame=first_usable, start_leaks=start_leaks, episode_lengths=lengths,
     )
+
+
+# ------------------------------------------------------- aligned copy audit
+
+# Bookkeeping columns an aligned copy renumbers; they are checked, not traced.
+_RENUMBERED = ("index", "frame_index", "episode_index", "task_index", "timestamp")
+_STATS_CHECKED = ("min", "max", "mean", "std", "count")
+
+
+def _is_label(key, labels):
+    return key in labels or key.startswith("next.") or key.startswith("complementary_info.")
+
+
+class AlignedReport:
+    """What audit_aligned found.
+
+    fps, episodes, source_frames, aligned_frames
+    shifts      {column: frames} how far ahead in the source each column of
+                the aligned copy reads: aligned frame k of an episode holds
+                source frame k + shifts[column] of the same episode. A video
+                key's shift comes from its decode time (the timestamp column
+                and the episode's from_timestamp). None when the column
+                matches at no single shift across episodes.
+    constant    columns whose values do not tell their shift (equal at more
+                than one shift in every episode)
+    separation  {input: frames} how many frames older than the action each
+                input is in the aligned copy: shifts[action] - shifts[input]
+    needed      {input: frames} the whole frames its declared latency needs
+                (0 when no latency is given)
+    late        inputs whose separation is less than needed
+    assumed     inputs with no latency given, taken as on time
+    problems    metadata the copy gets wrong, one line each
+    notes       things worth knowing that are not wrong
+    """
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+    @property
+    def ok(self):
+        return not self.late and not self.problems and None not in self.shifts.values()
+
+    def text(self):
+        lines = ["aligned copy: %d episodes, %d of the source's %d frames kept, at %g fps"
+                 % (self.episodes, self.aligned_frames, self.source_frames, self.fps)]
+        for key in sorted(self.shifts):
+            shift = self.shifts[key]
+            lines.append("  %-38s %s" % (key, "matches the source at no single shift" if shift is None
+                                         else "source frame k%+d" % shift if shift else "source frame k"))
+        for key in sorted(self.constant):
+            lines.append("  %-38s constant, so its shift cannot be seen" % key)
+        for key in sorted(self.separation):
+            sep, need = self.separation[key], self.needed.get(key, 0)
+            state = "covers" if sep >= need else "LATE"
+            lines.append("input %s is %d frame%s older than the action; its latency needs %d: %s"
+                         % (key, sep, "" if sep == 1 else "s", need, state))
+        if self.assumed:
+            lines.append("assumed on time (no latency given): " + ", ".join(self.assumed))
+        for p in self.problems:
+            lines.append("problem: " + p)
+        for n in self.notes:
+            lines.append("note   : " + n)
+        lines.append("OK" if self.ok else "NOT OK")
+        return "\n".join(lines) + "\n"
+
+
+def _read_dataset(path):
+    import glob
+    import json
+    import os
+
+    import pandas as pd
+
+    with open(os.path.join(path, "meta", "info.json")) as f:
+        info = json.load(f)
+    stats_path = os.path.join(path, "meta", "stats.json")
+    stats = None
+    if os.path.exists(stats_path):
+        with open(stats_path) as f:
+            stats = json.load(f)
+    data = sorted(glob.glob(os.path.join(path, "data", "**", "*.parquet"), recursive=True))
+    eps = sorted(glob.glob(os.path.join(path, "meta", "episodes", "**", "*.parquet"), recursive=True))
+    if not data or not eps:
+        raise ValueError("%s: no data or no meta/episodes parquet files" % path)
+    frames = pd.concat([pd.read_parquet(f) for f in data], ignore_index=True)
+    episodes = pd.concat([pd.read_parquet(f) for f in eps], ignore_index=True)
+    if "index" in frames:
+        frames = frames.sort_values("index", kind="stable").reset_index(drop=True)
+    episodes = episodes.sort_values("episode_index", kind="stable").reset_index(drop=True)
+    return info, stats, frames, episodes
+
+
+def _column_array(series):
+    import numpy as np
+
+    values = series.to_numpy()
+    if len(values) and isinstance(values[0], (list, tuple, np.ndarray)):
+        return np.stack([np.asarray(v) for v in values])
+    return np.asarray(values)
+
+
+def _matching_shifts(src, dst):
+    """Every s with dst[k] == src[k + s] for all k (exact, element by element)."""
+    import numpy as np
+
+    n, m = len(src), len(dst)
+    out = []
+    for s in range(n - m + 1):
+        piece = src[s:s + m]
+        if piece.shape == dst.shape and np.array_equal(piece, dst):
+            out.append(s)
+    return out
+
+
+def _stats_of(array):
+    import numpy as np
+
+    a = array.astype(np.float64)
+    if a.ndim == 1:
+        a = a[:, None]
+    return {"min": a.min(axis=0), "max": a.max(axis=0), "mean": a.mean(axis=0),
+            "std": a.std(axis=0), "count": np.array([len(a)])}
+
+
+def _stats_differ(stored, computed, rtol=1e-5, atol=1e-6):
+    import numpy as np
+
+    for name in _STATS_CHECKED:
+        if name not in stored:
+            continue
+        want = np.asarray(stored[name], dtype=np.float64).ravel()
+        got = np.asarray(computed[name], dtype=np.float64).ravel()
+        if want.shape != got.shape or not np.allclose(want, got, rtol=rtol, atol=atol):
+            return name
+    return None
+
+
+def audit_aligned(src, aligned, latency=None, labels=LABEL_KEYS, tolerance_s=1e-4):
+    """Check a copy of a LeRobot v3 dataset that was aligned for latency
+    against its source, read only.
+
+    An aligned copy pairs each action with observations recorded earlier:
+    aligned frame k of an episode keeps the source's observations of some
+    frame and the action of a later one, and each episode loses its last
+    frames. This reads both folders (meta/info.json, meta/stats.json, the
+    meta/episodes and data parquet files) and, per episode, finds how far
+    each column was moved by matching its values exactly against the source.
+    A video key is not decoded: it is decoded at the row's timestamp plus the
+    episode's from_timestamp, so its shift is read from those. It then says,
+    for each input (an observation.* key), how many frames older than the
+    action it is, against the whole frames its latency in `latency` needs at
+    the dataset's frame rate (as check_delta_timestamps rounds them), and
+    checks the copy's bookkeeping: the same episodes, frame_index 0..L-1,
+    index 0..N-1 in order, episode lengths and dataset_from/to_index,
+    info.json's totals, timestamps on the frame grid, decode times inside
+    each episode's video range, and stats.json and the per-episode stats of
+    every non-video feature against the rows (min, max, mean, std, count).
+
+    Labels are `labels` and every next.* and complementary_info.* key; they
+    must all move together. Returns an AlignedReport."""
+    import numpy as np
+
+    info_s, _, src_frames, src_eps = _read_dataset(src)
+    info_a, stats_a, frames, eps = _read_dataset(aligned)
+    fps = float(info_a.get("fps") or 0)
+    if fps <= 0 or float(info_s.get("fps") or 0) != fps:
+        raise ValueError("the two datasets must have the same positive fps, not %r and %r"
+                         % (info_s.get("fps"), info_a.get("fps")))
+    features = info_a.get("features", {})
+    videos = [k for k, f in features.items() if f.get("dtype") == "video"]
+    images = [k for k, f in features.items() if f.get("dtype") in ("image", "video")]
+    traced = [c for c in frames.columns if c not in _RENUMBERED and c not in images]
+    latency = {} if latency is None else dict(latency)
+    unknown = sorted(set(latency) - {k for k in features if k.startswith("observation.")})
+    if unknown:
+        raise ValueError("latency is given for keys that are not inputs of the dataset: %s" % ", ".join(unknown))
+    problems, notes = [], []
+
+    src_by_ep = dict(tuple(src_frames.groupby("episode_index", sort=True)))
+    dst_by_ep = dict(tuple(frames.groupby("episode_index", sort=True)))
+    if sorted(src_by_ep) != sorted(dst_by_ep):
+        problems.append("the copy has episodes %s, the source %s"
+                        % (_range_text(sorted(dst_by_ep)), _range_text(sorted(src_by_ep))))
+    common = [e for e in sorted(dst_by_ep) if e in src_by_ep]
+
+    candidates = {c: None for c in traced + videos}
+    src_eps_by = src_eps.set_index("episode_index")
+    dst_eps_by = eps.set_index("episode_index")
+    for e in common:
+        s_ep = src_by_ep[e].sort_values("frame_index")
+        d_ep = dst_by_ep[e].sort_values("frame_index")
+        T, L = len(s_ep), len(d_ep)
+        if L > T:
+            problems.append("episode %d has %d frames, more than the source's %d" % (e, L, T))
+            continue
+        for c in traced:
+            if c not in s_ep:
+                problems.append("column %s is not in the source" % c)
+                candidates[c] = set()
+                continue
+            found = set(_matching_shifts(_column_array(s_ep[c]), _column_array(d_ep[c])))
+            candidates[c] = found if candidates[c] is None else candidates[c] & found
+        for v in videos:
+            col = "videos/%s/from_timestamp" % v
+            if col not in dst_eps_by or col not in src_eps_by:
+                problems.append("meta/episodes has no %s" % col)
+                candidates[v] = set()
+                continue
+            t_src = src_eps_by.at[e, col] + s_ep["timestamp"].to_numpy(dtype=np.float64)
+            t_dst = dst_eps_by.at[e, col] + d_ep["timestamp"].to_numpy(dtype=np.float64)
+            found = {s for s in range(T - L + 1) if np.allclose(t_src[s:s + L], t_dst, atol=tolerance_s)}
+            candidates[v] = found if candidates[v] is None else candidates[v] & found
+            end = dst_eps_by.at[e, "videos/%s/to_timestamp" % v]
+            if len(t_dst) and t_dst[-1] > end + tolerance_s:
+                problems.append("episode %d decodes %s at %.4f s, after its video range ends at %.4f s"
+                                % (e, v, t_dst[-1], end))
+
+    shifts, constant = {}, []
+    for c, found in candidates.items():
+        if found is None:
+            continue
+        if len(found) == 1:
+            shifts[c] = next(iter(found))
+        elif not found:
+            shifts[c] = None
+        else:
+            constant.append(c)
+
+    label_cols = [c for c in shifts if _is_label(c, labels)]
+    label_shifts = {shifts[c] for c in label_cols if shifts[c] is not None}
+    if len(label_shifts) > 1:
+        problems.append("the labels moved by different amounts: %s"
+                        % ", ".join("%s %+d" % (c, shifts[c]) for c in sorted(label_cols)))
+    action = "action" if "action" in shifts else (sorted(label_cols)[0] if label_cols else None)
+    separation, needed, late, assumed = {}, {}, [], []
+    for c in sorted(shifts):
+        if not c.startswith("observation.") or shifts[c] is None or action is None or shifts[action] is None:
+            continue
+        separation[c] = shifts[action] - shifts[c]
+        lat = _seconds(latency[c], "latency[%r]" % c) if c in latency else 0.0
+        if c not in latency:
+            assumed.append(c)
+        needed[c] = max(0, math.ceil(lat * fps - tolerance_s * fps))
+        if separation[c] < needed[c]:
+            late.append(c)
+
+    # Bookkeeping of the copy.
+    n = len(frames)
+    if "index" in frames and not np.array_equal(frames["index"].to_numpy(), np.arange(n)):
+        problems.append("index is not 0..%d in order" % (n - 1))
+    start = 0
+    for e in sorted(dst_by_ep):
+        d_ep = dst_by_ep[e]
+        L = len(d_ep)
+        fi = np.sort(d_ep["frame_index"].to_numpy())
+        if not np.array_equal(fi, np.arange(L)):
+            problems.append("episode %d: frame_index is not 0..%d" % (e, L - 1))
+        ts = d_ep.sort_values("frame_index")["timestamp"].to_numpy(dtype=np.float64)
+        if L and np.abs(ts - np.arange(L) / fps).max() > tolerance_s:
+            problems.append("episode %d: a timestamp is off frame_index / fps by %.6f s"
+                            % (e, np.abs(ts - np.arange(L) / fps).max()))
+        if e in dst_eps_by.index:
+            row = dst_eps_by.loc[e]
+            if int(row["length"]) != L:
+                problems.append("episode %d: meta/episodes says %d frames, the data has %d" % (e, int(row["length"]), L))
+            idx = d_ep["index"].to_numpy() if "index" in d_ep else np.arange(start, start + L)
+            lo, hi = (int(idx.min()), int(idx.max()) + 1) if L else (start, start)
+            if (int(row["dataset_from_index"]), int(row["dataset_to_index"])) != (lo, hi):
+                problems.append("episode %d: dataset_from/to_index say %d..%d, its rows are %d..%d"
+                                % (e, int(row["dataset_from_index"]), int(row["dataset_to_index"]), lo, hi))
+            for v in videos:
+                span = float(row["videos/%s/to_timestamp" % v]) - float(row["videos/%s/from_timestamp" % v])
+                if span > L / fps + tolerance_s:
+                    unused = int(round(span * fps)) - L
+                    if unused > 0 and not any("video range" in x for x in notes):
+                        notes.append("episodes keep the source's video range, so the last frames of each "
+                                     "episode's video are not used (episode %d: %d)" % (e, unused))
+        else:
+            problems.append("episode %d is in the data but not in meta/episodes" % e)
+        start += L
+    if int(info_a.get("total_frames", -1)) != n:
+        problems.append("info.json says %s frames, the data has %d" % (info_a.get("total_frames"), n))
+    if int(info_a.get("total_episodes", -1)) != len(dst_by_ep):
+        problems.append("info.json says %s episodes, the data has %d" % (info_a.get("total_episodes"), len(dst_by_ep)))
+
+    # Stats of every non-video feature, against the rows.
+    numeric = [k for k in features if k not in images and k in frames]
+    if stats_a is None:
+        problems.append("there is no meta/stats.json")
+    else:
+        for k in numeric:
+            if k in stats_a:
+                bad = _stats_differ(stats_a[k], _stats_of(_column_array(frames[k])))
+                if bad:
+                    problems.append("stats.json %s %s does not match the rows" % (k, bad))
+        stale = []
+        for e in sorted(dst_by_ep):
+            if e not in dst_eps_by.index:
+                continue
+            row = dst_eps_by.loc[e]
+            computed = None
+            for k in numeric:
+                stored = {s: row["stats/%s/%s" % (k, s)] for s in _STATS_CHECKED if "stats/%s/%s" % (k, s) in row}
+                if not stored:
+                    continue
+                computed = _stats_of(_column_array(dst_by_ep[e][k]))
+                bad = _stats_differ(stored, computed)
+                if bad:
+                    stale.append("%d %s %s" % (e, k, bad))
+        if stale:
+            problems.append("per-episode stats do not match the rows in %d places, first: episode %s"
+                            % (len(stale), stale[0]))
+        if images and any(k in stats_a for k in images):
+            notes.append("image stats are not checked (they need the decoded frames)")
+
+    return AlignedReport(fps=fps, episodes=len(dst_by_ep), source_frames=len(src_frames), aligned_frames=n,
+                         shifts=shifts, constant=sorted(constant), separation=separation, needed=needed,
+                         late=late, assumed=assumed, problems=problems, notes=notes)
+
+
+def _range_text(values):
+    values = list(values)
+    if values and values == list(range(values[0], values[0] + len(values))):
+        return "%d..%d" % (values[0], values[-1]) if len(values) > 1 else str(values[0])
+    return ", ".join(str(v) for v in values[:8]) + (" ..." if len(values) > 8 else "")

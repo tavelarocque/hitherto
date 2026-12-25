@@ -38,6 +38,13 @@ def main(arguments=None):
             return lsp.serve(ignore_labels=True)
         sys.stderr.write(USAGE)
         return 2
+    if arguments and arguments[0] == "--audit":
+        from . import auditing
+
+        text, error, code = auditing.command(arguments[1:])
+        sys.stdout.write(text)
+        sys.stderr.write(error)
+        return code
     modes = {
         "--tokens": lexer.run,
         "--parse": lambda path: parser.run(path, "parse"),

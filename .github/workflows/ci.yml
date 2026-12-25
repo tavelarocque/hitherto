@@ -115,6 +115,8 @@ jobs:
         run: python scripts/check_native_operators.py
       - name: random programs over every operator, none of which may see the future
         run: python scripts/check_random_leaks.py
+      - name: hitherto.audit, against known leaks and the checker's lags
+        run: python scripts/check_audit.py
       - name: random features in the live engine, row by row, against pandas
         run: python scripts/check_random_live.py
       - name: random programs in compiled Rust and C++20, against pandas

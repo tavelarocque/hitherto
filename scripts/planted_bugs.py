@@ -4544,6 +4544,132 @@ PACKAGE_BUGS = [
 ]
 PACKAGE_FILES = {rel for _, rel, _, _ in PACKAGE_BUGS}
 
+# Bugs in hitherto.audit, run against scripts/check_audit.py alone: nothing
+# else calls it.
+AUDIT_BUGS = [
+    (
+        'audit takes rows after the cut for known',
+        'hitherto/auditing.py',
+        'old_known, new_known = np.asarray(a[1] <= cut), np.asarray(b[1] <= cut)',
+        'old_known, new_known = np.asarray(a[1] >= a[1].min()), np.asarray(b[1] >= b[1].min())',
+    ),
+    (
+        'audit leaves the row at the cut out of what is known',
+        'hitherto/auditing.py',
+        'old_known, new_known = np.asarray(a[1] <= cut), np.asarray(b[1] <= cut)',
+        'old_known, new_known = np.asarray(a[1] < cut), np.asarray(b[1] < cut)',
+    ),
+    (
+        'audit changes the row at the cut as well',
+        'hitherto/auditing.py',
+        'later = {p: np.asarray(t.stamps > cut)',
+        'later = {p: np.asarray(t.stamps >= cut)',
+    ),
+    (
+        'audit counts the steps ahead one short',
+        'hitherto/auditing.py',
+        'return at - int(steps.searchsorted(stamp)) + 1',
+        'return at - int(steps.searchsorted(stamp))',
+    ),
+    (
+        'audit pairs the rows of two outputs by position',
+        'hitherto/auditing.py',
+        'at = np.array([b[2].get(k, -1) for k in a[2]], dtype=int)',
+        'at = np.array([i if i < len(b[2]) else -1 for i in range(len(a[2]))], dtype=int)',
+    ),
+    (
+        'audit does not see a value go missing',
+        'hitherto/auditing.py',
+        'return (none_x != none_y) | (~none_x & ~none_y & apart)',
+        'return ~none_x & ~none_y & apart',
+    ),
+    (
+        'audit compares numbers to three digits',
+        'hitherto/auditing.py',
+        'tolerance=1e-9):',
+        'tolerance=1e-3):',
+    ),
+    (
+        'audit never makes a later value larger than before',
+        'hitherto/auditing.py',
+        '_other_values(rng, t, later[p], 3.0)',
+        '_other_values(rng, t, later[p], 1 / 3.0)',
+    ),
+    (
+        'audit passes a column that never reacts',
+        'hitherto/auditing.py',
+        '        elif not side.reacted:',
+        '        elif False:',
+    ),
+    (
+        'audit passes a column with no value',
+        'hitherto/auditing.py',
+        '        elif not side.had_value:',
+        '        elif False:',
+    ),
+    (
+        'audit passes when nothing was tested',
+        'hitherto/auditing.py',
+        'return bool(self.clean) and not',
+        'return not',
+    ),
+    (
+        'audit keeps every symbol trading',
+        'hitherto/auditing.py',
+        'if rng.random() < 0.5}\n',
+        'if rng.random() < 0}\n',
+    ),
+    (
+        'audit compares the text a short table gives instead',
+        'hitherto/auditing.py',
+        'if change == "end" and not set(first) & set(second):',
+        'if False:',
+    ),
+    (
+        'audit cuts the table off at the very start too',
+        'hitherto/auditing.py',
+        'if change == "end" and early:',
+        'if False:',
+    ),
+    (
+        'audit hands out its own table',
+        'hitherto/auditing.py',
+        'return new[path].copy(deep=True)',
+        'return new[path]',
+    ),
+    (
+        'audit draws a row from another symbol',
+        'hitherto/auditing.py',
+        'mine = codes[where]',
+        'mine = codes[where] * 0',
+    ),
+    (
+        "audit's `--audit` exits with 0 on a leak",
+        'hitherto/auditing.py',
+        '0 if report.ok else 1',
+        '0',
+    ),
+    (
+        'audit takes every leak for one of a fixed reach',
+        'hitherto/auditing.py',
+        'elif _grows(by_cut):',
+        'elif False:',
+    ),
+    (
+        'audit takes labels for features',
+        'hitherto/auditing.py',
+        'if name in labels or name in unstable:',
+        'if name in unstable:',
+    ),
+    (
+        'audit gives up the rows that went missing',
+        'hitherto/auditing.py',
+        'if len(lost):\n',
+        'if False:\n',
+    ),
+]
+AUDIT_FILES = {rel for _, rel, _, _ in AUDIT_BUGS}
+
 # Bugs in the demo, which prints numbers people will read. They are run
 # against scripts/check_demo.py, which reaches the same numbers by a
 # second route. It works on invented data, so these can always be run.
@@ -4605,6 +4731,7 @@ ORDER_CHECK = ("input order", [sys.executable, "scripts/check_input_order.py"])
 LEAN_MODEL_CHECK = ("lean model", [sys.executable, "scripts/check_lean_model.py"])
 RUST_CHECK = ("rust backend", [sys.executable, "scripts/check_ir_and_rust.py"])
 NAMES_CHECK = ("names", [sys.executable, "scripts/check_names.py"])
+AUDIT_CHECK = ("audit", [sys.executable, "scripts/check_audit.py", "8"])
 RUST_LIVE_CHECK = ("rust live", [sys.executable, "scripts/check_rust_live.py"])
 LATE_CHECK = ("late rows", [sys.executable, "scripts/check_late_rows.py"])
 RUST_FILES = {"runtime/hto_rt.rs", "hitherto/emit_rust.py"}
@@ -4705,6 +4832,8 @@ def try_bug(work, bug):
             checks = [GEN_CHECK, BITEMPORAL_CHECK]
         elif rel in LEAK_FILES:
             checks = [LEAK_CHECK]
+        elif rel in AUDIT_FILES:
+            checks = [AUDIT_CHECK]
         elif rel in PACKAGE_FILES:
             checks = [PACKAGE_CHECK, NAMES_CHECK]
         elif rel in POLARS_FILES:
@@ -4799,12 +4928,12 @@ def main():
         if code != 0:
             print("the unmodified copy does not build:\n" + out)
             return 2
-        for name, cmd in CHECKS + [DEMO_CHECK, PACKAGE_CHECK, LEAK_CHECK, NAMES_CHECK, MIXES_CHECK]:
+        for name, cmd in CHECKS + [DEMO_CHECK, PACKAGE_CHECK, LEAK_CHECK, NAMES_CHECK, MIXES_CHECK, AUDIT_CHECK]:
             if run(cmd, works[0])[0] != 0:
                 print("the unmodified copy fails its own %s" % name)
                 return 2
 
-        bugs, skipped = list(BUGS) + DEMO_BUGS + GEN_BUGS + PY_BUGS + PACKAGE_BUGS + LEAK_BUGS, []
+        bugs, skipped = list(BUGS) + DEMO_BUGS + GEN_BUGS + PY_BUGS + PACKAGE_BUGS + AUDIT_BUGS + LEAK_BUGS, []
         if run([sys.executable, "-c", RESIDUE_PROBE], works[0])[0] != 0:
             bugs = [bug for bug in bugs if bug[0] != RESIDUE_BUG]
             skipped.append("%s (this pandas already gives exactly zero there)" % RESIDUE_BUG)

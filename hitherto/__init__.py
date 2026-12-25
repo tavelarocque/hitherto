@@ -38,12 +38,13 @@ from .api import (  # noqa: A004
     load_config,
     reach,
 )
+from .auditing import FutureReport, ReadsTheFuture, audit  # noqa: E402
 from . import robot  # noqa: E402  (hitherto.robot: frame offsets against sensor latency)
 from .native import runtime_dir
 from .version import VERSION as __version__
 
 __all__ = [
-    "CompileError", "Finding", "LeakySplit", "Program", "PurgedSplit", "check", "compile", "compile_file",
+    "CompileError", "Finding", "FutureReport", "LeakySplit", "Program", "PurgedSplit", "ReadsTheFuture", "audit", "check", "compile", "compile_file",
     "format_html", "format_json", "format_sarif", "lint", "lint_file", "lint_notebook",
     "lint_path", "load_config", "frame", "reach", "runtime_dir", "__version__",
 ]

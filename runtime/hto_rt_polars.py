@@ -741,7 +741,7 @@ def ewm(s, halflife_ns, how):
                 if lo == hi:
                     out[i] = 0.0
                 else:
-                    denom = w - (w2 / w)
+                    denom = w - (w2 / w) if w > 0.0 else 0.0  # after a long gap every weight can be 0
                     out[i] = math.sqrt(max(0.0, m2 / denom)) if denom > 0.0 else float("nan")
     return _from_arrays(ns, out)
 
@@ -1002,16 +1002,24 @@ def _clip_arrays(x, lo, hi):
     return np.where(np.isnan(x), np.nan, out)
 
 
+def _one_symbol(args, sym):
+    """The arguments of `where` or `clip` for one symbol. A stream is cut to
+    start at the symbol's first row in any of the panels, as in `pair`."""
+    one = [a.get(sym, _empty_stream()) if isinstance(a, dict) else a for a in args]
+    firsts = [s["ts"][0] for a, s in zip(args, one) if isinstance(a, dict) and len(s)]
+    return [
+        (s.filter(pl.col("ts") >= min(firsts)) if firsts else _empty_stream()) if isinstance(a, pl.DataFrame) else s
+        for a, s in zip(args, one)
+    ]
+
+
 def clip(x, lo, hi):
     if isinstance(x, dict) or isinstance(lo, dict) or isinstance(hi, dict):
         panels = [a for a in (x, lo, hi) if isinstance(a, dict)]
         keys = sorted(set().union(*(p.keys() for p in panels)))
         out = {}
         for k in keys:
-            xk = x[k] if isinstance(x, dict) and k in x else (_empty_stream() if isinstance(x, dict) else x)
-            lok = lo[k] if isinstance(lo, dict) and k in lo else (_empty_stream() if isinstance(lo, dict) else lo)
-            hik = hi[k] if isinstance(hi, dict) and k in hi else (_empty_stream() if isinstance(hi, dict) else hi)
-            out[k] = clip(xk, lok, hik)
+            out[k] = clip(*_one_symbol((x, lo, hi), k))
         return out
     if isinstance(x, pl.DataFrame) and not isinstance(lo, pl.DataFrame) and not isinstance(hi, pl.DataFrame):
         n = len(_vals(x))
@@ -1054,10 +1062,7 @@ def where(cond, a, b):
         keys = sorted(set().union(*(p.keys() for p in panels)))
         out = {}
         for k in keys:
-            ck = cond[k] if isinstance(cond, dict) and k in cond else (_empty_stream() if isinstance(cond, dict) else cond)
-            ak = a[k] if isinstance(a, dict) and k in a else (_empty_stream() if isinstance(a, dict) else a)
-            bk = b[k] if isinstance(b, dict) and k in b else (_empty_stream() if isinstance(b, dict) else b)
-            out[k] = where(ck, ak, bk)
+            out[k] = where(*_one_symbol((cond, a, b), k))
         return out
     dfs = [x for x in (cond, a, b) if isinstance(x, pl.DataFrame)]
     if not dfs:

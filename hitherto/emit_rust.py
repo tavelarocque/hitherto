@@ -68,11 +68,14 @@ def _reach(nodes_by_id, nid, end):
         lambda t, by: "hto_rt::reach_moved(%s, %d_i64)" % (t, by),
         lambda t, w, at_start: "hto_rt::reach_barred(%s, %d_i64, %s)" % (t, w, "true" if at_start else "false"),
         lambda ts: "hto_rt::reach_latest(&[%s])" % ", ".join(ts),
+        lambda i: "hto_rt::last_event(&%s)" % _var(i),
     )
 
 
 def _bars_reach(nodes):
-    return any(n.op == "bar" and ir.reach_of({m.id: m for m in nodes}, n.args[0]) for n in nodes)
+    """Whether any bar needs the end of the sample."""
+    by_id = {m.id: m for m in nodes}
+    return any(n.op == "bar" and emit.from_sample(ir.reach_of(by_id, n.args[0])) for n in nodes)
 
 def _emit_ternary_any(dst, fn, nodes):
     """`where` or `clip` with a mix of numbers, streams and panels the fast
@@ -408,7 +411,7 @@ def _emit_stream_engine(ir_causal):
                     "op_%d" % nid,
                     L + "PanelStreamPair<%s%s>" % (L, stream_cls),
                     L + "PanelStreamPair::new(%s, %s, %s)"
-                    % (proto, "true" if reads else "false", "true" if l.kind == "stream" else "false"),
+                    % (proto, "true" if reads and l.kind == "panel" else "false", "true" if l.kind == "stream" else "false"),
                 )
             steps.append(
                 "        self.op_%d.step(&self.b_%d, &self.b_%d, flush_flag, &self.syms, &mut self.b_%d);"
@@ -726,6 +729,12 @@ def program(source, checked):
         for name, nid in ir_prog.inputs
     )
     lines.append("pub fn run(%s) -> Output {" % params)
+    for name, nid in ir_prog.inputs:
+        node = nodes_by_id[nid]
+        if node.kind in ("stream", "panel", "universe", "bitemporal"):
+            lines.append(
+                '    hto_rt::check_%s("%s", %s, %d_i64);' % (node.kind, name, _rs_ident(name), node.grid or 0)
+            )
     stream_inputs = [_rs_ident(name) for name, nid in ir_prog.inputs if nodes_by_id[nid].kind == "stream"]
     panel_inputs = [_rs_ident(name) for name, nid in ir_prog.inputs if nodes_by_id[nid].kind == "panel"]
     needs_end_ts = _bars_reach(ir_prog.nodes)

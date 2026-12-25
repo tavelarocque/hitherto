@@ -130,6 +130,9 @@ input gdp : Bitemporal[event]
 feature pit   = as_of(px, gdp)
 feature pit_d = px - as_of(px, gdp)
 label   final = latest_revision(gdp)
+# The last events lie after the last row of px, and bars run on to them.
+label   final_b = bar(latest_revision(gdp), 7s, count)
+label   both_b  = bar(shift(latest_revision(gdp), 3s) + px, 7s, count)
 """
 
 # The values each argument of a mix can take: a number, two streams and two
@@ -450,6 +453,12 @@ def inputs_for(name, prog):
             flow = dict(flow)
             gone = sorted(flow)[0]
             flow["ZZZ"] = flow.pop(gone) * 0.5
+            # One symbol lists half way through. A stream beside it in
+            # `where` or `clip` must not give it rows from before that.
+            late = sorted(set(mid) & set(flow))[0]
+            mid = dict(mid)
+            for panel in (mid, flow):
+                panel[late] = panel[late].iloc[len(panel[late]) // 2:]
         values = {"mid": mid, "flow": flow, "index": index}
         if "univ" in prog.inputs:
             values["univ"] = declared_universe(mid)

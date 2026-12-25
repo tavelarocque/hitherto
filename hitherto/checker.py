@@ -26,6 +26,7 @@ Rules covered so far:
     label           a stream
     asof(a, b)                   grid of a, the later of the two lags
     asof(a, b, forward)          grid of a, lag future
+    as_of(c, b)                  b a Bitemporal: grid of c, the later of its lag and zero
     on a bar grid, a shift, a lead and a window must be a whole number of bars
     zscore(s, expanding)         lag unchanged
     zscore(s, full_sample)       lag future
@@ -384,7 +385,11 @@ def check_expr(env, node):
 
 
 def check_as_of(env, node):
-    """as_of(clock, bitemporal): point-in-time resolution of a Bitemporal series."""
+    """as_of(clock, bitemporal): point-in-time resolution of a Bitemporal series.
+
+    A row at t reads the revisions published by t, so it is known at t at
+    the earliest, however early its clock was: the later of the clock's lag
+    and zero."""
     if len(node.children) != 2:
         raise CheckProblem(
             node.start,
@@ -396,7 +401,9 @@ def check_as_of(env, node):
     bt = check_expr(env, bt_node)
     need_series("as_of", "first", clock_node, clock)
     need_kind("bitemporal", "as_of", "second", bt_node, bt)
-    return clock
+    if lag_at_most(0, clock[2]):
+        return clock
+    return (clock[0], clock[1], 0, ())
 
 
 def check_latest_revision(env, node):

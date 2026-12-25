@@ -11,7 +11,9 @@ timestamps carry real timing or only frame_index / fps, and frames that
 are not one frame after the frame before them. With --latency and
 --chunk, also checks the loader ACT would build for it (each input at the
 current frame, CHUNK actions from it) against those latencies, and prints
-the offsets that would be safe. Nothing is written. See hitherto.robot.
+the offsets that would be safe. Nothing in the dataset is written; with
+--indices OUT, the positions of the samples to train on go to OUT. See
+hitherto.robot.
 """
 
 import argparse
@@ -34,9 +36,15 @@ def main(argv=None):
     ap.add_argument("--chunk", type=int, default=None, metavar="N",
                     help="the number of actions ACT predicts from each frame; "
                          "with it, the loader ACT would build is checked")
+    ap.add_argument("--indices", metavar="OUT",
+                    help="with --chunk and one dataset: write the positions of the samples to train on, "
+                         "one per line, skipping the episode starts the loader would clamp onto a frame "
+                         "that has not arrived (hitherto.robot.usable_indices)")
     args = ap.parse_args(argv)
     if args.latency and args.chunk is None:
         ap.error("--latency needs --chunk, the chunk size of the loader to check")
+    if args.indices and (args.chunk is None or len(args.datasets) != 1):
+        ap.error("--indices needs --chunk and exactly one dataset")
     latency = {}
     for item in args.latency:
         key, sep, value = item.partition("=")
@@ -55,6 +63,11 @@ def main(argv=None):
             continue
         sys.stdout.write(report.text())
         leaky += report.loader is not None and not report.loader.ok
+        if args.indices:
+            keep = robot.usable_indices(report.episode_lengths, report.first_usable_frame)
+            with open(args.indices, "w") as f:
+                f.write("".join("%d\n" % i for i in keep))
+            print("wrote %d of %d sample positions to %s" % (len(keep), report.frames, args.indices))
     return 1 if leaky else 0
 
 

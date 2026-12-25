@@ -81,7 +81,7 @@ labels look ahead 1.9 s; inputs and labels read back 0 s
 
 `report.aligned` is the dict with every input moved back by the fewest whole frames that make it available, and `report.horizon_s` is how far the labels look ahead: the horizon to give `PurgedSplit(horizon=...)` when cross-validating on the same data (docs/40). An input whose latency is not given is taken as on time and listed in `report.assumed`, so a missing number is visible rather than silently zero. `raise_if_leaky()` turns a refusal into an exception for a training script.
 
-The check is tested on worked cases (ACT at 10 fps; two observation steps at 30 fps with a 50 ms camera, which need frames −3 and −2; a latency of exactly one frame, where the frame one back has just arrived; the policy's own past commands as an on-time input; an offset half a frame off the grid; a latency given for a key that is not asked for), on 20,000 random cases against the rule itself (it refuses exactly the offsets later than minus the latency, never suggests one that has not arrived, and never moves an offset back further than it must), and on five planted bugs, all caught: the latency rounded down rather than up, the latency ignored, actions treated as inputs, the shift worked out from the earliest offset, and a frame exactly at the boundary counted as not arrived.
+The check is tested on worked cases (ACT at 10 fps; two observation steps at 30 fps with a 50 ms camera, which need frames −3 and −2; a latency of exactly one frame, where the frame one back has just arrived; the policy's own past commands as an on-time input; an offset half a frame off the grid; a latency given for a key that is not asked for), on 20,000 random cases against the rule itself (it refuses exactly the offsets later than minus the latency, never suggests one that has not arrived, and never moves an offset back further than it must), and on eight planted bugs, all caught: the latency rounded down rather than up, the latency ignored, actions treated as inputs, the shift worked out from the earliest offset, a frame exactly at the boundary counted as not arrived, a declared latency taken one measured sample low, the frames read too early counted against the latency rather than whole frames, and the first usable frame of an episode worked out from the deepest offset rather than the latency.
 
 ## A dataset's timing: `audit_lerobot`
 
@@ -105,6 +105,42 @@ That is what a LeRobot dataset records: where a frame sits in its episode, not w
 | Real time between two recorded steps | 100.0 ms | 103.6 ms | 116.3 ms | 1.46 s |
 
 165 frames were flagged stale by the recorder, 456 of 73,210 steps took more than 150 ms of real time, and in one episode the real clock ended 10.18 s away from `frame_index / 10`. None of that is in the dataset. In simulation it does not move the world: the simulator advances one tick per recorded step, so `frame_index / fps` is the simulated world's true time, and a stall is wall-clock time in which the operator's hand kept moving, so the next action can jump. On a real robot the same stall would be time the world kept moving too, and a dataset with this clock would hide it.
+
+## From a measured delay to the samples to train on
+
+Two steps are left once the timing is known: turning measured delays into the one number a declaration takes, and keeping the samples the loader would otherwise give an unarrived frame.
+
+`hitherto.robot.latency_from_ages(ages, quantile)` takes the age of an input's data at each frame, in seconds, and returns the smallest measured age that covers `quantile` of the frames, with how many frames are later than it, how many whole frames back that is at a given rate, and how many frames are still read before they arrived once the input has moved back that far. `scripts/frame_log_latency.py` runs it on per-frame CSV logs; blank cells are skipped, and negative ages, where the two clocks that stamped a frame disagree, are left out and counted per file:
+
+```
+python3 scripts/frame_log_latency.py LOG.csv ... --column pose_age_ms --fps 10 \
+    --quantile 0.5 --quantile 0.95 --quantile 0.99 --quantile 0.999 --quantile 1
+```
+
+On the frame logs above (run Dec 18; 49 logs by then, the same 49,812 pose ages, 10 of them negative in a single log and left out):
+
+| Quantile | Declare | Frames later than that | Frames back at 10 fps | Read before they arrived |
+| ---: | ---: | ---: | ---: | ---: |
+| 0.5 | 13.56 ms | 24,889 | 1 | 1,616 |
+| 0.95 | 36.85 ms | 2,490 | 1 | 1,616 |
+| 0.99 | 417.21 ms | 498 | 5 | 457 |
+| 0.999 | 5,669.56 ms | 49 | 57 | 46 |
+| 1 | 7,525.31 ms | 0 | 76 | 0 |
+
+The tail decides the declaration. Up to the 95th percentile the shift is one frame; covering 99% of frames takes five, and the rare stalls of several seconds would take dozens. The last column is the number to choose by. The input moves back by whole frames, so at 10 fps the median and the 95th percentile come to the same thing: data up to 100 ms old has arrived, and 1,616 of the 49,802 frames (3.2%) are older than that. Which quantile to declare is a choice about how many such frames training may see, and the report states that number rather than hiding it. These are the operator's ages, which bear on the action labels; a camera or encoder logged the same way would be read the same way.
+
+For the episode starts, `TimestampReport.first_usable_frame` is the first frame of an episode at which every input's latest arrived frame lies inside the episode, and `hitherto.robot.usable_indices(episode_lengths, first_usable_frame)` gives the positions of the samples to keep:
+
+```python
+import torch
+from hitherto import robot
+
+report = robot.audit_lerobot(path, latency={"observation.images.front": "40ms"}, chunk_size=20)
+keep = robot.usable_indices(report.episode_lengths, report.first_usable_frame)
+train_set = torch.utils.data.Subset(dataset, keep)   # dataset: the LeRobotDataset, every episode loaded
+```
+
+`scripts/audit_lerobot.py ... --chunk 20 --indices keep.txt` writes the same positions, one per line. `check_robot.py` compares `usable_indices` with LeRobot's own clamp, `max(ep_start, min(ep_end - 1, abs_idx + delta))`, on 300 random cases of episode lengths, rates, latencies and history lengths, and they agree on every sample.
 
 ## What this does not show
 

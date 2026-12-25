@@ -32,6 +32,7 @@ library.
 `audit_lerobot` reads a LeRobot dataset folder and reports its timing.
 """
 
+import bisect
 import math
 
 # Keys a loader may ask for ahead of the sample's frame: what the policy is
@@ -126,6 +127,12 @@ class TimestampReport:
                 looks ahead): the horizon to purge for (hitherto.PurgedSplit)
     lookback_s  the furthest any key reads back, in seconds
     assumed     input keys whose latency was not given and was taken as zero
+    first_usable_frame
+                the first frame of an episode at which every input's latest
+                arrived frame lies inside the episode. LeRobot clamps a frame
+                index before the episode's first frame to the first frame, so
+                a sample earlier than this reads frame 0 before it has arrived.
+                0 when every input is on time. See usable_indices.
     """
 
     def __init__(self, fps, keys):
@@ -137,6 +144,8 @@ class TimestampReport:
         self.horizon_s = max([0.0] + label_offsets)
         self.lookback_s = max([0.0] + [-o for o in all_offsets])
         self.assumed = sorted(k for k, r in keys.items() if r.role == "input" and not r.declared)
+        self.first_usable_frame = max([round(-r.latest_ok_s * fps) for r in keys.values()
+                                       if r.role == "input"] + [0])
 
     @property
     def ok(self):
@@ -236,6 +245,93 @@ def act_delta_timestamps(fps, input_keys, chunk_size, n_obs_steps=1, action_key=
     return out
 
 
+def usable_indices(episode_lengths, first_usable_frame):
+    """The positions of the samples a policy can be trained on without an
+    episode start leaking: every frame of every episode except the first
+    `first_usable_frame` (TimestampReport.first_usable_frame).
+
+    `episode_lengths` are the frame counts of the episodes in the order the
+    dataset holds them; the positions count from 0 across all of them, as a
+    LeRobotDataset loaded with every episode numbers its samples. Pass the
+    result to torch.utils.data.Subset, or to a sampler, to skip the samples
+    whose input LeRobot would clamp onto a frame that has not arrived."""
+    first = first_usable_frame
+    if isinstance(first, bool) or not hasattr(first, "__index__") or first < 0:
+        raise ValueError("first_usable_frame must be a whole number of 0 or more, not %r" % (first,))
+    out, start = [], 0
+    for n in episode_lengths:
+        if isinstance(n, bool) or not hasattr(n, "__index__") or n < 0:
+            raise ValueError("episode lengths must be whole numbers of 0 or more, not %r" % (n,))
+        out.extend(range(start + min(int(first), int(n)), start + int(n)))
+        start += int(n)
+    return out
+
+
+class LatencyReport:
+    """The result of latency_from_ages.
+
+    quantile    the share of frames the declared latency covers
+    latency_s   the latency to declare, in seconds: the smallest measured age
+                at or below which at least `quantile` of the frames lie
+    count       how many ages were measured (missing ones are not counted)
+    exceed      how many of them are later than latency_s. At a frame rate
+                fewer are read too early, because the input moves back by
+                whole frames: see early_at
+    ages        the measured ages, in seconds, smallest first
+    median_s, worst_s
+                the median and the largest age, in seconds
+    """
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+    def frames(self, fps):
+        """Whole frames back an input with this latency is read at `fps`."""
+        fps = float(fps)
+        if not (fps > 0 and math.isfinite(fps)):
+            raise ValueError("fps must be a positive number, not %r" % (fps,))
+        return math.ceil(self.latency_s * fps - 1e-4 * fps)
+
+    def early_at(self, fps):
+        """How many frames a policy trained at `fps` with this latency is
+        given before they arrived: those older than frames(fps) whole frames."""
+        return self.count - bisect.bisect_right(self.ages, self.frames(fps) / float(fps) + 1e-4)
+
+    def text(self):
+        within = self.count - self.exceed
+        return ("declare %s: %d of %d frames (%.2f%%) arrive within it, %d later; median %s, worst %s\n"
+                % (_ms(self.latency_s), within, self.count, 100.0 * within / self.count, self.exceed,
+                   _ms(self.median_s), _ms(self.worst_s)))
+
+
+def latency_from_ages(ages, quantile=0.99):
+    """The latency to declare for an input from how old its data was when
+    it was used, measured frame by frame (seconds; NaN for frames with
+    nothing measured). A declared latency is one number while the measured
+    age varies, so this takes the smallest age that covers `quantile` of
+    the frames and says how many it does not cover. Rounding the other way
+    would declare a latency some frames are later than without saying so."""
+    if isinstance(quantile, bool) or not isinstance(quantile, (int, float)) or not 0 < quantile <= 1:
+        raise ValueError("quantile must be a number above 0 and at most 1, not %r" % (quantile,))
+    values = []
+    for a in ages:
+        a = float(a)
+        if math.isnan(a):
+            continue
+        if a < 0 or math.isinf(a):
+            raise ValueError("an age must be a finite number of seconds, 0 or more, not %r" % (a,))
+        values.append(a)
+    if not values:
+        raise ValueError("no ages were measured")
+    values.sort()
+    n = len(values)
+    latency = values[max(math.ceil(quantile * n - 1e-9), 1) - 1]
+    exceed = n - bisect.bisect_right(values, latency)
+    median = values[(n - 1) // 2] if n % 2 else 0.5 * (values[n // 2 - 1] + values[n // 2])
+    return LatencyReport(quantile=float(quantile), latency_s=latency, count=n, exceed=exceed,
+                         median_s=median, worst_s=values[-1], ages=values)
+
+
 # ------------------------------------------------------------- dataset audit
 
 
@@ -267,6 +363,9 @@ class AuditReport:
     start_leaks             with a loader: how many samples that is, over all
                             episodes, unless the training code drops samples
                             whose input is padding
+    episode_lengths         frames per episode, in episode order; with
+                            first_usable_frame, usable_indices gives the
+                            samples to train on
     """
 
     def __init__(self, **fields):
@@ -293,6 +392,11 @@ class AuditReport:
         if self.loader is not None:
             lines.append("ACT loader with the declared latency:")
             lines.extend("  " + line for line in self.loader.text().rstrip("\n").split("\n"))
+            if self.first_usable_frame:
+                lines.append("usable : %d of %d samples, skipping the first %d frame%s of each episode"
+                             " (hitherto.robot.usable_indices)"
+                             % (self.frames - self.start_leaks, self.frames, self.first_usable_frame,
+                                "" if self.first_usable_frame == 1 else "s"))
             if self.start_leaks:
                 lines.append("starts : with the aligned offsets, %d of %d samples (%.1f%%) sit within %d frame%s of their"
                              " episode's start. LeRobot clamps their input to the first frame and sets <key>_is_pad, so"
@@ -347,19 +451,17 @@ def audit_lerobot(path, latency=None, chunk_size=None, labels=LABEL_KEYS, tolera
             raise ValueError("latency is given for keys that are not inputs of this dataset: %s" % ", ".join(unknown))
         delta = act_delta_timestamps(fps, input_keys, chunk_size)
         loader = check_delta_timestamps(delta, fps, latency=latency, labels=labels, tolerance_s=tolerance_s)
+    lengths = [int(n) for n in df.groupby("episode_index", sort=True).size()]
     first_usable = start_leaks = 0
     if loader is not None:
-        # The nearest frame each input may read, in frames back; a sample this close to its
-        # episode's start has that frame clamped to frame 0, which has not arrived yet.
-        backs = [round(-max(r.aligned) * fps) for r in loader.keys.values() if r.role == "input"]
-        first_usable = max([b for b in backs if b > 0], default=0)
-        if first_usable:
-            lengths = df.groupby("episode_index").size().to_numpy()
-            start_leaks = int(np.minimum(lengths, first_usable).sum())
+        # A sample closer to its episode's start than its inputs' latest arrived frame has
+        # that frame clamped to frame 0, which has not arrived yet.
+        first_usable = loader.first_usable_frame
+        start_leaks = int(sum(min(n, first_usable) for n in lengths))
     return AuditReport(
         path=path, fps=fps, codebase_version=info.get("codebase_version", "?"),
         episodes=int(df["episode_index"].nunique()), frames=int(len(df)),
         input_keys=input_keys, label_keys=label_keys, other_keys=other_keys, clock_error_s=clock_error,
         synthetic_clock=clock_error <= tolerance_s, uneven_steps=uneven, loader=loader,
-        first_usable_frame=first_usable, start_leaks=start_leaks,
+        first_usable_frame=first_usable, start_leaks=start_leaks, episode_lengths=lengths,
     )

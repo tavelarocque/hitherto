@@ -21,12 +21,13 @@ checked for market data:
   4. hitherto.robot.check_delta_timestamps on worked cases (ACT's default
      loader at 10 fps with a 40 ms camera, action history as an input, a
      latency of exactly one frame, offsets off the frame grid, a zero
-     fps, chunk or observation count refused), and on
+     fps, chunk or observation count refused, the first usable frame and
+     usable_indices against LeRobot's clamp, latency_from_ages), and on
      20,000 random cases against the rule itself: every offset it accepts
      or suggests is at most minus the latency, it refuses exactly the
      offsets that are not, and a suggestion moves back no further than it
      must.
-  5. Planted bugs: five wrong versions of hitherto/robot.py, each of which
+  5. Planted bugs: eight wrong versions of hitherto/robot.py, each of which
      must fail (4).
   6. hitherto.robot.audit_lerobot on small LeRobot folders written here:
      one whose timestamps are frame_index / fps, one with real, jittered
@@ -36,7 +37,9 @@ checked for market data:
 Run from the repository: python3 scripts/check_robot.py
 """
 
+import math
 import os
+import random
 import sys
 
 import numpy as np
@@ -235,7 +238,6 @@ def delta_cases(robot):
         pass
     # The off-grid rule against LeRobot's own (lerobot.datasets.feature_utils.check_delta_timestamps):
     # abs(ts * fps - round(ts * fps)) / fps <= tolerance_s.
-    import random
     rng = random.Random(7)
     for _ in range(2000):
         fps = rng.choice([5, 10, 15, 30, 50])
@@ -245,6 +247,100 @@ def delta_cases(robot):
         if lerobot_ok == bool(ours.keys["cam"].off_grid):
             wrong.append("off-grid rule differs from LeRobot's at %r s, %r fps" % (ts, fps))
             break
+    # Episode starts: the first frame a sample may start from, and the positions to train on.
+    for lat_text, want in (("40ms", 1), ("150ms", 2), ("0ms", 0)):
+        r = robot.check_delta_timestamps(act, 10, latency={"observation.images.front": lat_text,
+                                                           "observation.state": "0ms"})
+        if r.first_usable_frame != want:
+            wrong.append("first usable frame %d with a %s camera at 10 fps, want %d"
+                         % (r.first_usable_frame, lat_text, want))
+    early = robot.check_delta_timestamps({"cam": [-0.2], "action": [0.0]}, 10, latency={"cam": "40ms"})
+    if early.first_usable_frame != 1:
+        wrong.append("an offset already two frames back with a 40 ms camera gave first usable frame %d, want 1"
+                     % early.first_usable_frame)
+    if robot.usable_indices([3, 1, 4], 1) != [1, 2, 5, 6, 7] or robot.usable_indices([2, 2], 0) != [0, 1, 2, 3]:
+        wrong.append("usable_indices on worked cases: %r" % (robot.usable_indices([3, 1, 4], 1),))
+    for bad in (([3], -1), ([3.5], 1), ([3], 1.5)):
+        try:
+            robot.usable_indices(*bad)
+            wrong.append("usable_indices%r was accepted" % (bad,))
+        except ValueError:
+            pass
+    # Against LeRobot's own clamp (dataset_reader._get_query_indices):
+    #   max(ep_start, min(ep_end - 1, abs_idx + delta)) for delta in delta_idx
+    # A sample is safe when every input frame it is given has arrived by its own frame.
+    rng2 = random.Random(11)
+    for _ in range(300):
+        fps = rng2.choice([5, 10, 30])
+        lat = rng2.choice([0, 0.002, 0.04, 0.05, 0.1, 0.15, 0.3])
+        steps = rng2.randint(1, 3)
+        dt = {"cam": [-(steps - 1 - i) / fps for i in range(steps)], "action": [0.0, 1 / fps]}
+        r = robot.check_delta_timestamps(dt, fps, latency={"cam": lat})
+        idx = [round(o * fps) for o in r.aligned["cam"]]
+        fb = math.ceil(lat * fps - 1e-4 * fps)
+        lengths = [rng2.randint(0, 6) for _ in range(rng2.randint(1, 4))]
+        want, start = [], 0
+        for n in lengths:
+            for p in range(n):
+                got = [max(start, min(start + n - 1, start + p + d)) - start for d in idx]
+                if all(q <= p - fb for q in got):
+                    want.append(start + p)
+            start += n
+        if robot.usable_indices(lengths, r.first_usable_frame) != want:
+            wrong.append("usable_indices differs from LeRobot's clamp: fps %r, latency %r, offsets %r, lengths %r"
+                         % (fps, lat, r.aligned["cam"], lengths))
+            break
+    # A declared latency from measured ages: the smallest age covering the quantile.
+    ms = [i / 1000 for i in range(1, 101)]
+    lr = robot.latency_from_ages(ms, 0.99)
+    if (abs(lr.latency_s - 0.099) > 1e-12, lr.exceed, lr.count) != (False, 1, 100) or lr.frames(10) != 1:
+        wrong.append("ages 1..100 ms at 99%%: declared %r, %d later of %d" % (lr.latency_s, lr.exceed, lr.count))
+    if robot.latency_from_ages(ms, 1.0).latency_s != 0.1 or robot.latency_from_ages([0.1, float("nan")], 0.5).count != 1:
+        wrong.append("latency_from_ages at 100% or with a missing age")
+    for bad in (([], 0.99), ([0.01], 0), ([0.01], 1.5), ([-0.01], 0.99), ([float("inf")], 0.99)):
+        try:
+            robot.latency_from_ages(*bad)
+            wrong.append("latency_from_ages%r was accepted" % (bad,))
+        except ValueError:
+            pass
+    rng3 = random.Random(5)
+    for _ in range(500):
+        ages = [round(rng3.expovariate(1 / 0.02), rng3.choice([3, 6])) for _ in range(rng3.randint(1, 60))]
+        q = rng3.choice([0.5, 0.9, 0.95, 0.99, 1.0])
+        lr = robot.latency_from_ages(ages, q)
+        later = sum(a > lr.latency_s for a in ages)
+        smaller = [a for a in ages if a < lr.latency_s]
+        if (lr.latency_s not in ages or later != lr.exceed or later > (1 - q) * len(ages) + 1e-9
+                or (smaller and sum(a > max(smaller) for a in ages) <= (1 - q) * len(ages) + 1e-9)):
+            wrong.append("latency_from_ages is not the smallest age covering %r of %r" % (q, sorted(ages)))
+            break
+        # The input moves back by whole frames, so the frames read too early are those older than that.
+        fps = rng3.choice([5, 10, 30, 50])
+        back = next(k for k in range(10000) if k / fps >= lr.latency_s - 1e-4 - 1e-12)
+        if lr.frames(fps) != back or lr.early_at(fps) != sum(a > back / fps + 1e-4 for a in ages):
+            wrong.append("early_at(%r) is %d for %r of %r" % (fps, lr.early_at(fps), q, sorted(ages)))
+            break
+    # scripts/frame_log_latency.py on a written log: a blank age is skipped, a negative one is
+    # left out and counted, and the quantiles come from latency_from_ages.
+    import contextlib
+    import importlib.util
+    import io
+    import tempfile
+    spec = importlib.util.spec_from_file_location("frame_log_cli",
+                                                  os.path.join(ROOT, "scripts", "frame_log_latency.py"))
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    with tempfile.TemporaryDirectory() as tmp:
+        log = os.path.join(tmp, "log.csv")
+        with open(log, "w") as f:
+            f.write("episode_index,frame_index,pose_age_ms\n0,0,\n0,1,10\n0,2,20\n0,3,-5\n0,4,30\n0,5,400\n")
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            code = cli.main([log, "--column", "pose_age_ms", "--quantile", "0.75", "--fps", "10"])
+        text = printed.getvalue()
+        if code != 0 or "4 with an age" not in text or "left out 1 negative age" not in text \
+                or "declare 30 ms: 3 of 4 frames" not in text or "1 frame back at 10 fps, 1 read before they arrived" not in text:
+            wrong.append("frame_log_latency.py printed:\n" + text)
     try:
         rep.raise_if_leaky()
         wrong.append("raise_if_leaky did not raise")
@@ -288,6 +384,14 @@ PLANTED = [
      "shift = math.ceil((min(offsets) - latest_ok)"),
     ("a frame exactly at the boundary counted as not arrived",
      "frames_back = math.ceil(lat * fps - tolerance_s * fps)", "frames_back = math.floor(lat * fps) + 1"),
+    ("the declared latency taken one sample low",
+     "latency = values[max(math.ceil(quantile * n - 1e-9), 1) - 1]",
+     "latency = values[max(math.ceil(quantile * n - 1e-9), 1) - 2]"),
+    ("the frames read too early counted against the latency, not whole frames",
+     "bisect.bisect_right(self.ages, self.frames(fps) / float(fps) + 1e-4)",
+     "bisect.bisect_right(self.ages, self.latency_s)"),
+    ("the first usable frame from the deepest offset",
+     "round(-r.latest_ok_s * fps) for r in keys.values()", "round(-min(r.aligned) * fps) for r in keys.values()"),
 ]
 
 
@@ -349,6 +453,27 @@ def audit_cases(robot):
         f = robot.audit_lerobot(plain, chunk_size=10)
         if f.start_leaks or f.first_usable_frame:
             wrong.append("inputs on time still counted %d start samples" % f.start_leaks)
+        # The command line writes the usable positions: two episodes of 30 and 25 frames, one
+        # frame back, so every position except 0 and 30.
+        import contextlib
+        import importlib.util
+        import io
+        spec = importlib.util.spec_from_file_location("audit_cli", os.path.join(ROOT, "scripts", "audit_lerobot.py"))
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        out = os.path.join(tmp, "keep.txt")
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.main([plain, "--latency", "observation.images.front=40ms", "--chunk", "10", "--indices", out])
+        with open(out) as f:
+            kept = [int(line) for line in f]
+        if kept != [i for i in range(55) if i not in (0, 30)]:
+            wrong.append("audit_lerobot.py --indices wrote %d positions, first %r" % (len(kept), kept[:3]))
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                cli.main([plain, plain, "--chunk", "10", "--indices", out])
+            wrong.append("--indices with two datasets was accepted")
+        except SystemExit:
+            pass
         try:
             robot.audit_lerobot(plain, latency={"observation.camera": "40ms"}, chunk_size=10)
             wrong.append("a latency for a key the dataset does not have was accepted")

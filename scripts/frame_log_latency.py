@@ -11,7 +11,8 @@ it disagree; those rows are left out and counted per file, since no
 latency can be read from them. For each quantile this prints the latency
 to declare (hitherto.robot.latency_from_ages), how many frames arrive
 later than it, and with --fps how many whole frames back the input is
-then read. Nothing is written.
+then read and how many frames are still read before they arrived. Nothing
+is written.
 """
 
 import argparse
@@ -57,7 +58,7 @@ def main(argv=None):
     ap.add_argument("--unit", choices=sorted(UNITS), default="ms", help="the unit of that column (default ms)")
     ap.add_argument("--quantile", type=float, action="append", default=[], metavar="Q",
                     help="share of frames the latency must cover; repeat for several (default 0.5, 0.95, 0.99)")
-    ap.add_argument("--fps", type=float, default=None, help="with it, print the whole frames back at this rate")
+    ap.add_argument("--fps", type=float, default=None, help="with it, print the whole frames back at this rate and the frames still read too early")
     args = ap.parse_args(argv)
     try:
         ages, rows, negative = read_ages(args.logs, args.column, args.unit)
@@ -75,7 +76,8 @@ def main(argv=None):
         line = "q %-6g %s" % (q, report.text().rstrip("\n"))
         if args.fps:
             n = report.frames(args.fps)
-            line += "; %d frame%s back at %g fps" % (n, "" if n == 1 else "s", args.fps)
+            line += "; %d frame%s back at %g fps, %d read before they arrived" \
+                    % (n, "" if n == 1 else "s", args.fps, report.early_at(args.fps))
         print(line)
     return 0
 

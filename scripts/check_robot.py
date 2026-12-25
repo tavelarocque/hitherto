@@ -27,7 +27,7 @@ checked for market data:
      or suggests is at most minus the latency, it refuses exactly the
      offsets that are not, and a suggestion moves back no further than it
      must.
-  5. Planted bugs: seven wrong versions of hitherto/robot.py, each of which
+  5. Planted bugs: eight wrong versions of hitherto/robot.py, each of which
      must fail (4).
   6. hitherto.robot.audit_lerobot on small LeRobot folders written here:
      one whose timestamps are frame_index / fps, one with real, jittered
@@ -314,6 +314,12 @@ def delta_cases(robot):
                 or (smaller and sum(a > max(smaller) for a in ages) <= (1 - q) * len(ages) + 1e-9)):
             wrong.append("latency_from_ages is not the smallest age covering %r of %r" % (q, sorted(ages)))
             break
+        # The input moves back by whole frames, so the frames read too early are those older than that.
+        fps = rng3.choice([5, 10, 30, 50])
+        back = next(k for k in range(10000) if k / fps >= lr.latency_s - 1e-4 - 1e-12)
+        if lr.frames(fps) != back or lr.early_at(fps) != sum(a > back / fps + 1e-4 for a in ages):
+            wrong.append("early_at(%r) is %d for %r of %r" % (fps, lr.early_at(fps), q, sorted(ages)))
+            break
     # scripts/frame_log_latency.py on a written log: a blank age is skipped, a negative one is
     # left out and counted, and the quantiles come from latency_from_ages.
     import contextlib
@@ -333,7 +339,7 @@ def delta_cases(robot):
             code = cli.main([log, "--column", "pose_age_ms", "--quantile", "0.75", "--fps", "10"])
         text = printed.getvalue()
         if code != 0 or "4 with an age" not in text or "left out 1 negative age" not in text \
-                or "declare 30 ms: 3 of 4 frames" not in text or "1 frame back at 10 fps" not in text:
+                or "declare 30 ms: 3 of 4 frames" not in text or "1 frame back at 10 fps, 1 read before they arrived" not in text:
             wrong.append("frame_log_latency.py printed:\n" + text)
     try:
         rep.raise_if_leaky()
@@ -381,6 +387,9 @@ PLANTED = [
     ("the declared latency taken one sample low",
      "latency = values[max(math.ceil(quantile * n - 1e-9), 1) - 1]",
      "latency = values[max(math.ceil(quantile * n - 1e-9), 1) - 2]"),
+    ("the frames read too early counted against the latency, not whole frames",
+     "bisect.bisect_right(self.ages, self.frames(fps) / float(fps) + 1e-4)",
+     "bisect.bisect_right(self.ages, self.latency_s)"),
     ("the first usable frame from the deepest offset",
      "round(-r.latest_ok_s * fps) for r in keys.values()", "round(-min(r.aligned) * fps) for r in keys.values()"),
 ]

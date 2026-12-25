@@ -274,8 +274,10 @@ class LatencyReport:
     latency_s   the latency to declare, in seconds: the smallest measured age
                 at or below which at least `quantile` of the frames lie
     count       how many ages were measured (missing ones are not counted)
-    exceed      how many of them are later than latency_s; a policy trained
-                with it sees those frames earlier than it would have them
+    exceed      how many of them are later than latency_s. At a frame rate
+                fewer are read too early, because the input moves back by
+                whole frames: see early_at
+    ages        the measured ages, in seconds, smallest first
     median_s, worst_s
                 the median and the largest age, in seconds
     """
@@ -289,6 +291,11 @@ class LatencyReport:
         if not (fps > 0 and math.isfinite(fps)):
             raise ValueError("fps must be a positive number, not %r" % (fps,))
         return math.ceil(self.latency_s * fps - 1e-4 * fps)
+
+    def early_at(self, fps):
+        """How many frames a policy trained at `fps` with this latency is
+        given before they arrived: those older than frames(fps) whole frames."""
+        return self.count - bisect.bisect_right(self.ages, self.frames(fps) / float(fps) + 1e-4)
 
     def text(self):
         within = self.count - self.exceed
@@ -322,7 +329,7 @@ def latency_from_ages(ages, quantile=0.99):
     exceed = n - bisect.bisect_right(values, latency)
     median = values[(n - 1) // 2] if n % 2 else 0.5 * (values[n // 2 - 1] + values[n // 2])
     return LatencyReport(quantile=float(quantile), latency_s=latency, count=n, exceed=exceed,
-                         median_s=median, worst_s=values[-1])
+                         median_s=median, worst_s=values[-1], ages=values)
 
 
 # ------------------------------------------------------------- dataset audit

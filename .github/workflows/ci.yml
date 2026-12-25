@@ -113,6 +113,14 @@ jobs:
         run: python scripts/check_cpp_live.py
       - name: every operator in Rust and C++20, and where and clip with every mix of arguments
         run: python scripts/check_native_operators.py
+      - name: random programs over every operator, none of which may see the future
+        run: python scripts/check_random_leaks.py
+      - name: random features in the live engine, row by row, against pandas
+        run: python scripts/check_random_live.py
+      - name: random programs in compiled Rust and C++20, against pandas
+        run: python scripts/check_random_native.py
+      - name: inputs out of order are refused by every batch backend
+        run: python scripts/check_input_order.py
       - name: keywords and generated names as inputs, numbers and features, in every backend
         run: python scripts/check_names.py
       - name: the Rust live engine, push for push against the Python streaming backend
@@ -179,6 +187,10 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Machine-check proofs/HithertoSoundness.lean
         run: lean proofs/HithertoSoundness.lean
+      - name: the Lean models of the stream operators against the Rust runtime
+        run: python scripts/check_lean_model.py --require
+      - name: the checker's lags against the rules in the Lean proof
+        run: python scripts/check_lean_lags.py --require
       - name: Compile examples/many_stocks.hto to standalone Rust with rustc -O
         run: |
           mkdir -p /tmp/hto-rs-ci

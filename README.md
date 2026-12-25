@@ -298,7 +298,7 @@ The compiler was built in twenty steps, and each step had to pass the same four 
 
 **The promise itself.** The generated Python is compared with a reference interpreter that uses no pandas. Then every program is run twice, on two data sets that agree on everything available by a cut time and differ after it, and every output row the type checker says was known by then must be identical. To show that test can fail, outputs that are late by design are also treated as features, and their leak must show. For programs with many stocks, the second data set also changes which stocks there are after the cut: a stock may stop, carry on, come back or appear for the first time, and a whole panel may stop.
 
-**Planted bugs.** 711 deliberate bugs, each applied to a copy of the repository: in both compilers, the runtimes, the package, the real-data scripts, the demo and the two measurements. Every one must be caught by at least one check, one of them only on pandas 3.1 or later, where it changes anything. On the last full run (`planted_bugs.py --jobs 8`, with the single-stock days, the 200-stock days and the raw ITCH files at hand) all 711 ran and all 711 were caught.
+**Planted bugs.** 736 deliberate bugs, each applied to a copy of the repository: in both compilers, the runtimes, the package, the real-data scripts, the demo and the two measurements. Every one must be caught by at least one check, one of them only on pandas 3.1 or later, where it changes anything. On the last full run (`planted_bugs.py --jobs 8`, with the single-stock days, the 200-stock days and the raw ITCH files at hand) all 711 ran and all 711 were caught.
 
 It has also been run on real data: three symbol-days from NASDAQ TotalView-ITCH, from Apple down to the median stock by trading activity. On each, the compiled output was compared with a hand-written pandas version and with the reference interpreter on every row. Real data found things invented data had not, and `docs/12-one-real-day.md` and `docs/13-thin-stocks.md` describe them.
 
@@ -332,7 +332,7 @@ The compiler checks declared lags, not reality. An input declared with the wrong
 
 It sees one kind of leak in features. `PurgedSplit` adds a second, in splits: training rows that read what a test fold is scored on. Survivorship bias, restated data, a model tuned by hand on its test folds and a language model that memorised the answer all pass.
 
-The core lag calculus and bitemporal `as_of` rules are machine-checked in Lean 4 (`proofs/HithertoSoundness.lean`, zero `sorry`), while the generated pandas, Polars, streaming, Rust and C++ runtimes are verified by differential and changed-future testing rather than formal extraction: "tested" is the right word for the generated runtimes, not "proven".
+The core lag calculus and bitemporal `as_of` rules are machine-checked in Lean 4 (`proofs/HithertoSoundness.lean`, zero `sorry`), while the generated pandas, Polars, streaming, Rust and C++ runtimes are verified by differential and changed-future testing rather than formal extraction: "tested" is the right word for the generated runtimes, not "proven". The loops of the Rust runtime for most operators are also modelled in Lean, and the proof covers programs built from those models with nothing assumed about an operator or about which stocks come later (`docs/57-proving-the-operators.md`). The Rust is run against the models on random cases, which is testing again.
 
 The changed-future test holds one thing fixed: the moment the sample as a whole ends, which live is simply now. A leak that worked only through that moment would not be seen. Where a stream's rows stop, where a stock's rows stop, and where a panel's rows stop are not held fixed. Until docs/53 each stream's own end was held fixed too, and that hid a leak: a stream's bars ran to its own last row, so `asof(c, bar(s, 1s, count))` said 0 or 1 before the cut according to whether s traded again later.
 
@@ -376,7 +376,13 @@ python3 scripts/check_cpp_live.py   # live watermarks, top and across in C++20 (
 python3 scripts/check_rust_live.py  # live watermarks, top and across in Rust (needs rustc)
 python3 scripts/check_late_rows.py  # late rows in live mode, against a model of the buffer
 python3 scripts/check_native_operators.py  # every operator in Rust and C++20, where/clip mixes everywhere (needs rustc)
+python3 scripts/check_random_leaks.py  # random programs over every operator and input kind: none may see the future sooner than its lag says
+python3 scripts/check_random_live.py  # random features in the live engine, fed row by row, against pandas
+python3 scripts/check_random_native.py  # random programs in compiled Rust and C++20, every output against pandas
+python3 scripts/check_input_order.py  # inputs out of order or off their grid are refused by pandas, Rust and C++20
+python3 scripts/check_lean_model.py  # the Lean models of the stream operators against the Rust runtime on random cases (needs lean and rustc)
 python3 scripts/check_names.py      # keywords and generated names as inputs, numbers and features, in every backend
+python3 scripts/check_lean_lags.py  # the checker's lags against the rules in the Lean proof, on random programs (needs lean)
 python3 scripts/planted_bugs.py --first   # deliberate bugs the tests must catch; about half an hour
 python3 scripts/demo_synthetic.py   # the original target program on invented data
 ```
@@ -498,6 +504,13 @@ scripts/check_late_rows.py  late rows held up to a lateness in live mode, agains
 scripts/check_itch_day_live.py  a raw ITCH day through itchbook's book into a C++20 live engine for every symbol, against the exports and pandas
 scripts/check_native_operators.py  every operator in Rust and C++20 against pandas, and where/clip with every
                       mix of numbers, streams and panels in Rust, C++20, Polars and the Python streaming backend
+scripts/check_random_leaks.py  random programs over every operator and input kind, on data that differ after a cut
+scripts/check_random_live.py  random features fed to the live engine row by row, against pandas
+scripts/check_random_native.py  random programs in compiled Rust and C++20, against pandas
+scripts/check_input_order.py  inputs out of order, off their grid or of unequal lengths, refused by pandas, Rust and C++20
+scripts/check_lean_lags.py  the lags the checker gives random programs and the ones the Lean proof speaks of
+scripts/check_lean_model.py  the Lean models of the stream operators and runtime/hto_rt.rs on the same random cases
+scripts/check_antt.py  the mathematics of the Rattle draft of asof, with AnTT (needs a build of it; not in CI)
 scripts/check_names.py  every keyword and generated name, as an input, a number and a feature, in every backend
 scripts/demo_universe.py  what a list of stocks made with hindsight knows
 scripts/fair_baseline.py  the same at looser tests, with a second route and an interval
@@ -569,6 +582,7 @@ LICENSE               MIT
 | `54-robots-latency-is-a-lag.md` | A robot policy's inputs declared with their delays, two refused robot programs, the changed-future test with latency, `hitherto.robot.check_delta_timestamps` for LeRobot frame offsets and `audit_lerobot` for a dataset's timing, run on 51 simulated teleoperation datasets |
 | `55-robots-policy-configs.md` | The frame offsets LeRobot's training script builds from a policy's config, modelled for 18 of LeRobot 0.7.1's 31 policy types and checked against LeRobot's own code; every one of them reads its cameras and state at the current frame, so any input latency leaks; `scripts/check_policy_config.py` checks a policy's config.json before training |
 | `56-robots-train-on-aligned-data.md` | Training stock LeRobot on latency-correct data: an aligned copy pairs each action with observations d frames older; `hitherto.robot.audit_aligned` and `scripts/audit_aligned.py` check what a copy actually pairs and its metadata, and `scripts/lerobot_check_aligned.py` confirms it through LeRobot's own loader |
+| `57-proving-the-operators.md` | The loops of the Rust runtime for backward `asof`, `rolling`, trailing `min` and `max`, `bar`, expanding `zscore` and `minmax`, `ewm`, the join of `paired` the walk of `across` and `top` and `as_of`, modelled in Lean and proved to look no further than their rules say; look-ahead freedom for whole programs built from them with nothing assumed about an operator; a check that runs the models against the Rust; a fault the first model showed, Rust and C++20 programs that took inputs out of order, where `asof` read the future; a leak the compiler accepted, `as_of` on a clock moved later, found by asking for the theorem and now refused; a second one in `where` and `clip` on panels, found by random programs; and a draft contract for `asof` in Rattle, its mathematics checked and its program not |
 
 ## Licence
 

@@ -2613,6 +2613,159 @@ BUGS = [
         'history_[ent.b_pos].ts <= ta',
         'history_[ent.b_pos].ts < ta',
     ),
+    (
+        'as_of keeps the lag of a clock that was moved later',
+        'hitherto/checker.py',
+        '    if lag_at_most(0, clock[2]):\n        return clock\n',
+        '    if True:\n        return clock\n',
+    ),
+    # --- inputs out of order, off their grid or of unequal lengths ---
+    (
+        'Rust takes a timestamp twice in an input',
+        'runtime/hto_rt.rs',
+        'ts[i] <= ts[i - 1]) {\n        panic!',
+        'ts[i] < ts[i - 1]) {\n        panic!',
+    ),
+    (
+        "Rust checks the order of an input's first two rows only",
+        'runtime/hto_rt.rs',
+        '(1..ts.len()).find(|&i| ts[i] <= ts[i - 1])',
+        '(1..ts.len().min(2)).find(|&i| ts[i] <= ts[i - 1])',
+    ),
+    (
+        'Rust takes an input off its bar grid',
+        'runtime/hto_rt.rs',
+        '    if width > 0 {\n        if let Some(t) = ts.iter()',
+        '    if width < 0 {\n        if let Some(t) = ts.iter()',
+    ),
+    (
+        'Rust programs do not check their inputs',
+        'hitherto/emit_rust.py',
+        '        if node.kind in ("stream", "panel", "universe", "bitemporal"):\n            lines.append(\n                \'    hto_rt::check',
+        "        if node.kind in ():\n            lines.append(\n                '    hto_rt::check",
+    ),
+    (
+        'Rust programs do not check a universe',
+        'hitherto/emit_rust.py',
+        '        if node.kind in ("stream", "panel", "universe", "bitemporal"):\n            lines.append(\n                \'    hto_rt::check',
+        '        if node.kind in ("stream", "panel", "bitemporal"):\n            lines.append(\n                \'    hto_rt::check',
+    ),
+    (
+        'C++20 takes a timestamp twice in an input',
+        'runtime/hto_rt.hpp',
+        '    if (ts[i] <= ts[i - 1]) {\n      throw',
+        '    if (ts[i] < ts[i - 1]) {\n      throw',
+    ),
+    (
+        'C++20 takes an input off its bar grid',
+        'runtime/hto_rt.hpp',
+        '    for (const std::int64_t t : ts) {\n      if (t % width != 0) {\n        throw',
+        '    for (const std::int64_t t : ts) {\n      if (t % width > width) {\n        throw',
+    ),
+    (
+        'C++20 takes a stream with fewer values than timestamps',
+        'runtime/hto_rt.hpp',
+        '  if (s.ts.size() != s.val.size()) {\n    throw',
+        '  if (s.ts.size() < s.val.size()) {\n    throw',
+    ),
+    (
+        'C++20 programs do not check a panel',
+        'hitherto/emit_cpp.py',
+        '        if node.kind in ("stream", "panel", "universe", "bitemporal"):\n            lines.append(\'  hto_rt::check',
+        '        if node.kind in ("stream", "universe", "bitemporal"):\n            lines.append(\'  hto_rt::check',
+    ),
+    (
+        'C++20 takes a Bitemporal with fewer values than event times',
+        'runtime/hto_rt.hpp',
+        '  if (b.known_ts.size() != n || b.val.size() != n) {',
+        '  if (b.known_ts.size() != n || b.val.size() > n) {',
+    ),
+    (
+        'Rust takes a Bitemporal off its bar grid',
+        'runtime/hto_rt.rs',
+        'b.event_ts.iter().find(|&&t| t.rem_euclid(width) != 0)',
+        'b.event_ts.iter().find(|&&t| t.rem_euclid(width) > width)',
+    ),
+    # --- a stock that lists later, beside a stream in where and clip (docs/57) ---
+    (
+        'pandas `where` and `clip` give a symbol rows from before it lists',
+        'runtime/hto_rt.py',
+        '(s[s.index >= min(firsts)] if firsts else s.iloc[0:0]) if isinstance(a, pd.Series) else s',
+        's',
+    ),
+    (
+        'Polars `where` and `clip` give a symbol rows from before it lists',
+        'runtime/hto_rt_polars.py',
+        '(s.filter(pl.col("ts") >= min(firsts)) if firsts else _empty_stream()) if isinstance(a, pl.DataFrame) else s',
+        's',
+    ),
+    (
+        'Rust `where` and `clip` give a symbol rows from before it lists',
+        'runtime/hto_rt.rs',
+        'if let PArg::Ser(s) = a { since(s, first) } else',
+        'if let PArg::Ser(s) = a { let _ = first; (*s).clone() } else',
+    ),
+    (
+        'C++20 `where` and `clip` give a symbol rows from before it lists',
+        'runtime/hto_rt.hpp',
+        'cut[i] = since(*args[i].s, *first);',
+        'cut[i] = *args[i].s;',
+    ),
+    (
+        'C++20 cuts a stream at the latest first row of the panels, not the earliest',
+        'runtime/hto_rt.hpp',
+        'it->second.ts.front() < first->ts.front()) first',
+        'it->second.ts.front() > first->ts.front()) first',
+    ),
+    (
+        'pandas bars over latest_revision stop at the end of the sample',
+        'hitherto/emit.py',
+        'BITEMPORAL: ("revised", name)}',
+        'BITEMPORAL: ("sample",)}',
+    ),
+    (
+        'ewm divides by a weight that has gone to zero',
+        'runtime/hto_rt.py',
+        'denom = w - (w2 / w) if w > 0.0 else 0.0',
+        'denom = w - (w2 / w)',
+    ),
+    (
+        'generated C++20 warns of an input the program never uses',
+        'hitherto/emit_cpp.py',
+        '"  [[maybe_unused]] const auto& %s = %s;"',
+        '"  const auto& %s = %s;"',
+    ),
+    # --- random features in the live engine (docs/57) ---
+    (
+        'the streaming backend leaves out a label a feature is built on',
+        'hitherto/emit_stream.py',
+        '        if name not in needed:',
+        '        if decl["word"] == "label" or name not in needed:',
+    ),
+    (
+        'live, a stream filled from a panel has rows from before the symbol lists',
+        'hitherto/emit_stream.py',
+        '% (out, sv, xv, sk, xk, sk == emit.PANEL)',
+        '% (out, sv, xv, sk, xk, True)',
+    ),
+    (
+        'C++20 live, a stream filled from a panel is not cut',
+        'hitherto/emit_cpp.py',
+        'op_%d_{%s, false, true, syms_};',
+        'op_%d_{%s, true, true, syms_};',
+    ),
+    (
+        'Rust live, a stream filled from a panel is not cut',
+        'hitherto/emit_rust.py',
+        '"true" if reads and l.kind == "panel" else "false"',
+        '"true" if reads else "false"',
+    ),
+    (
+        'live, a centred window holds the row at its left edge',
+        'runtime/hto_rt_stream.py',
+        '            while self._win and -w >= 2 * (self._win[0][0] - t):\n                self._win.popleft()\n            valid',
+        '            while self._win and -w > 2 * (self._win[0][0] - t):\n                self._win.popleft()\n            valid',
+    ),
     # --- every operator in Rust and C++20, where/clip mixes, names, same-source nodes ---
     (
         'Rust centred window closed on the left',
@@ -4445,6 +4598,11 @@ STREAM_BACKEND_CHECK = ("stream backend", [sys.executable, "scripts/check_stream
 NATIVE_RUST_CHECK = ("native operators, Rust", [sys.executable, "scripts/check_native_operators.py", "--only", "rust"])
 NATIVE_CPP_CHECK = ("native operators, C++", [sys.executable, "scripts/check_native_operators.py", "--only", "cpp"])
 MIXES_CHECK = ("where and clip mixes", [sys.executable, "scripts/check_native_operators.py", "--only", "python"])
+RANDOM_RUST_CHECK = ("random programs, Rust", [sys.executable, "scripts/check_random_native.py", "--only", "rust"])
+RANDOM_CPP_CHECK = ("random programs, C++", [sys.executable, "scripts/check_random_native.py", "--only", "cpp"])
+RANDOM_LIVE_CHECK = ("random features live", [sys.executable, "scripts/check_random_live.py", "300", "0"])
+ORDER_CHECK = ("input order", [sys.executable, "scripts/check_input_order.py"])
+LEAN_MODEL_CHECK = ("lean model", [sys.executable, "scripts/check_lean_model.py"])
 RUST_CHECK = ("rust backend", [sys.executable, "scripts/check_ir_and_rust.py"])
 NAMES_CHECK = ("names", [sys.executable, "scripts/check_names.py"])
 RUST_LIVE_CHECK = ("rust live", [sys.executable, "scripts/check_rust_live.py"])
@@ -4482,6 +4640,8 @@ raise SystemExit(0 if total != -1.3229999999999986 else 1)
 """
 
 # Every check is run for every bug, so the output shows which ones can see it.
+# OCaml has no Bitemporal to differ from.
+BITEMPORAL_CHECK = ("bitemporal", [sys.executable, "scripts/check_bitemporal.py"])
 CHECKS = [
     ("expect tests", ["dune", "test"]),
     ("lexer differential", [sys.executable, "scripts/diff_lexer.py", "1000", "0"]),
@@ -4489,6 +4649,9 @@ CHECKS = [
     ("checker differential", [sys.executable, "scripts/diff_check.py", "1000", "0"]),
     ("generated code", [sys.executable, "scripts/diff_emit.py", "300", "0"]),
     ("generator differential", [sys.executable, "scripts/diff_gen.py", "1000", "0"]),
+    BITEMPORAL_CHECK,
+    ("random leaks", [sys.executable, "scripts/check_random_leaks.py", "300", "0"]),  # nor most of what this draws
+    ("lean lags", [sys.executable, "scripts/check_lean_lags.py", "300", "0"]),  # says nothing without lean
 ]
 
 
@@ -4539,7 +4702,7 @@ def try_bug(work, bug):
         elif rel in BASELINE_FILES:
             checks = [BASELINE_CHECK]
         elif rel in GEN_FILES:
-            checks = [GEN_CHECK]
+            checks = [GEN_CHECK, BITEMPORAL_CHECK]
         elif rel in LEAK_FILES:
             checks = [LEAK_CHECK]
         elif rel in PACKAGE_FILES:
@@ -4549,14 +4712,14 @@ def try_bug(work, bug):
         elif rel in STREAM_FILES:
             # The C++ live check holds the Python engine to C++ push for
             # push, which sees a row the Python engine lets out a push late.
-            checks = [STREAM_LIVE_CHECK, LATE_CHECK, STREAM_BACKEND_CHECK, MIXES_CHECK, NAMES_CHECK,
+            checks = [STREAM_LIVE_CHECK, RANDOM_LIVE_CHECK, LATE_CHECK, STREAM_BACKEND_CHECK, MIXES_CHECK, NAMES_CHECK,
                       CPP_LIVE_CHECK]
         elif rel in RUST_FILES:
-            checks = [NATIVE_RUST_CHECK, RUST_CHECK, RUST_LIVE_CHECK, NAMES_CHECK]
+            checks = [ORDER_CHECK, NATIVE_RUST_CHECK, RANDOM_RUST_CHECK, RUST_CHECK, RUST_LIVE_CHECK, NAMES_CHECK, LEAN_MODEL_CHECK]
         elif rel in OCAML_INCR_FILES:
             checks = [OCAML_INCR_CHECK, OCAML_INCR_LIVE_CHECK]
         elif rel in CPP_LIVE_FILES:
-            checks = [CPP_LIVE_CHECK, CPP_BACKEND_CHECK, NATIVE_CPP_CHECK, NAMES_CHECK]
+            checks = [ORDER_CHECK, CPP_LIVE_CHECK, CPP_BACKEND_CHECK, NATIVE_CPP_CHECK, RANDOM_CPP_CHECK, NAMES_CHECK]
         elif rel in IR_FILES:
             checks = [NATIVE_RUST_CHECK, NATIVE_CPP_CHECK, RUST_CHECK, RUST_LIVE_CHECK, CPP_LIVE_CHECK,
                       OCAML_INCR_LIVE_CHECK]
